@@ -13778,6 +13778,17 @@ fn v16_resolved_close_normalizes_prospective_lapsed_source_before_settlement() {
         Ok(percolator::ResolvedCloseOutcomeV16::ProgressOnly),
     );
     assert!(long.header.pnl.get() > 0);
+    // The winner's leg keeps its loss weight until the loser opposite has settled.
+    // (upstream add1d027)
+    assert!(long.header.legs[0].try_to_runtime().unwrap().active);
+    market.validate_shape().unwrap();
+    long.validate_with_market(&market.as_view()).unwrap();
+    market
+        .close_resolved_account_not_atomic(&mut short, 0)
+        .unwrap();
+    market
+        .close_resolved_account_not_atomic(&mut long, 0)
+        .unwrap();
     assert!(!long.header.legs[0].try_to_runtime().unwrap().active);
     market.validate_shape().unwrap();
     long.validate_with_market(&market.as_view()).unwrap();
@@ -17417,19 +17428,14 @@ fn v16_resolved_zero_conversion_coclaimants_on_empty_bucket_both_close() {
         .unwrap();
     market.resolve_market_not_atomic(4).unwrap();
 
-    let mut loser_payout = None;
-    for _ in 0..16 {
-        match market.close_resolved_account_not_atomic(&mut loser, 0) {
-            Ok(percolator::ResolvedCloseOutcomeV16::ProgressOnly) => {}
-            Ok(percolator::ResolvedCloseOutcomeV16::Closed { payout }) => {
-                loser_payout = Some(payout);
-                break;
-            }
-            Err(e) => panic!("loser close failed: {e:?}"),
-        }
-    }
-    let loser_payout = loser_payout.expect("loser must close first");
-    assert!(loser_payout < 2_000_000);
+    // The loser settles first: its loss is paid before either winner has attributed
+    // a claim. Its leg keeps its loss weight until the winners have settled, so its
+    // close completes in the rounds below. (upstream add1d027)
+    assert_eq!(
+        market.close_resolved_account_not_atomic(&mut loser, 0),
+        Ok(percolator::ResolvedCloseOutcomeV16::ProgressOnly)
+    );
+    assert_eq!(loser.header.capital.get(), 1_990_000);
     // v22 deviation: the R1 settle order attributes the winners' claims at Live accrual, so
     // here the loser's loss lands as Fresh source backing (upstream reaches an Empty bucket).
     // The Empty-bucket co-claimant deadlock itself is covered on this line by
@@ -17447,6 +17453,7 @@ fn v16_resolved_zero_conversion_coclaimants_on_empty_bucket_both_close() {
 
     // Both winners now attribute zero-conversion claims to the Empty domain.
     let mut payouts = [None, None];
+    let mut loser_payout = None;
     for _ in 0..32 {
         for (i, winner) in [&mut winner_a, &mut winner_b].into_iter().enumerate() {
             if payouts[i].is_some() {
@@ -17460,10 +17467,21 @@ fn v16_resolved_zero_conversion_coclaimants_on_empty_bucket_both_close() {
                 Err(e) => panic!("winner {i} resolved close must progress, got {e:?}"),
             }
         }
-        if payouts.iter().all(Option::is_some) {
+        if loser_payout.is_none() {
+            match market.close_resolved_account_not_atomic(&mut loser, 0) {
+                Ok(percolator::ResolvedCloseOutcomeV16::ProgressOnly) => {}
+                Ok(percolator::ResolvedCloseOutcomeV16::Closed { payout }) => {
+                    loser_payout = Some(payout)
+                }
+                Err(e) => panic!("loser close failed: {e:?}"),
+            }
+        }
+        if payouts.iter().all(Option::is_some) && loser_payout.is_some() {
             break;
         }
     }
+    let loser_payout = loser_payout.expect("the loser closes once the winners have settled");
+    assert!(loser_payout < 2_000_000);
     let [Some(a), Some(b)] = payouts else {
         panic!("both zero-conversion co-claimants must close: {payouts:?}");
     };
@@ -18378,13 +18396,23 @@ fn v16_legless_side_residue_from_partial_liquidations_dropped() {
     // Both accounts carry PnL from the price moves.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
+    let mut long = PortfolioV16ViewMut::new(&mut long_header);
+    // The short settles first. Its leg keeps its loss weight until the long has
+    // settled, and the long's gain is paid once the short's leg is gone, so the two
+    // closes interleave. (upstream add1d027)
+    let progress = Ok(AutoCrankOutcomeV16::ResolvedClose(
+        ResolvedCloseOutcomeV16::ProgressOnly,
+    ));
+    let result = crank_at_current_slot(&mut market, &mut short);
+    assert_eq!(result, progress, "short settles, result={result:?}");
+    let result = crank_at_current_slot(&mut market, &mut long);
+    assert_eq!(result, progress, "long settles, result={result:?}");
     let result = crank_at_current_slot(&mut market, &mut short);
     assert_eq!(
         result,
         resolved_closed(49_005_000_000_012), // v2.2: upstream ..._011 (setup sizing), same with and without the fix
         "short close result={result:?}"
     );
-    let mut long = PortfolioV16ViewMut::new(&mut long_header);
     let result = crank_at_current_slot(&mut market, &mut long);
     assert_eq!(
         result,
