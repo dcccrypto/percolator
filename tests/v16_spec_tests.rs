@@ -13881,19 +13881,24 @@ fn v16_resolved_close_prospective_expiry_scan_skips_inactive_leg_slots() {
         BackingBucketStatusV16::Fresh,
     );
 
-    // Crank the loss side first so the winner's positive payout can settle.
-    for account in [&mut short, &mut long] {
-        let mut steps = 0usize;
-        loop {
+    // Crank the loss side first so the winner's positive payout can settle. Since
+    // upstream add1d027 the loser's leg keeps its loss weight until the winner
+    // opposite has settled, so the two closes interleave (one call each per round).
+    let mut done = [false, false];
+    let mut steps = 0usize;
+    while !(done[0] && done[1]) {
+        for (k, account) in [&mut short, &mut long].into_iter().enumerate() {
+            if done[k] {
+                continue;
+            }
             match market.close_resolved_account_not_atomic(account, 0) {
-                Ok(ResolvedCloseOutcomeV16::ProgressOnly) => {
-                    steps += 1;
-                    assert!(steps < 64, "resolved close did not terminate");
-                }
-                Ok(ResolvedCloseOutcomeV16::Closed { .. }) => break,
+                Ok(ResolvedCloseOutcomeV16::ProgressOnly) => {}
+                Ok(ResolvedCloseOutcomeV16::Closed { .. }) => done[k] = true,
                 Err(e) => panic!("resolved close halted with {:?}", e),
             }
         }
+        steps += 1;
+        assert!(steps < 64, "resolved close did not terminate");
     }
 
     assert_eq!(
@@ -17022,14 +17027,16 @@ fn s16_resolved_close_walk_pins_late_debt_payouts_and_liveness() {
     // nothing once failed calls roll back. Seed 3167 paid [880, 520, 1000, 1000] with 0 left
     // before upstream 78d180f2 part 2 and pays 519 with 1 left after it: one atom of whole-atom
     // rounding (see `s16ac_early_winner_keeps_backing_that_arrives_after_its_close`).
+    // With upstream add1d027 3167 pays 520 with 0 left again and 4698 pays 1,120 with 0 left
+    // (before: 519 / 1 and 1,119 / 1).
     // On 3ce4cbd1 the old walk read 1470 -> [800,200,499,80]
     // 21; 2322 -> [800,800,200,780] 20; 3167 -> [880,480,1000,1000] 40; 4698 ->
     // [880,200,800,1000] 120; 5120 -> [909,200,880,200] 11 (also with failed writes kept).
     let pinned: [(u64, [u128; 4], u128); 5] = [
         (1470, [800, 200, 520, 80], 0),
         (2322, [800, 800, 220, 780], 0),
-        (3167, [880, 519, 1000, 1000], 1),
-        (4698, [880, 200, 800, 1119], 1),
+        (3167, [880, 520, 1000, 1000], 0), // pre-add1d027: [880, 519, ..] 1
+        (4698, [880, 200, 800, 1120], 0),  // pre-add1d027: [.., 1119] 1
         (5120, [920, 200, 880, 200], 0),
     ];
     for (seed, paid, left) in pinned {
@@ -17046,6 +17053,10 @@ fn s16_resolved_close_walk_pins_late_debt_payouts_and_liveness() {
     // upstream's K/F netting chain (#387) gives these 6 (1649 and 2556 now close, 1043 is
     // newly unclosed at step 80). Any other seed here is a new stuck account (a port of
     // upstream 94979ede (c) adds 131).
+    // With upstream add1d027 a settled leg waits while a loss can still be booked onto its
+    // side, so within the 80-step budget (no drain phase) 44 seeds are unclosed (before: the 6
+    // 648, 1043, 2061, 5124, 5620, 5942). The loop below shows each one closes and conserves
+    // once the rollback-faithful walk drains it: out of steps, not stuck.
     let mut unclosed = vec![];
     let mut built = 0;
     for seed in 0..6000u64 {
@@ -17057,7 +17068,14 @@ fn s16_resolved_close_walk_pins_late_debt_payouts_and_liveness() {
         }
     }
     assert!(built > 5000, "vacuity: {built} scenarios built");
-    assert_eq!(unclosed, vec![648, 1043, 2061, 5124, 5620, 5942]);
+    assert_eq!(
+        unclosed,
+        vec![
+            28, 174, 191, 238, 394, 532, 648, 815, 877, 1043, 1398, 1649, 1914, 1971, 2061, 2214,
+            2282, 2647, 2683, 2924, 2976, 3077, 3380, 3639, 3938, 4244, 4263, 4279, 4435, 4638,
+            4640, 4749, 4785, 4867, 4943, 5040, 5105, 5124, 5335, 5367, 5436, 5620, 5768, 5942,
+        ]
+    );
     // ... and each of them is out of steps, not stuck: the rollback-faithful walk of the same
     // scenario, whose drain phase keeps going until every account has had its turn to close,
     // closes every account and conserves the vault (1043 included).
@@ -17326,12 +17344,14 @@ fn s16ac_walk_stats(steps: usize) -> (usize, Vec<u64>, Vec<u64>, u128) {
 /// is placed once a side has settled) it is paid 230 and 10 stay: one atom of whole-atom
 /// rounding in the other direction, the class upstream reports for 78d180f2 (1 to 3 atoms in
 /// 24 of 9,000 wind-downs). Still far above 1c96c22f's 86 / 154.
+/// With upstream add1d027 (a resolved leg keeps its loss weight until losses opposite are
+/// booked) account 0 is paid its whole 240 and nothing stays (pin before: 230 / 10).
 #[test]
 fn s16ac_early_winner_keeps_backing_that_arrives_after_its_close() {
     let o = s16ac_walk(2381, 80).expect("scenario builds");
     assert!(o.closed.iter().all(|c| *c));
     assert_eq!(o.paid.iter().sum::<u128>() + o.vault, o.deposits + o.insurance);
-    assert_eq!((o.paid, o.vault - o.insurance), ([230, 960, 840, 360], 10));
+    assert_eq!((o.paid, o.vault - o.insurance), ([240, 960, 840, 360], 0)); // pre-add1d027: [230, ..] 10
 }
 
 /// Hunk (a), narrowed: once the creditor side can no longer grow its claims, a late loss beyond
@@ -17365,10 +17385,12 @@ fn s16ac_excess_late_loss_funds_junior_residual_once_creditors_are_final() {
 /// chain (#387): 22,357 and 23,724. Under #387 the 80-step value (24,552) is above 1c96c22f's
 /// 22,537, so that attribution is no longer shown for the 80-step walk; stuck and leaky stay
 /// empty. With the Resolved K/F netting (i457 fix) both are below every earlier value: 20,010
-/// and 19,108; with upstream 78d180f2 part 2 lower again: 18,459 and 19,098.
+/// and 19,108; with upstream 78d180f2 part 2 lower again: 18,459 and 19,098. With upstream
+/// add1d027 (loss weight kept until losses opposite are booked) lower again: 11,114 and 6,939.
 #[test]
 fn s16ac_resolved_close_walk_is_live_conserving_and_pinned() {
-    for (steps, want_left) in [(80usize, 18_459u128), (0, 19_098)] {
+    // pre-add1d027: (80, 18_459), (0, 19_098)
+    for (steps, want_left) in [(80usize, 11_114u128), (0, 6_939)] {
         let (built, stuck, leaky, left) = s16ac_walk_stats(steps);
         eprintln!("S16AC steps {steps}: built {built} stuck {stuck:?} leaky {leaky:?} left {left}");
         assert!(built > 5000, "vacuity: {built} scenarios built");
