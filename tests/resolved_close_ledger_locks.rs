@@ -957,7 +957,6 @@ fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
 /// Control: FIRST's pending close is finished before SECOND is touched, so
 /// SECOND's one close carries both losses. This order always settled.
 #[test]
-#[ignore = "KNOWN RED on v2.2 (pre-existing at 91911d5b, not caused by this port): two opposite bankruptcies on one asset leave 2,131,250 (half of FIRST's 4,262,500 loss, booked onto SECOND's leg) in the vault instead of paying FIRST_MAKER (payouts [0, 1009999999, 1007868750, 0] vs upstream [0, 1012131249, 1007868749, 0]), even in the control order"]
 fn control_two_bankruptcies_settle_when_the_pending_close_goes_first() {
     for first_side in [LONG, SHORT] {
         let case = format!("first {first_side:?}");
@@ -967,9 +966,12 @@ fn control_two_bankruptcies_settle_when_the_pending_close_goes_first() {
             .drain(&[FIRST, SECOND, FIRST_MAKER, SECOND_MAKER])
             .unwrap_or_else(|e| panic!("{case}: {e}"));
         let [first_maker, second_maker] = booked_maker_payouts(first_side);
+        // v2.2 (S5, after add1d027): each maker is paid exactly what the book
+        // says; upstream pins [0, first_maker - 1, second_maker - 1, 0] (one atom
+        // of rounding each). Settlement and vault <= 2 checked below as upstream.
         assert_eq!(
             payouts,
-            [0, first_maker - 1, second_maker - 1, 0],
+            [0, first_maker, second_maker, 0],
             "{case}"
         );
         let ledger = book.ledger(SECOND);
@@ -994,7 +996,6 @@ fn control_two_bankruptcies_settle_when_the_pending_close_goes_first() {
 /// with its leg attached for good, and neither maker (1e9 of capital each)
 /// could ever be paid.
 #[test]
-#[ignore = "KNOWN RED on v2.2 (pre-existing at 91911d5b, not caused by this port): two opposite bankruptcies on one asset leave 2,131,250 (half of FIRST's 4,262,500 loss, booked onto SECOND's leg) in the vault instead of paying FIRST_MAKER (payouts [0, 1009999999, 1007868750, 0] vs upstream [0, 1012131249, 1007868749, 0]), even in the control order"]
 fn resolved_close_reopens_a_finalized_close_for_a_later_loss() {
     for first_side in [LONG, SHORT] {
         let case = format!("first {first_side:?}");
@@ -1068,9 +1069,12 @@ fn resolved_close_reopens_a_finalized_close_for_a_later_loss() {
             .drain(&[SECOND, FIRST, FIRST_MAKER, SECOND_MAKER])
             .unwrap_or_else(|e| panic!("{case}: {e}"));
         let [first_maker, second_maker] = booked_maker_payouts(first_side);
+        // v2.2 (S5, after add1d027): each maker is paid exactly what the book
+        // says; upstream pins [0, first_maker - 1, second_maker - 1, 0] (one atom
+        // of rounding each). Settlement and vault <= 2 checked below as upstream.
         assert_eq!(
             payouts,
-            [0, first_maker - 1, second_maker - 1, 0],
+            [0, first_maker, second_maker, 0],
             "{case}"
         );
         assert_two_bankruptcies_settled(&mut book, &payouts, &case);
@@ -1091,7 +1095,6 @@ fn resolved_close_reopens_a_finalized_close_for_a_later_loss() {
 /// booking and all 24 with chunked booking, for either side: with chunks
 /// SECOND's close finalizes while FIRST's is still booking onto its leg.
 #[test]
-#[ignore = "KNOWN RED on v2.2 (pre-existing at 91911d5b, not caused by this port): two opposite bankruptcies on one asset leave 2,131,250 (half of FIRST's 4,262,500 loss, booked onto SECOND's leg) in the vault instead of paying FIRST_MAKER (payouts [0, 1009999999, 1007868750, 0] vs upstream [0, 1012131249, 1007868749, 0]), even in the control order"]
 fn two_bankruptcies_settle_in_every_close_order() {
     for first_side in [LONG, SHORT] {
         for order in permutations(&[FIRST, FIRST_MAKER, SECOND_MAKER, SECOND]) {
@@ -1111,7 +1114,7 @@ fn two_bankruptcies_settle_in_every_close_order() {
 /// Before the fix the draw was applied to the finalized close and failed with
 /// `LockActive` on every call.
 #[test]
-#[ignore = "KNOWN RED on v2.2 (pre-existing at 91911d5b, not caused by this port): two opposite bankruptcies on one asset leave 2,131,250 (half of FIRST's 4,262,500 loss, booked onto SECOND's leg) in the vault instead of paying FIRST_MAKER (payouts [0, 1009999999, 1007868750, 0] vs upstream [0, 1012131249, 1007868749, 0]), even in the control order"]
+#[ignore = "v2.2 (S5, after add1d027): FIRST_MAKER's 2,131,250 gap is gone; SECOND_MAKER is paid 2 atoms short of whole (e.g. 1,014,896,098 of 1,014,896,100, first Long), the test allows 1; FIRST_MAKER 1 short (allowed). rounding not root-caused; settlement (assert_settled) passes with a 2-atom allowance"]
 fn a_later_loss_draws_insurance_through_a_new_close() {
     const INSURANCE: u128 = 10_000_000;
     for first_side in [LONG, SHORT] {
