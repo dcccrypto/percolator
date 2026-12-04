@@ -12590,15 +12590,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         })
     }
 
-    /// Whether a stored position on `domain`'s asset, on either side, has not
-    /// settled the asset's latest K/F change. Such a position can hold a gain
-    /// that is not registered as a claim yet. (upstream 827a125f)
-    fn asset_has_unsettled_kf_position(&self, domain: usize) -> V16Result<bool> {
-        let (asset_index, _) = self.domain_asset_side(domain)?;
-        let asset = &self.markets[asset_index].engine_slot().asset;
-        Ok(asset.stale_account_count_long.get() != 0 || asset.stale_account_count_short.get() != 0)
-    }
-
     /// upstream 5e3af071 `release_provider_principal_after`: fresh reserved backing that leaves
     /// a domain without being consumed (an expiry or an impairment; a withdrawal subtracts its
     /// own amount) takes provider principal with it, so the S10 mirror never counts principal
@@ -12908,14 +12899,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// liens already cover. #250 changes how claims are credited, not what a
     /// provider may take out; the watermark is the one this gate has always had.
     ///
-    /// In Live mode the watermark is not enough while a position on the
-    /// domain's asset has not settled the latest K/F change. It counts
-    /// registered claims only, and a gain is registered when its account is
-    /// refreshed: between the loser's refresh and the winner's, the loser's
-    /// payment is covered by no claim, yet it is owed to that gain and not to
-    /// the provider. In that window the amount is capped at the domain's
-    /// provider principal (the S10 mirror). With every position settled,
-    /// backing above the watermark is nobody else's, as before. (upstream 827a125f)
+    /// In every mode the amount is capped at the domain's provider principal
+    /// (the S10 mirror). Fresh backing beyond it was paid in by the domain's
+    /// losers; it is never the provider's or the backing authority's, and it
+    /// lapses into the junior pool with the bucket. (upstream 189ddaf1, Fix C;
+    /// replaces the 827a125f Live window rule)
     pub fn withdraw_fresh_counterparty_backing_not_atomic(
         &mut self,
         domain: usize,
@@ -12926,16 +12914,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::InvalidConfig);
         }
         let backing_num = V16Core::bound_num_from_amount(amount)?;
-        // upstream 827a125f: in Live, fresh backing beyond provider principal was paid in by
-        // the domain's losers. While a position on this asset has not settled the latest K/F
-        // change, some of it may be owed to a gain that is not registered as a claim yet,
-        // which the claim watermark below cannot see: only provider principal may leave.
-        // Once every position is settled every gain is a registered claim and the watermark
-        // is exact.
-        if decode_market_mode(self.header.mode)? == MarketModeV16::Live
-            && backing_num > self.provider_principal_for_domain(domain)?
-            && self.asset_has_unsettled_kf_position(domain)?
-        {
+        // upstream 189ddaf1 (Fix C): only provider principal may leave, in every mode. Fresh
+        // backing beyond it was paid in by the domain's losers for the gains on the other side,
+        // registered as claims or not: a gain becomes a claim only when its account is
+        // refreshed, and a gain that reaches an account already insolvent can be burned
+        // against its older loss before its losers pay (issue #274 residual), leaving their
+        // payment covered by no claim. It is never the provider's or the domain's backing
+        // authority's; it stays in the domain and lapses into the junior pool with the bucket.
+        if backing_num > self.provider_principal_for_domain(domain)? {
             return Err(V16Error::LockActive);
         }
         // upstream b22bef7d (#249): in Resolved the ordinary path is held to the same
@@ -13519,9 +13505,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                         .positive_claim_bound_num,
                 )
                 .ok_or(V16Error::ArithmeticOverflow)?;
+        // upstream 189ddaf1 (Fix C): never more than provider principal: what the losers
+        // paid in beyond it is not the provider's (`withdraw_fresh_counterparty_backing_not_atomic`).
         Ok(bucket
             .fresh_unliened_backing_num
             .saturating_sub(reserve_num)
+            .min(self.provider_principal_for_domain(domain)?)
             / BOUND_SCALE)
     }
 

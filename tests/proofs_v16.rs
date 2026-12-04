@@ -6547,6 +6547,8 @@ fn proof_v16_public_counterparty_backing_withdraw_debits_vault_and_scaled_source
             credit_rate_num: CREDIT_RATE_SCALE,
             ..SourceCreditStateV16::EMPTY
         });
+    // upstream 189ddaf1 (Fix C): the backing is a provider's deposit: all of it is provider principal.
+    markets[0].engine.provider_principal_long = V16PodU128::new(backing_num);
     let vault_before = header.vault.get();
     let c_tot_before = header.c_tot.get();
     let insurance_before = header.insurance.get();
@@ -6589,6 +6591,10 @@ fn proof_v16_public_counterparty_backing_withdraw_debits_vault_and_scaled_source
     assert_eq!(source.provider_receivable_num, 0);
     assert_eq!(source.credit_rate_num, CREDIT_RATE_SCALE);
     assert_eq!(source.credit_epoch, 1);
+    assert_eq!(
+        market.markets[0].engine.provider_principal_long.get(),
+        remaining_num
+    );
     if remaining_num == 0 {
         assert_eq!(bucket.status, BackingBucketStatusV16::Empty);
         assert_eq!(bucket.expiry_slot, 0);
@@ -6635,6 +6641,8 @@ fn proof_v16_public_counterparty_backing_withdraw_rejects_underbacking_source_cl
             credit_rate_num: CREDIT_RATE_SCALE,
             ..SourceCreditStateV16::EMPTY
         });
+    // upstream 189ddaf1 (Fix C): all of it provider principal, so the principal cap does not refuse.
+    markets[0].engine.provider_principal_long = V16PodU128::new(backing_num);
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
 
     let result = market.withdraw_fresh_counterparty_backing_not_atomic(0, withdraw);
@@ -6648,6 +6656,278 @@ fn proof_v16_public_counterparty_backing_withdraw_rejects_underbacking_source_cl
         "public counterparty backing withdraw rejects nontrivial underbacking"
     );
     assert_eq!(result, Err(V16Error::LockActive));
+}
+
+// upstream 189ddaf1 (Fix C): the two restated principal-cap proofs. The fork never had their
+// predecessors (827a125f window proof, 9a219cca twin-rule proof); taken in their Fix C form.
+// In Live with every position settled, a domain can still hold loser-paid backing
+// beyond its claims: a payment that a reversal stranded there (the payer's regain
+// is claimed on the twin domain, which nobody else funds), or a payment for a gain
+// that was burned against its winner's older loss before the payment arrived (the
+// issue #274 residual). None of it is the withdrawer's: the provider exit pays out
+// provider principal and nothing beyond it, whatever the twin is owed, and refuses
+// before the route touches a byte. Backing 1..=4 with no registered claim (so the
+// claim watermark cannot refuse), principal 0..=backing, withdrawal 1..=backing,
+// and six twin states from fully backed to nothing behind three atoms of claims. A
+// withdrawal within principal always succeeds and leaves the loser-paid backing as
+// it was.
+#[kani::proof]
+#[kani::unwind(48)]
+#[kani::solver(cadical)]
+fn proof_v16_public_live_settled_backing_withdraw_never_takes_loser_paid_backing() {
+    let backing_raw: u8 = kani::any();
+    let principal_raw: u8 = kani::any();
+    let withdraw_raw: u8 = kani::any();
+    let twin_case: u8 = kani::any();
+    kani::assume((1..=4).contains(&backing_raw));
+    kani::assume(principal_raw <= backing_raw);
+    kani::assume((1..=4).contains(&withdraw_raw));
+    kani::assume(withdraw_raw <= backing_raw);
+    kani::assume(twin_case < 6);
+    // (claims on the twin, backing it holds, its stored credit rate)
+    let (twin_claim_raw, twin_backing_raw, twin_rate): (u8, u8, u128) = match twin_case {
+        0 => (0, 0, CREDIT_RATE_SCALE),
+        1 => (1, 0, 0),
+        2 => (2, 0, 0),
+        3 => (2, 1, CREDIT_RATE_SCALE / 2),
+        4 => (2, 2, CREDIT_RATE_SCALE),
+        _ => (3, 0, 0),
+    };
+    let backing_num = backing_raw as u128 * BOUND_SCALE;
+    let principal_num = principal_raw as u128 * BOUND_SCALE;
+    let withdraw = withdraw_raw as u128;
+    let withdraw_num = withdraw * BOUND_SCALE;
+    let twin_claim_num = twin_claim_raw as u128 * BOUND_SCALE;
+    let twin_backing_num = twin_backing_raw as u128 * BOUND_SCALE;
+    let (mut header, mut markets) = one_market_only_fixture();
+    let market_id = markets[0].engine.asset.market_id.get();
+    header.vault = V16PodU128::new(backing_raw as u128 + twin_claim_raw as u128);
+    header.source_fresh_backing_total_num = V16PodU128::new(backing_num + twin_backing_num);
+    header.source_claim_bound_total_num = V16PodU128::new(twin_claim_num);
+    header.pnl_pos_tot = V16PodU128::new(twin_claim_raw as u128);
+    header.pnl_pos_bound_tot = V16PodU128::new(twin_claim_raw as u128);
+    header.pnl_pos_bound_tot_num = V16PodU128::new(twin_claim_num);
+    markets[0].engine.backing_long = BackingBucketV16Account::from_runtime(&BackingBucketV16 {
+        market_id,
+        fresh_unliened_backing_num: backing_num,
+        expiry_slot: 10,
+        status: BackingBucketStatusV16::Fresh,
+        ..BackingBucketV16::EMPTY
+    });
+    markets[0].engine.source_credit_long =
+        SourceCreditStateV16Account::from_runtime(&SourceCreditStateV16 {
+            fresh_reserved_backing_num: backing_num,
+            credit_rate_num: CREDIT_RATE_SCALE,
+            ..SourceCreditStateV16::EMPTY
+        });
+    markets[0].engine.provider_principal_long = V16PodU128::new(principal_num);
+    if twin_backing_raw != 0 {
+        markets[0].engine.backing_short =
+            BackingBucketV16Account::from_runtime(&BackingBucketV16 {
+                market_id,
+                fresh_unliened_backing_num: twin_backing_num,
+                expiry_slot: 10,
+                status: BackingBucketStatusV16::Fresh,
+                ..BackingBucketV16::EMPTY
+            });
+    }
+    markets[0].engine.source_credit_short =
+        SourceCreditStateV16Account::from_runtime(&SourceCreditStateV16 {
+            positive_claim_bound_num: twin_claim_num,
+            exact_positive_claim_num: twin_claim_num,
+            fresh_reserved_backing_num: twin_backing_num,
+            credit_rate_num: twin_rate,
+            ..SourceCreditStateV16::EMPTY
+        });
+    let h0 = header;
+    let s0 = markets[0].engine;
+    assert_eq!(
+        MarketGroupV16ViewMut::new(&mut header, &mut markets).validate_shape(),
+        Ok(())
+    );
+
+    let result = MarketGroupV16ViewMut::new(&mut header, &mut markets)
+        .withdraw_fresh_counterparty_backing_not_atomic(0, withdraw);
+
+    let stranded_raw = backing_raw - principal_raw;
+    let owed_raw = stranded_raw.min(twin_claim_raw - twin_backing_raw);
+    let past_principal = withdraw_raw > principal_raw;
+    kani::cover!(
+        past_principal && principal_raw == 0 && owed_raw != 0,
+        "a caller with no principal cannot take a stranded payment"
+    );
+    kani::cover!(
+        past_principal && principal_raw != 0 && owed_raw != 0,
+        "a provider cannot take a stranded payment on top of its principal"
+    );
+    kani::cover!(
+        past_principal && owed_raw == 0,
+        "the twin is owed nothing: still nothing past principal leaves"
+    );
+    kani::cover!(
+        !past_principal && owed_raw != 0,
+        "principal leaves beside a stranded payment"
+    );
+    if !past_principal {
+        assert_eq!(result, Ok(()));
+        let reserved_after = markets[0]
+            .engine
+            .source_credit_long
+            .fresh_reserved_backing_num
+            .get();
+        let principal_after = markets[0].engine.provider_principal_long.get();
+        assert_eq!(reserved_after, backing_num - withdraw_num);
+        assert_eq!(principal_after, principal_num - withdraw_num);
+        // What the losers paid in is exactly what it was.
+        assert_eq!(
+            reserved_after - principal_after,
+            backing_num - principal_num
+        );
+        // The twin domain is not touched.
+        assert!(
+            markets[0].engine.source_credit_short == s0.source_credit_short
+                && markets[0].engine.backing_short == s0.backing_short
+        );
+    } else {
+        assert_eq!(result, Err(V16Error::LockActive));
+        assert!(kani_eq_market_group_v16_header_account(&h0, &header));
+        assert!(kani_eq_engine_asset_slot_v16_account(
+            &s0,
+            &markets[0].engine
+        ));
+    }
+}
+
+// In Live, the provider exit pays out provider principal and nothing above it, and
+// refuses before the route touches a byte. While a stored position on the asset
+// has not settled the latest K/F change, a gain may exist that is not registered
+// as a claim yet, so the claim watermark cannot protect what the domain's losers
+// paid in; and with every position settled, what they paid in beyond the claims
+// still belongs to the gains it paid for (a gain burned against its winner's
+// older loss, a payment a reversal stranded). Backing 1..=8, principal
+// 0..=backing, withdrawal 1..=backing, no registered claim (so nothing but this
+// rule can refuse), and one stored position: unsettled on either side, or
+// settled. The same withdrawals within principal succeed:
+// proof_v16_public_counterparty_backing_withdraw_debits_vault_and_scaled_source_state.
+#[kani::proof]
+#[kani::unwind(48)]
+#[kani::solver(cadical)]
+fn proof_v16_public_live_backing_withdraw_is_capped_at_principal() {
+    let backing_raw: u8 = kani::any();
+    let principal_raw: u8 = kani::any();
+    let withdraw_raw: u8 = kani::any();
+    let position_case: u8 = kani::any();
+    kani::assume(position_case < 3);
+    kani::assume((1..=8).contains(&backing_raw));
+    kani::assume(principal_raw <= backing_raw);
+    kani::assume((1..=8).contains(&withdraw_raw));
+    kani::assume(withdraw_raw <= backing_raw);
+    let backing_num = backing_raw as u128 * BOUND_SCALE;
+    let principal_num = principal_raw as u128 * BOUND_SCALE;
+    let withdraw = withdraw_raw as u128;
+    let withdraw_num = withdraw * BOUND_SCALE;
+    let (mut header, mut markets) = one_market_only_fixture();
+    let market_id = markets[0].engine.asset.market_id.get();
+    header.vault = V16PodU128::new(backing_raw as u128);
+    header.source_fresh_backing_total_num = V16PodU128::new(backing_num);
+    markets[0].engine.backing_long = BackingBucketV16Account::from_runtime(&BackingBucketV16 {
+        market_id,
+        fresh_unliened_backing_num: backing_num,
+        expiry_slot: 10,
+        status: BackingBucketStatusV16::Fresh,
+        ..BackingBucketV16::EMPTY
+    });
+    markets[0].engine.source_credit_long =
+        SourceCreditStateV16Account::from_runtime(&SourceCreditStateV16 {
+            fresh_reserved_backing_num: backing_num,
+            credit_rate_num: CREDIT_RATE_SCALE,
+            ..SourceCreditStateV16::EMPTY
+        });
+    markets[0].engine.provider_principal_long = V16PodU128::new(principal_num);
+    // One stored position: unsettled on the long side (0) or the short side (1),
+    // or settled (2). The header counts a stored position among the
+    // resolved-payout blockers, and an unsettled one a second time.
+    match position_case {
+        0 => {
+            markets[0].engine.asset.stored_pos_count_long = V16PodU64::new(1);
+            markets[0].engine.asset.stale_account_count_long = V16PodU64::new(1);
+            // v2.2 KF drift shape: a Normal side's stale weight covers its stale count.
+            markets[0].engine.kf_drift_long.stale_weight = V16PodU128::new(1);
+            header.resolved_payout_blocker_count = V16PodU64::new(2);
+        }
+        1 => {
+            markets[0].engine.asset.stored_pos_count_short = V16PodU64::new(1);
+            markets[0].engine.asset.stale_account_count_short = V16PodU64::new(1);
+            // v2.2 KF drift shape: a Normal side's stale weight covers its stale count.
+            markets[0].engine.kf_drift_short.stale_weight = V16PodU128::new(1);
+            header.resolved_payout_blocker_count = V16PodU64::new(2);
+        }
+        _ => {
+            markets[0].engine.asset.stored_pos_count_long = V16PodU64::new(1);
+            header.resolved_payout_blocker_count = V16PodU64::new(1);
+        }
+    }
+    let h0 = header;
+    let s0 = markets[0].engine;
+    assert_eq!(
+        MarketGroupV16ViewMut::new(&mut header, &mut markets).validate_shape(),
+        Ok(())
+    );
+
+    let result = MarketGroupV16ViewMut::new(&mut header, &mut markets)
+        .withdraw_fresh_counterparty_backing_not_atomic(0, withdraw);
+
+    kani::cover!(
+        principal_raw == 0 && position_case < 2,
+        "nothing leaves loser-paid backing while a position is unsettled"
+    );
+    kani::cover!(
+        principal_raw == 0 && position_case == 2,
+        "nothing leaves loser-paid backing with every position settled"
+    );
+    kani::cover!(
+        principal_raw != 0 && withdraw_raw > principal_raw && position_case == 0,
+        "a withdrawal past a nonzero principal is refused, unsettled long"
+    );
+    kani::cover!(
+        principal_raw != 0 && withdraw_raw > principal_raw && position_case == 1,
+        "a withdrawal past a nonzero principal is refused, unsettled short"
+    );
+    kani::cover!(
+        principal_raw != 0 && withdraw_raw > principal_raw && position_case == 2,
+        "a withdrawal past a nonzero principal is refused, settled"
+    );
+    kani::cover!(
+        withdraw_raw <= principal_raw && principal_raw < backing_raw,
+        "principal leaves and the loser-paid backing stays"
+    );
+    if withdraw_raw > principal_raw {
+        assert_eq!(result, Err(V16Error::LockActive));
+        assert!(kani_eq_market_group_v16_header_account(&h0, &header));
+        assert!(kani_eq_engine_asset_slot_v16_account(
+            &s0,
+            &markets[0].engine
+        ));
+        assert_eq!(
+            markets[0].engine.provider_principal_long.get(),
+            principal_num
+        );
+    } else {
+        assert_eq!(result, Ok(()));
+        let reserved_after = markets[0]
+            .engine
+            .source_credit_long
+            .fresh_reserved_backing_num
+            .get();
+        let principal_after = markets[0].engine.provider_principal_long.get();
+        assert_eq!(reserved_after, backing_num - withdraw_num);
+        assert_eq!(principal_after, principal_num - withdraw_num);
+        // What the losers paid in is exactly what it was.
+        assert_eq!(
+            reserved_after - principal_after,
+            backing_num - principal_num
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6820,7 +7100,8 @@ fn proof_v16_provider_flows_move_the_floor_with_the_principal() {
 // 1..=4 with exact claims 0..=backing at the full rate, any principal and any
 // stored floor 0..=6 (so also a stored floor above the protection, which is what
 // an earlier view leaves when its last write lowered protection), withdrawal
-// 1..=backing. A refused withdrawal touches nothing, the floor included.
+// 1..=backing. A refused withdrawal (past the claim watermark or past provider
+// principal) touches nothing, the floor included.
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
@@ -6877,7 +7158,7 @@ fn proof_v16_public_backing_withdraw_brings_the_floor_up_to_date_once_then_lower
         .withdraw_fresh_counterparty_backing_not_atomic(0, withdraw);
 
     let protection_before = principal_num.min(backing_num - claim_num);
-    let covered_after = backing_raw - withdraw_raw >= claim_raw;
+    let covered_after = backing_raw - withdraw_raw >= claim_raw && withdraw_raw <= principal_raw;
     kani::cover!(
         covered_after && floor_num > protection_before,
         "a stored floor above the protection is lowered to it first"
@@ -6890,7 +7171,14 @@ fn proof_v16_public_backing_withdraw_brings_the_floor_up_to_date_once_then_lower
         covered_after && floor_num.min(protection_before) < withdraw_num,
         "a withdrawal beyond the floor leaves zero"
     );
-    kani::cover!(!covered_after, "the claim watermark refuses");
+    kani::cover!(
+        backing_raw - withdraw_raw < claim_raw && withdraw_raw <= principal_raw,
+        "the claim watermark refuses"
+    );
+    kani::cover!(
+        backing_raw - withdraw_raw >= claim_raw && withdraw_raw > principal_raw,
+        "the principal cap refuses"
+    );
     if covered_after {
         assert_eq!(result, Ok(()));
         let engine = &markets[0].engine;
