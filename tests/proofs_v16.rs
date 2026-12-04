@@ -6930,6 +6930,83 @@ fn proof_v16_public_live_backing_withdraw_is_capped_at_principal() {
     }
 }
 
+// upstream 42e89adc (Fix C) proves AC.provider_exit_principal in the closure layer
+// (src/v16_proofs.rs, T62 header stubs, feature "closure"), none of which the fork has.
+// Fork stand-in over the public route: the provider exit never pays out more than the
+// domain's provider principal, in Live and in Resolved. Backing 1..=4 with exact claims
+// 0..=backing at the full rate, any principal 0..=6 (also above the backing, which the
+// S10 mirror allows), withdrawal 1..=4. An Ok return pays at most the principal read
+// before the call, and a refusal touches nothing.
+#[kani::proof]
+#[kani::unwind(48)]
+#[kani::solver(cadical)]
+fn proof_v16_provider_exit_never_pays_out_more_than_provider_principal() {
+    let backing_raw: u8 = kani::any();
+    let claim_raw: u8 = kani::any();
+    let principal_raw: u8 = kani::any();
+    let withdraw_raw: u8 = kani::any();
+    let resolved: bool = kani::any();
+    kani::assume((1..=4).contains(&backing_raw));
+    kani::assume(claim_raw <= backing_raw);
+    kani::assume(principal_raw <= 6);
+    kani::assume((1..=4).contains(&withdraw_raw));
+    let backing_num = backing_raw as u128 * BOUND_SCALE;
+    let claim_num = claim_raw as u128 * BOUND_SCALE;
+    let principal_num = principal_raw as u128 * BOUND_SCALE;
+    let withdraw = withdraw_raw as u128;
+    let (mut header, mut markets) = one_market_only_fixture();
+    let market_id = markets[0].engine.asset.market_id.get();
+    header.vault = V16PodU128::new(backing_raw as u128 + claim_raw as u128);
+    header.source_fresh_backing_total_num = V16PodU128::new(backing_num);
+    header.source_claim_bound_total_num = V16PodU128::new(claim_num);
+    header.pnl_pos_tot = V16PodU128::new(claim_raw as u128);
+    header.pnl_matured_pos_tot = V16PodU128::new(claim_raw as u128);
+    header.pnl_pos_bound_tot = V16PodU128::new(claim_raw as u128);
+    header.pnl_pos_bound_tot_num = V16PodU128::new(claim_num);
+    if resolved {
+        header.mode = 1; // Resolved
+        header.resolved_slot = header.current_slot;
+    }
+    markets[0].engine.backing_long = BackingBucketV16Account::from_runtime(&BackingBucketV16 {
+        market_id,
+        fresh_unliened_backing_num: backing_num,
+        expiry_slot: 10,
+        status: BackingBucketStatusV16::Fresh,
+        ..BackingBucketV16::EMPTY
+    });
+    markets[0].engine.source_credit_long =
+        SourceCreditStateV16Account::from_runtime(&SourceCreditStateV16 {
+            positive_claim_bound_num: claim_num,
+            exact_positive_claim_num: claim_num,
+            fresh_reserved_backing_num: backing_num,
+            credit_rate_num: CREDIT_RATE_SCALE,
+            ..SourceCreditStateV16::EMPTY
+        });
+    markets[0].engine.provider_principal_long = V16PodU128::new(principal_num);
+    let h0 = header;
+    let s0 = markets[0].engine;
+
+    let result = MarketGroupV16ViewMut::new(&mut header, &mut markets)
+        .withdraw_fresh_counterparty_backing_not_atomic(0, withdraw);
+
+    kani::cover!(result.is_ok() && !resolved, "Ok is reached in Live");
+    kani::cover!(result.is_ok() && resolved, "Ok is reached in Resolved");
+    kani::cover!(
+        result.is_err() && withdraw_raw > principal_raw && withdraw_raw <= backing_raw - claim_raw,
+        "the principal cap alone refuses"
+    );
+    if result.is_ok() {
+        assert!(withdraw * BOUND_SCALE <= principal_num);
+        assert_eq!(header.vault.get(), h0.vault.get() - withdraw);
+    } else {
+        assert!(kani_eq_market_group_v16_header_account(&h0, &header));
+        assert!(kani_eq_engine_asset_slot_v16_account(
+            &s0,
+            &markets[0].engine
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Provider-protection floor (percolator-prog#382; upstream e18a3b98).
 //
