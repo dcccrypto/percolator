@@ -22128,3 +22128,49 @@ fn proof_v16_resolved_stranded_loser_backing_backs_the_twin_claims_in_part() {
     assert_eq!((stranded, moved), (1, 1));
 }
 
+// upstream c6c0dd3c (tests/proofs_v16.rs): the two canonicalization routes refuse a Live
+// asset without writing. Ported with #170 (35c42e20), which adds the spent-history route;
+// until then no harness called canonicalize_spent_backing_history_not_atomic on v2.2.
+/// One canonicalization route on the one-asset fixture: asset 0 is Active, index 1 is not an asset.
+/// The index is concrete in each call: a symbolic index makes the asset record that the route
+/// reads symbolic too, and with it the whole rewrite behind the gate.
+fn canonicalization_of_a_live_asset_is_rejected_without_mutation(spent_history: bool) {
+    let (mut header, mut markets) = one_market_only_fixture();
+    let h0 = header;
+    let s0 = markets[0].engine;
+    for (asset_index, expected) in [
+        (0usize, V16Error::LockActive),
+        (1usize, V16Error::InvalidLeg),
+    ] {
+        let result = {
+            let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+            if spent_history {
+                market.canonicalize_spent_backing_history_not_atomic(asset_index)
+            } else {
+                market.canonicalize_retired_empty_asset_slot_not_atomic(asset_index)
+            }
+        };
+        assert_eq!(result, Err(expected));
+        assert!(kani_eq_market_group_v16_header_account(&h0, &header));
+        assert!(kani_eq_engine_asset_slot_v16_account(
+            &s0,
+            &markets[0].engine
+        ));
+    }
+}
+
+// The retired-slot canonicalization refuses an Active asset and an index that is not an asset.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(cadical)]
+fn proof_v16_canonicalizing_the_slot_of_an_active_asset_is_rejected_without_mutation() {
+    canonicalization_of_a_live_asset_is_rejected_without_mutation(false);
+}
+
+// So does the spent-backing-history canonicalization.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(cadical)]
+fn proof_v16_canonicalizing_the_backing_history_of_an_active_asset_is_rejected_without_mutation() {
+    canonicalization_of_a_live_asset_is_rejected_without_mutation(true);
+}
