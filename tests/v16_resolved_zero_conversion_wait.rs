@@ -270,6 +270,32 @@ impl World {
         }
     }
 
+    /// v2.2 fixture adaptation (S3 #260 batch). Upstream's worlds have a loser
+    /// close first in Resolved, before any winner attributed a claim, so its
+    /// payment goes to the junior residual. On v2.2 a loser's payment funds the
+    /// winners' domain whenever creditor legs are still stored (the narrowed
+    /// 94979ede (a) split), so that close order leaves the domain fully backed.
+    /// The same resolved state is reached in Live instead: the loser refreshes
+    /// (its loss becomes backing of `domain` with no claim attributed), the
+    /// bucket lapses at the same mark, and a keeper expires it, which moves the
+    /// payment out of the senior stack into the junior pool. The loser's later
+    /// resolved close then pays it its remaining capital, as upstream's does.
+    fn lapse_live_loss_to_junior(&mut self, loser: usize, domain: usize, marks: &[u64]) {
+        self.on(loser, |m, a| m.full_account_refresh_not_atomic(a).map(|_| ()))
+            .unwrap();
+        assert_eq!(self.domain(domain).0, 0, "no claim attributed yet");
+        assert_eq!(self.bucket(domain).status, BackingBucketStatusV16::Fresh);
+        let expiry = self.bucket(domain).expiry_slot;
+        while self.header.current_slot.get() < expiry {
+            self.mark(marks);
+        }
+        let now = self.header.current_slot.get();
+        self.exec(|m, _| m.expire_source_backing_bucket_not_atomic(domain, now))
+            .unwrap();
+        assert_eq!(self.domain(domain), (0, 0));
+        assert_eq!(self.bucket(domain).status, BackingBucketStatusV16::Expired);
+    }
+
     fn settled(&self, i: usize) -> bool {
         let a = &self.accounts[i];
         a.capital.get() == 0
@@ -351,6 +377,9 @@ fn dust_world(dust_q: u128) -> World {
     w.trade(0, L2, W, 1_000 * UNIT);
     w.trade(0, L2, X, dust_q);
     w.mark(&[95]);
+    // v2.2: L1's 5_000 reaches the junior pool through a lapsed Live bucket
+    // (see `lapse_live_loss_to_junior`); upstream gets there by closing L1 first.
+    w.lapse_live_loss_to_junior(L1, 0, &[95]);
     w.resolve();
     w
 }
@@ -681,6 +710,8 @@ fn two_dust_claims_do_not_wait_for_each_other() {
         w.trade(0, L1, X2, UNIT / 5);
         w.trade(0, L2, W, 800 * UNIT);
         w.mark(&[95]);
+        // v2.2: L1's 6_002 reaches the junior pool through a lapsed Live bucket.
+        w.lapse_live_loss_to_junior(L1, 0, &[95]);
         let resolved_slot = w.resolve();
 
         assert_eq!(
@@ -752,13 +783,18 @@ fn a_single_atom_of_backing_does_not_make_every_claimant_wait() {
     w.trade(0, L, W1, 1_000 * UNIT);
     w.trade(0, L, W2, 1_000 * UNIT);
     w.mark(&[95]);
+    // v2.2: L's 10_000 reaches the junior pool through a lapsed Live bucket.
+    w.lapse_live_loss_to_junior(L, 0, &[95]);
     let resolved_slot = w.resolve();
     assert_eq!(
         w.close(L),
         Ok(ResolvedCloseOutcomeV16::Closed { payout: 990_000 })
     );
     assert_eq!(w.close(W1), Ok(ResolvedCloseOutcomeV16::ProgressOnly));
-    assert_eq!(w.bucket(0).status, BackingBucketStatusV16::Empty);
+    // v2.2: the winners' domain is terminal because its bucket lapsed
+    // (Expired) rather than because it never held backing (Empty, #220);
+    // either way their claims are junior.
+    assert_eq!(w.bucket(0).status, BackingBucketStatusV16::Expired);
 
     w.exec(|m, _| m.deposit_fresh_counterparty_backing_not_atomic(0, 1, u64::MAX))
         .unwrap();
@@ -1142,10 +1178,14 @@ mod every_close_order {
                 if let Some((at, atoms)) = plan.deposit {
                     if at == calls
                         && w.exec(|m, _| {
+                            // v2.2: upstream #219 (c054c8c3, every bucket lapses
+                            // at resolved_slot + horizon) is not on v2.2, so a
+                            // u64::MAX expiry would never lapse; deposit at the
+                            // expiry #219 gives it.
                             m.deposit_fresh_counterparty_backing_not_atomic(
                                 winners_domain,
                                 atoms,
-                                u64::MAX,
+                                resolved_slot + HORIZON,
                             )
                         })
                         .is_ok()
