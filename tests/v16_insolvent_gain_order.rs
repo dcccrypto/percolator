@@ -23,7 +23,7 @@
 
 mod kf_world;
 use kf_world::*;
-use percolator::{V16Config, V16Error};
+use percolator::{BackingBucketStatusV16, V16Config, V16Error};
 
 #[derive(Clone, Copy, Debug)]
 enum Backing {
@@ -140,12 +140,7 @@ fn run(
     principal_back: bool,
     tag: &str,
 ) -> WindDown {
-    for &i in order {
-        w.crank(i);
-    }
-    for i in 0..n {
-        w.crank(i);
-    }
+    crank_with_keeper_expiry(&mut w, order, n);
     let account_deposits: u128 = deposited_by_accounts(&w);
     let principal = w.provider.clone();
     let all: Vec<usize> = (0..n).collect();
@@ -172,6 +167,29 @@ fn run(
         "{tag} {order:?}: value is conserved"
     );
     out
+}
+
+/// Our v2.2 narrowed F-LIVE-2 (c6b9dd8f, 20 Oct) does not expire a lapsed-but-Fresh bucket inside
+/// loss booking, as upstream 13ebf86b does: a loser's crank into such a bucket is refused
+/// (LockActive) until someone expires the bucket permissionlessly (wrapper tag 89, or a claim
+/// holder's crank). The Lapsing fixtures here deposit backing that lapses during the rise, so in
+/// the crank phase this test does what that keeper would: it expires every lapsed Fresh bucket
+/// before the cranks. Nothing else changes; the engine is untouched.
+fn crank_with_keeper_expiry(w: &mut World, order: &[usize], n: usize) {
+    for d in 0..w.provider.len() {
+        let b = w.bucket(d);
+        if b.status == BackingBucketStatusV16::Fresh && b.expiry_slot <= w.slot {
+            let now = w.slot;
+            w.op(|m, _| m.expire_source_backing_bucket_not_atomic(d, now))
+                .unwrap_or_else(|e| panic!("keeper expiry of domain {d}: {e:?}"));
+        }
+    }
+    for &i in order {
+        w.crank(i);
+    }
+    for i in 0..n {
+        w.crank(i);
+    }
 }
 
 /// What the accounts deposited: the world's books start each account's equity at its deposit,
