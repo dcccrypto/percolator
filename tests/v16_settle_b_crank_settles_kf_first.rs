@@ -161,10 +161,15 @@ fn run_lapsed(loser_first: bool) -> Result<WindDown, String> {
 
 #[test]
 // v2.2 fork: the provider's lapsed bucket sits in the winner's latent favorable domain, not its
-// source roster. Expiring latent-domain backing is upstream #243 (ea8cc9c5), which v2.2 rc23 does
-// not have (parked in dcccrypto#311). On rc23 winner-first fails Stale on the winner's Refresh and
-// loser-first fails LockActive on the loser's first crank, with or without the SettleB K/F step.
-#[ignore = "needs upstream #243 ea8cc9c5 latent-domain expiry (not on v2.2 rc23)"]
+// source roster. Expiring latent-domain backing is upstream #243 (ea8cc9c5); on rc23 winner-first
+// failed Stale on the winner's Refresh. With #243 ported (S3 #260 batch) winner-first passes.
+// Loser-first still fails LockActive on the loser's first crank: its loss books into the lapsed
+// but still-Fresh bucket, and v2.2 refuses that add instead of expiring the bucket inline
+// (F-LIVE-2: upstream 13ebf86b's inline expiry deliberately NOT taken, it forfeits the lapsed
+// backing at the first loss; see the comment in book_realized_loss_backing_for_domain_not_atomic).
+// S3 check (2026-12-04, not committed): adding that inline expiry makes both orders pass with
+// identical wind-downs (payouts [0, 11000001], retired 299998).
+#[ignore = "v2.2 divergence (F-LIVE-2): loser-first crank cannot book into the lapsed Fresh bucket (LockActive); needs upstream 13ebf86b inline expiry, deliberately not taken"]
 fn v16_settle_b_crank_with_lapsed_provider_backing_is_order_independent() {
     let winner_first = run_lapsed(false);
     let loser_first = run_lapsed(true);
