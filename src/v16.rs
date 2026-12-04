@@ -29792,6 +29792,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// `placements_left`. Returns `true` when none is left and the asset may still
     /// hold a stranded payment: the caller reports progress, and the next call takes
     /// this leg up again. (upstream 78d180f2)
+    ///
+    /// Never inlined (fork, SBF): inlined, the placement's locals sat in
+    /// `settle_resolved_account_kf_not_atomic`'s frame, which then measured
+    /// 4,224 B under percolator-prog's SBF build, over the 4,096 B limit.
+    #[inline(never)]
     fn place_stranded_loser_backing_after_leg_resolved_not_atomic(
         &mut self,
         account: &PortfolioV16View<'_>,
