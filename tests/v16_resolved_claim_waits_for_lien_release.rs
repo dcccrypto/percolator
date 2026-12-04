@@ -135,6 +135,8 @@ impl World {
                         exec_price: price,
                         fee_bps: 0,
                     },
+                    // v2.2 API: taker side (the fork's trade takes a 4th arg).
+                    true,
                 )
                 .map(|_| ())
         })
