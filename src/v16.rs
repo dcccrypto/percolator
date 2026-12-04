@@ -17724,12 +17724,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                             true,
                             &mut batch,
                         )?;
-                    } else if !resolved || (rate != 0 && d == loss_domain) {
-                        // Resolved mode: face is kept only where it sits in the
-                        // loss domain itself, below par because that domain's
-                        // losers (this account among them) have not all paid
-                        // yet. Face in any other domain below rate 1, and face
-                        // with nothing behind it, is left to support-and-burn.
+                    } else if !resolved || rate != 0 {
+                        // Resolved mode: face with nothing behind it is left to the
+                        // ordinary path, which cancels it against the loss one for
+                        // one and consumes nothing. Only a rate strictly between 0
+                        // and 1 burns more face than the loss it pays.
                         partially_backed_num = partially_backed_num
                             .checked_add(unliened_num)
                             .ok_or(V16Error::ArithmeticOverflow)?;
