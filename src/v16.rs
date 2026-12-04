@@ -12897,6 +12897,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// (`available_backing_num >= positive_claim_bound_num`). This prevents a
     /// backing provider from withdrawing principal that currently supports
     /// outstanding source-credit claims.
+    /// In Resolved mode, the amount must also fit within the resolved surplus,
+    /// preserving the backing needed by junior payouts and source claims.
+    /// (upstream b22bef7d, #249)
     ///
     /// The bound deliberately includes lien-covered face, so this gate is
     /// stricter than "the credit rate stays full" once liens exist: the
@@ -12932,6 +12935,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_market_mode(self.header.mode)? == MarketModeV16::Live
             && backing_num > self.provider_principal_for_domain(domain)?
             && self.asset_has_unsettled_kf_position(domain)?
+        {
+            return Err(V16Error::LockActive);
+        }
+        // upstream b22bef7d (#249): in Resolved the ordinary path is held to the same
+        // resolved surplus as the dedicated resolved withdrawal, before any mutation.
+        if decode_market_mode(self.header.mode)? == MarketModeV16::Resolved
+            && amount > self.resolved_counterparty_backing_surplus(domain)?
         {
             return Err(V16Error::LockActive);
         }
