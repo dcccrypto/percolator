@@ -818,7 +818,9 @@ fn harvest_449_no_phantom_to_realize_in_either_direction() {
 /// operation (`assert_side_totals_are_exact`), and A never reaches 0.
 mod adl_reduce_only_dilution_1ec11db {
     use super::*;
+    use core::cell::Cell;
     use proptest::prelude::*;
+    use proptest::test_runner::TestCaseError;
 
     #[derive(Clone, Copy, Debug)]
     enum AttackOp {
@@ -876,88 +878,161 @@ mod adl_reduce_only_dilution_1ec11db {
             .sum()
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(96))]
-        #[test]
-        fn adl_reduce_only_open_close_cannot_lower_other_legs_more_than_leg_count(
-            na in 1usize..=3,
-            nh in 1usize..=3,
-            ns in 1usize..=2,
-            base in prop_oneof![Just(1_000u128), Just(3 * POS_SCALE + 1), Just(1_000 * POS_SCALE)],
-            (fnum, fden) in prop_oneof![Just((1u128, 1_000u128)), Just((1, 3)), Just((2, 3)), Just((95, 100))],
-            ops in proptest::collection::vec(attack_op(), 1..48),
-        ) {
-            // longs: attackers [0, na), honest [na, na + nh); shorts after them; one fresh account last
-            let nl = na + nh;
-            let mut w = open(nl, ns, base);
-            w.accts.push(account(200));
-            let fresh = w.accts.len() - 1;
-            w.deposit(fresh, DEPOSIT);
-            // ADL the long side: short 0 reduces on its own
-            let s0 = w.eff(nl);
-            w.rebalance(nl, (s0 * fnum / fden).max(1)).unwrap();
-            prop_assume!(w.asset().a_long != ADL_ONE);
-            assert_side_totals_are_exact(&w);
-            let honest = na..nl;
-            let raw_before: Vec<u128> = honest.clone().map(|k| w.leg(k).unwrap().1).collect();
-            let start = honest_share_num(&w, honest.clone());
-            let mut refused_opens = 0u32;
-            let mut landed = 0u32;
-            for op in ops {
-                let snapshot = w.clone();
-                let haircut = w.asset().a_long != ADL_ONE;
-                let result = match op {
-                    AttackOp::Grow { i, j, q } => {
-                        let (i, j) = (i % na, nl + j % ns);
-                        if w.leg(i).is_none() {
-                            continue;
-                        }
-                        let r = w.trade_raw(i, j, q);
-                        if haircut {
-                            prop_assert!(open_refused(r, q), "{:?} -> {:?}", op, r);
-                            refused_opens += 1;
-                        }
-                        r
+    /// Totals over the cases of one run, for the non-vacuity floor at the end of the test.
+    #[derive(Default)]
+    struct Tally {
+        cases: Cell<u32>,
+        refused_opens: Cell<u32>,
+        landed: Cell<u32>,
+    }
+
+    fn bump(c: &Cell<u32>, by: u32) {
+        c.set(c.get() + by);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attack_case(
+        na: usize,
+        nh: usize,
+        ns: usize,
+        base: u128,
+        (fnum, fden): (u128, u128),
+        ops: Vec<AttackOp>,
+        tally: &Tally,
+    ) -> Result<(), TestCaseError> {
+        // longs: attackers [0, na), honest [na, na + nh); shorts after them; one fresh account last
+        let nl = na + nh;
+        let mut w = open(nl, ns, base);
+        w.accts.push(account(200));
+        let fresh = w.accts.len() - 1;
+        w.deposit(fresh, DEPOSIT);
+        // ADL the long side: short 0 reduces on its own
+        let s0 = w.eff(nl);
+        w.rebalance(nl, (s0 * fnum / fden).max(1)).unwrap();
+        prop_assume!(w.asset().a_long != ADL_ONE);
+        assert_side_totals_are_exact(&w);
+        let honest = na..nl;
+        let raw_before: Vec<u128> = honest.clone().map(|k| w.leg(k).unwrap().1).collect();
+        let start = honest_share_num(&w, honest.clone());
+        let mut refused_opens = 0u32;
+        let mut landed = 0u32;
+        for op in ops {
+            let snapshot = w.clone();
+            let haircut = w.asset().a_long != ADL_ONE;
+            let result = match op {
+                AttackOp::Grow { i, j, q } => {
+                    let (i, j) = (i % na, nl + j % ns);
+                    if w.leg(i).is_none() {
+                        continue;
                     }
-                    AttackOp::FreshOpen { j, q } => {
-                        let r = w.trade_raw(fresh, nl + j % ns, q);
-                        if haircut {
-                            prop_assert!(open_refused(r, q), "{:?} -> {:?}", op, r);
-                            refused_opens += 1;
-                        }
-                        r
+                    let r = w.trade_raw(i, j, q);
+                    if haircut {
+                        prop_assert!(open_refused(r, q), "{:?} -> {:?}", op, r);
+                        refused_opens += 1;
                     }
-                    AttackOp::TradeReduce { i, j, q } => w.trade_raw(nl + j % ns, i % na, q),
-                    AttackOp::RebalReduce { i, q } => w.rebalance(i % na, q).map(|_| ()),
-                    AttackOp::CloseAll { i, j } => {
-                        let q = w.eff(i % na);
-                        if q == 0 {
-                            continue;
-                        }
-                        w.trade_raw(nl + j % ns, i % na, q)
-                    }
-                };
-                if result.is_err() {
-                    w = snapshot;
-                    continue;
+                    r
                 }
-                landed += 1;
-                assert_side_totals_are_exact(&w);
-                let a = w.asset();
-                prop_assert!(a.a_long >= 1 && a.oi_eff_long_q > 0);
-                // honest legs keep their raw basis (only A moves their share)
-                let raw_now: Vec<u128> = honest.clone().map(|k| w.leg(k).unwrap().1).collect();
-                prop_assert_eq!(&raw_now, &raw_before);
-                let now = honest_share_num(&w, honest.clone());
-                prop_assert!(
-                    now + (na as u128) * ADL_ONE > start,
-                    "honest share fell by {} raw-unit-ADL_ONE (>= {} attacker legs) after {:?}",
-                    start - now,
-                    na,
-                    op
-                );
+                AttackOp::FreshOpen { j, q } => {
+                    let r = w.trade_raw(fresh, nl + j % ns, q);
+                    if haircut {
+                        prop_assert!(open_refused(r, q), "{:?} -> {:?}", op, r);
+                        refused_opens += 1;
+                    }
+                    r
+                }
+                AttackOp::TradeReduce { i, j, q } => w.trade_raw(nl + j % ns, i % na, q),
+                AttackOp::RebalReduce { i, q } => w.rebalance(i % na, q).map(|_| ()),
+                AttackOp::CloseAll { i, j } => {
+                    let q = w.eff(i % na);
+                    if q == 0 {
+                        continue;
+                    }
+                    w.trade_raw(nl + j % ns, i % na, q)
+                }
+            };
+            if result.is_err() {
+                w = snapshot;
+                continue;
             }
-            let _ = (refused_opens, landed);
+            landed += 1;
+            assert_side_totals_are_exact(&w);
+            let a = w.asset();
+            prop_assert!(a.a_long >= 1 && a.oi_eff_long_q > 0);
+            // honest legs keep their raw basis (only A moves their share)
+            let raw_now: Vec<u128> = honest.clone().map(|k| w.leg(k).unwrap().1).collect();
+            prop_assert_eq!(&raw_now, &raw_before);
+            let now = honest_share_num(&w, honest.clone());
+            prop_assert!(
+                now + (na as u128) * ADL_ONE > start,
+                "honest share fell by {} raw-unit-ADL_ONE (>= {} attacker legs) after {:?}",
+                start - now,
+                na,
+                op
+            );
         }
+        bump(&tally.cases, 1);
+        bump(&tally.refused_opens, refused_opens);
+        bump(&tally.landed, landed);
+        Ok(())
+    }
+
+    /// Cases per run. Written out (instead of `proptest!`) only so the run can end with the
+    /// non-vacuity floor below; the strategy tuple is in the macro's argument order, so the
+    /// seeds in `adl_residue_harvest_449.proptest-regressions` replay the same inputs.
+    const CASES: u32 = 96;
+
+    #[test]
+    fn adl_reduce_only_open_close_cannot_lower_other_legs_more_than_leg_count() {
+        use proptest::test_runner::{Config, TestRunner};
+        let config = Config {
+            cases: CASES,
+            source_file: Some(file!()),
+            test_name: Some(concat!(
+                module_path!(),
+                "::adl_reduce_only_open_close_cannot_lower_other_legs_more_than_leg_count"
+            )),
+            ..Config::default()
+        };
+        let strategy = (
+            1usize..=3,
+            1usize..=3,
+            1usize..=2,
+            prop_oneof![
+                Just(1_000u128),
+                Just(3 * POS_SCALE + 1),
+                Just(1_000 * POS_SCALE)
+            ],
+            prop_oneof![
+                Just((1u128, 1_000u128)),
+                Just((1, 3)),
+                Just((2, 3)),
+                Just((95, 100))
+            ],
+            proptest::collection::vec(attack_op(), 1..48),
+        );
+        let tally = Tally::default();
+        let result = TestRunner::new(config).run(&strategy, |(na, nh, ns, base, frac, ops)| {
+            attack_case(na, nh, ns, base, frac, ops, &tally)
+        });
+        if let Err(e) = result {
+            panic!("{e}");
+        }
+        let (cases, refused, landed) = (
+            tally.cases.get(),
+            tally.refused_opens.get(),
+            tally.landed.get(),
+        );
+        eprintln!("adl dilution: {cases} cases, {refused} refused opens, {landed} landed ops");
+        // Non-vacuity: the haircut-side opens were really tried and refused, and the
+        // attacker's reductions really landed, so the share bound was checked after real
+        // transitions.
+        // Measured over 5 runs: 97 cases (96 + the persisted seed), 599-644 refused opens,
+        // 327-356 landed operations; the floor (CASES) is about 1/6 and 1/3 of those.
+        assert!(cases >= CASES, "only {cases} cases reached a haircut side");
+        assert!(
+            refused >= CASES,
+            "only {refused} haircut-side opens were tried"
+        );
+        assert!(landed >= CASES, "only {landed} attacker operations landed");
     }
 }

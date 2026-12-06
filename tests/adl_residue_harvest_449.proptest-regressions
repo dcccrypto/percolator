@@ -5,3 +5,8 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 15b5fa5f49e0056f7a7b50d08cc4306fe60d048109615637c50070bb5a0a31b3 # shrinks to na = 3, nh = 1, ns = 1, base = 1000, (fnum, fden) = (1, 1000), ops = [Grow { i: 0, j: 0, q: 1329227995784915872903807060280344575 }]
+# The seed above found a test-harness bug, not an engine bug: an open with q = u128::MAX >> 8
+# (> MAX_POSITION_ABS_Q) on the haircut side is refused by the size check (InvalidConfig)
+# before the AdlReduceOnly gate; `open_refused` now accepts that. Kept as a pin that an
+# oversize haircut-side open is refused. Checked 2026-12-06: the seed parses and, run alone
+# (cases = 0) against the old strict check, replays to that oversize Grow -> InvalidConfig.
