@@ -1715,6 +1715,7 @@ upstream's behaviour at `maxFrontBps = 0`, its default, plus a provider-funded f
 not have. Spec-compliant alternative: move the insurance-credit reservation (D7) into the production
 build, add a senior refill of consumed insurance from losers' K/F losses, and add a per-market front cap
 (default 0) as a config field. That is a header layout change and a migration.
+*Superseded for markets created with `max_front_bps > 0`: see §12 (Khubair decision 2, d5d3ee75).*
 
 **D7. The insurance-credit reservation is Kani/fuzz-only.** `reserve_insurance_credit_not_atomic`,
 `create_source_credit_lien_from_insurance_not_atomic`, `consume_source_credit_lien_from_insurance_not_atomic`
@@ -1773,3 +1774,55 @@ with effective quantity >= 1 also carries at least `min_nonzero_mm_req` of maint
 (`proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded`), so upstream's #17-1 zero-margin dust leg
 has no counterpart.
 
+## 12. Optional bounded insurance fronting (upstream percolator-lean d5d3ee75)
+
+Opt-in per market (wrapper InitMarket `max_front_bps`, 0..=10000, default 0, birth-frozen). With 0 nothing
+below runs and conversion is exactly §8. Upstream refs: `realizeWinnerPnl` branch 3 / `realizeFrontedPnl`
+(Program.lean:515-592), `creditMarketFromLoser` (Program.lean:498-512), write-off in `sweepResolvedDust`
+(Program.lean:146), `ChainMktMaxFrontValid` / `ChainMktPotMutex` / `MktInsStepLaw` (Spec.lean:1097-1148).
+
+**State.** The outstanding front of source domain `D = 2*asset + loser_side` is
+`InsuranceCreditReservationV16[D].consumed_insurance_num` (BOUND_SCALE units, whole atoms). It is drawn from
+the winners' insurance domain `W = D ^ 1` (the domain bad debt of `D`'s losers is charged to, §4.6).
+
+**Front** (`convert_released_pnl_to_capital_with_front_not_atomic(account, FrontPolicyV16)`). Only at
+conversion of an account with closed source exposure, no source lien and no impaired claim. It MUST run
+only when: market Live, no payout snapshot, no recovery reason, no bankruptcy hlock; every claimed asset
+Active with `A_long = A_short = ADL_ONE`, both sides Normal, no pending domain-loss barrier, no explicit
+unallocated loss, `effective_price = raw_oracle_target_price`; and the wrapper's 150-slot ramp/bankruptcy
+cooldown has elapsed. All-or-nothing per asset: with `gap(D) = ceil(max(0, unliened_claim_bound(D) -
+available_backing(D)) / BOUND_SCALE)`, it MUST hold that `gap(D) <= withdraw_capacity(D ^ 1)` for both
+domains (the hidden K/F loss reservation and every staged/source reservation stay untouched) and
+`gap(2a) + gap(2a+1) <= room` with `room = min(I_a, floor((I_a + F_a + G) * bps / 1e4) - (F_a + G))`
+(saturating; `I_a` = the asset's two insurance budgets remaining, `F_a` its outstanding front, `G` the G9
+receivable supplied by the wrapper). Otherwise the plain conversion runs. When it runs, each unliened claim
+is converted at the full rate: the part the domain's backing covers at its current credit rate is consumed
+from backing as in §8 (so other claimants' rate does not move), the rest is drawn from insurance:
+`I -= x`, `spent(W) += x`, `front(D) += x`.
+
+**Senior repay.** Every loser payment bound for `D` (Live K/F netting transfer, Live capital-paid loss,
+and every `book_realized_loss_backing_for_domain` booking, Live or Resolved) first repays
+`r = min(paid, front(D))`: `front(D) -= r`, `I += r`, the remaining budget of `W` rises by exactly `r`; only
+`paid - r` is booked by §2.2. Provider deposits never repay a front. No repay after the payout snapshot.
+
+**Bad debt.** When a bankrupt account's loss would be charged to insurance (§4.6), the part up to `front(D)`
+of its loss domain is written off against the front first (no insurance moves; the winners it was owed to
+were already paid), then the ordinary charge applies. Insurance therefore pays a fronted bad debt once.
+
+**Write-off.** Every front still outstanding is zeroed when the payout snapshot is captured and when an
+empty asset is normalised for retirement. Insurance cash does not move.
+
+**Invariants.** `bps = 0 => front = 0`; a front keeps `I + F + G` and `vault` unchanged and leaves
+`(F + G) * 1e4 <= (I + F + G) * bps`; a repay keeps `I + F`; `front(D) = 0` or no loser cash entered `D`'s
+backing in that step; insurance withdrawals are not locked (fronted cash is not in `I`, as upstream after
+ba9b7d8). Kani: `tests/proofs_v22_fronting.rs`; tests: `tests/v22_insurance_fronting.rs`.
+
+**Departures from d5d3ee75** (spec-compliant alternative in brackets): F-D1 the cap lives in the wrapper and
+is passed per call [engine config field]; F-D2 fronting happens at conversion, not on every leg settle
+[persistent insurance-credit reservations lifting the credit rate]; F-D3 the ramp window is state +
+wrapper-stamped cooldown [engine-stamped `last_ramp_slot`]; F-D4 all-or-nothing is per asset against the
+claim bound [same with exact claims]; F-D5 bad-debt reserve senior and one cap shared with G9 [D8
+alternative]; F-D6 the haircut part, not all of the domain's backing first, is taken from insurance, so the
+PotMutex holds in flow form only [R-first draw, which would cut other claimants' credit rate]; F-D7
+write-off at snapshot/retire [same moment in our lifecycle]; F-D9 a fronted bad debt is absorbed by the front
+at bankruptcy instead of ADL + write-off at resolve [D8 alternative].

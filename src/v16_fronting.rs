@@ -102,13 +102,18 @@ impl V16Core {
 }
 
 #[cfg(kani)]
-impl V16Core {
-    pub fn kani_front_room_atoms(i: u128, f: u128, g: u128, bps: u16) -> V16Result<u128> {
-        Self::kernel_front_room_atoms(i, f, g, bps)
-    }
-    pub fn kani_fronted_repay_split(paid: u128, fronted: u128) -> (u128, u128) {
-        Self::kernel_fronted_repay_split(paid, fronted)
-    }
+pub fn kani_v22_front_room_atoms(i: u128, f: u128, g: u128, bps: u16) -> V16Result<u128> {
+    V16Core::kernel_front_room_atoms(i, f, g, bps)
+}
+
+#[cfg(kani)]
+pub fn kani_v22_fronted_repay_split(paid: u128, fronted: u128) -> (u128, u128) {
+    V16Core::kernel_fronted_repay_split(paid, fronted)
+}
+
+#[cfg(kani)]
+pub fn kani_v22_front_domain_gap_atoms(state: SourceCreditStateV16) -> V16Result<u128> {
+    V16Core::kernel_front_domain_gap_atoms(state)
 }
 
 /// What one fronted conversion of one account will do, decided before any mutation.

@@ -1179,6 +1179,10 @@ struct V16Core;
 #[path = "v16_fronting.rs"]
 mod fronting;
 pub use self::fronting::{FrontPolicyV16, FRONT_RAMP_COOLDOWN_SLOTS};
+#[cfg(kani)]
+pub use self::fronting::{
+    kani_v22_front_domain_gap_atoms, kani_v22_front_room_atoms, kani_v22_fronted_repay_split,
+};
 
 impl V16Core {
     /// ceil(a * b / denominator) with a u128 fast path and a U256 fallback
