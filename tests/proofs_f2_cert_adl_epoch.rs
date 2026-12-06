@@ -11,7 +11,7 @@ use percolator::v16::{
     HealthCertV16, Market, MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, SideV16, V16Config,
     V16_ACTIVE_BITMAP_WORDS,
 };
-use percolator::{AssetStateV16Account, POS_SCALE, SOCIAL_LOSS_DEN};
+use percolator::{AssetStateV16Account, ADL_ONE, POS_SCALE, SOCIAL_LOSS_DEN};
 
 fn one_market() -> (MarketGroupV16HeaderAccount, [Market<u64>; 1]) {
     let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
@@ -128,4 +128,86 @@ fn proof_f2_b_booking_invalidates_prior_certificates() {
         assert_eq!(risk_after, risk_before + 1);
         assert!(!kani_cert_is_current(cert, oe, fe, risk_after, ae, bitmap));
     }
+}
+
+/// Council 2026-12-06 F1 (MED): the A harness above checks only the kernel predicate, so a
+/// mutant that rewires `sync_side_adl_index` back to the base rise-only rule still verified.
+/// This harness drives the PRODUCTION `sync_side_adl_index` (through a `cfg(kani)` shim) on a
+/// nondeterministic side, A index, effective OI and raw basis, and checks the header's risk
+/// epoch it writes: it advances by exactly one iff the side's A index changed (either
+/// direction) and the side holds raw basis beyond the acting leg, and otherwise stays put.
+/// After a bump no certificate current before it is current. The rise-only wiring mutant
+/// fails the "A decrease" branch.
+#[kani::proof]
+#[kani::solver(cadical)]
+fn proof_f2_wired_sync_side_adl_index_epoch_tracks_any_a_change() {
+    let side = if kani::any::<bool>() {
+        SideV16::Long
+    } else {
+        SideV16::Short
+    };
+    let oi_eff_q = kani::any::<u8>() as u128;
+    let raw_basis_sum_q = kani::any::<u8>() as u128;
+    let acting_raw_after_q = kani::any::<u8>() as u128;
+    let a_before: u128 = kani::any();
+    kani::assume(oi_eff_q <= raw_basis_sum_q);
+    kani::assume(acting_raw_after_q <= raw_basis_sum_q);
+    kani::assume(a_before >= 1 && a_before <= ADL_ONE);
+
+    let (mut header, mut markets) = one_market();
+    let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
+    match side {
+        SideV16::Long => {
+            asset.a_long = a_before;
+            asset.oi_eff_long_q = oi_eff_q;
+            asset.raw_basis_sum_long_q = raw_basis_sum_q;
+        }
+        SideV16::Short => {
+            asset.a_short = a_before;
+            asset.oi_eff_short_q = oi_eff_q;
+            asset.raw_basis_sum_short_q = raw_basis_sum_q;
+        }
+    }
+    let risk_before = header.risk_epoch.get();
+    let (oe, fe, ae) = (
+        header.oracle_epoch.get(),
+        header.funding_epoch.get(),
+        header.asset_set_epoch.get(),
+    );
+    let cert = any_cert();
+    let bitmap: [u64; V16_ACTIVE_BITMAP_WORDS] = kani::any();
+    kani::assume(kani_cert_is_current(cert, oe, fe, risk_before, ae, bitmap));
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let after = market
+        .kani_sync_side_adl_index_wired(asset, side, acting_raw_after_q)
+        .unwrap();
+    let a_after = match side {
+        SideV16::Long => after.a_long,
+        SideV16::Short => after.a_short,
+    };
+    let risk_after = market.header.risk_epoch.get();
+
+    let a_changed = a_after != a_before;
+    let others_hold_basis = raw_basis_sum_q > acting_raw_after_q;
+    if a_changed && others_hold_basis {
+        assert_eq!(risk_after, risk_before + 1);
+        assert!(!kani_cert_is_current(cert, oe, fe, risk_after, ae, bitmap));
+    } else {
+        assert_eq!(risk_after, risk_before);
+    }
+
+    kani::cover!(
+        a_after < a_before && others_hold_basis,
+        "wired: an A decrease with other holders"
+    );
+    kani::cover!(
+        a_after > a_before && others_hold_basis,
+        "wired: an A increase with other holders"
+    );
+    kani::cover!(!a_changed && others_hold_basis, "wired: unchanged A");
+    kani::cover!(
+        a_changed && !others_hold_basis,
+        "wired: A change on a side held only by the acting leg"
+    );
 }
