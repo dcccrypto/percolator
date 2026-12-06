@@ -232,7 +232,6 @@ fn pre_bankrupt_world_margin(ins_d0: u128, ins_d1: u128, margin_bps: Option<u64>
     }
 }
 
-
 // --------------------------------------------------------------- helpers --
 
 fn cert_current(w: &World, a: &PortfolioAccountV16Account) -> bool {
@@ -385,7 +384,10 @@ fn f2_same_slot_b_booking_by_auto_crank_invalidates_holder_cert() {
     let mut l0 = core::mem::take(&mut w.longs[0]);
     try_refresh(&mut w, &mut l0, slot).unwrap();
     w.longs[0] = l0;
-    assert!(cert_current(&w, &w.longs[0]), "precondition: holder cert current");
+    assert!(
+        cert_current(&w, &w.longs[0]),
+        "precondition: holder cert current"
+    );
     let (a_before, b_before) = (w.asset().a_long, w.asset().b_long_num);
     let r = {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
@@ -407,7 +409,10 @@ fn f2_same_slot_b_booking_by_auto_crank_invalidates_holder_cert() {
     ));
     assert_eq!(w.header.current_slot.get(), slot, "same slot");
     assert_eq!(w.asset().a_long, a_before, "A unchanged: a pure B move");
-    assert!(w.asset().b_long_num > b_before, "B booked onto the long side");
+    assert!(
+        w.asset().b_long_num > b_before,
+        "B booked onto the long side"
+    );
     assert!(
         !cert_current(&w, &w.longs[0]),
         "a pre-booking certificate must not stay current after a same-slot B loss"
@@ -433,7 +438,10 @@ fn f2_same_slot_deficit_liquidation_refuses_stale_cert_capital_debit() {
         (fresh.certified_equity as u128) < fresh.certified_initial_req,
         "the B loss put the late long below its requirement: {fresh:?}"
     );
-    assert!(w.header.risk_epoch.get() > risk_before, "risk epoch advanced");
+    assert!(
+        w.header.risk_epoch.get() > risk_before,
+        "risk epoch advanced"
+    );
     assert!(!cert_current(&w, &late), "pre-booking cert must be stale");
     let cap_before = late.capital.get();
     let r = {
@@ -460,7 +468,10 @@ fn f2_same_slot_a_decrease_invalidates_other_holders_cert() {
     assert_eq!(o.residual_booked, 0, "fully insured");
     assert!(w.asset().a_long < a_before, "A_long fell");
     assert_eq!(w.asset().b_long_num, b_before, "B untouched");
-    assert!(!cert_current(&w, &late), "pre-ADL cert must not stay current");
+    assert!(
+        !cert_current(&w, &late),
+        "pre-ADL cert must not stay current"
+    );
 }
 
 /// No over-invalidation: a same-slot action that moves neither A nor B of the holder's side
@@ -470,7 +481,11 @@ fn f2_unrelated_same_slot_action_keeps_cert_current() {
     let mut w = pre_bankrupt_world_margin(0, 0, Some(TEN_PCT));
     refresh_everyone(&mut w, true);
     let late = open_late_long(&mut w, 1_000_000, LOT);
-    let (a, b, re) = (w.asset().a_long, w.asset().b_long_num, w.header.risk_epoch.get());
+    let (a, b, re) = (
+        w.asset().a_long,
+        w.asset().b_long_num,
+        w.header.risk_epoch.get(),
+    );
     {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut v = PortfolioV16ViewMut::new(&mut w.longs[1]);
