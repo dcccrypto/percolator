@@ -52,7 +52,9 @@ fn proof_v22_front_draw_within_room_keeps_cap_and_nav() {
     assert!(x <= i, "never more than the cash");
     let (i2, f2) = (i - x, f + x);
     assert_eq!(i2 + f2 + g, i + f + g, "NAV unchanged by a front");
-    assert!((f2 + g) * BPS_DEN <= (i2 + f2 + g) * b as u128, "origination cap");
+    // u16 inputs: every product below fits u64 (cheaper for the solver than u128).
+    let (f2, g, i2) = (f2 as u64, g as u64, i2 as u64);
+    assert!((f2 + g) * BPS_DEN as u64 <= (i2 + f2 + g) * b as u64, "origination cap");
     kani::cover!(x > 0, "a non-trivial front is reachable");
 }
 
@@ -80,8 +82,9 @@ fn proof_v22_front_room_is_tight() {
     let b = bps();
     let room = kani_v22_front_room_atoms(i, f, g, b).unwrap();
     kani::assume(room < i);
-    let x = room + 1;
-    assert!((f + x + g) * BPS_DEN > (i - x + f + x + g) * b as u128);
+    let x = (room + 1) as u64;
+    let (i, f, g) = (i as u64, f as u64, g as u64);
+    assert!((f + x + g) * BPS_DEN as u64 > (i - x + f + x + g) * b as u64);
 }
 
 /// INV-F3 (creditMarketFromLoser + PotMutex in flow form): a loser payment repays the front

@@ -75,17 +75,13 @@ impl V16Core {
         Ok(cap.saturating_sub(outstanding).min(insurance_atoms))
     }
 
-    /// PRODUCTION KERNEL: exact `floor(nav * bps / 1e4)` for `bps <= 1e4`, in u64 whenever `nav`
-    /// fits (every realistic market), else in u128 via `nav = q*1e4 + r` (`q*bps <= nav`,
-    /// `r*bps < 1e8`: no overflow and no wide-math fallback).
+    /// PRODUCTION KERNEL: `floor(min(nav, u64::MAX) * bps / 1e4)` for `bps <= 1e4`, exact in u64
+    /// (`nav = q*1e4 + r`: `q*bps <= nav`, `r*bps < 1e8`). A NAV above u64::MAX atoms (1.8e13
+    /// whole tokens at 6 decimals) is clamped, which can only LOWER the cap: never over-fronts.
     pub(crate) fn kernel_floor_bps_of(nav: u128, max_front_bps: u16) -> u128 {
         let b = max_front_bps as u64;
-        if let Ok(n) = u64::try_from(nav) {
-            ((n / 10_000) * b + (n % 10_000) * b / 10_000) as u128
-        } else {
-            let b = b as u128;
-            (nav / FRONT_BPS_DEN) * b + (nav % FRONT_BPS_DEN) * b / FRONT_BPS_DEN
-        }
+        let n = u64::try_from(nav).unwrap_or(u64::MAX);
+        ((n / 10_000) * b + (n % 10_000) * b / 10_000) as u128
     }
 
     /// PRODUCTION KERNEL (Toly `creditMarketFromLoser`, Program.lean:498-512): a loser payment of
