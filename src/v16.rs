@@ -1176,6 +1176,10 @@ pub fn active_bitmap_count_ones(bitmap: V16ActiveBitmap) -> u32 {
 
 struct V16Core;
 
+#[path = "v16_fronting.rs"]
+mod fronting;
+pub use self::fronting::{FrontPolicyV16, FRONT_RAMP_COOLDOWN_SLOTS};
+
 impl V16Core {
     /// ceil(a * b / denominator) with a u128 fast path and a U256 fallback
     /// (upstream 4c4dfb20 / ba7a84b7; zero denominator is InvalidConfig).
@@ -16170,11 +16174,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(0);
         }
         self.mark_bankruptcy_hlock_event(asset_index, bankrupt_side);
+        // v22(d5d3ee7) fronting (DESIGN F-D9): the part of this bad debt that insurance already
+        // paid to the winners as a front is written off against that front, not paid again.
+        let loss_domain = domain ^ 1;
+        let absorbed = self
+            .absorb_bad_debt_into_front(loss_domain, account.header.pnl.get().unsigned_abs())?;
+        if absorbed != 0 {
+            let absorbed_i128 =
+                i128::try_from(absorbed).map_err(|_| V16Error::ArithmeticOverflow)?;
+            let new_pnl = account
+                .header
+                .pnl
+                .get()
+                .checked_add(absorbed_i128)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            self.set_account_pnl(account, new_pnl)?;
+            account.header.health_cert.valid = 0;
+            if account.header.pnl.get() >= 0 {
+                return Ok(absorbed);
+            }
+        }
         let residual = account.header.pnl.get().unsigned_abs();
         let domain_available = self.available_domain_insurance(domain)?;
         let used = residual.min(domain_available);
         if used == 0 {
-            return Ok(0);
+            return Ok(absorbed);
         }
         let vault_before = self.header.vault.get();
         self.header.insurance = V16PodU128::new(
@@ -16205,7 +16229,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.header.vault.get(),
         )?;
         account.header.health_cert.valid = 0;
-        Ok(used)
+        used.checked_add(absorbed).ok_or(V16Error::ArithmeticOverflow)
     }
 
     #[cfg(kani)]
@@ -17749,6 +17773,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     batch.transfer_num / BOUND_SCALE,
                 )?;
             } else if batch.transfer_num != 0 {
+                // v22(d5d3ee7) fronting: the moved loser money repays the loss domain's
+                // outstanding insurance front first (Toly `creditMarketFromLoser`).
+                let transfer_atoms = batch.transfer_num / BOUND_SCALE;
+                let rest_atoms =
+                    self.repay_fronted_insurance_from_loss_not_atomic(loss_domain, transfer_atoms)?;
+                let transfer_num = batch.transfer_num
+                    - V16Core::bound_num_from_amount(transfer_atoms - rest_atoms)?;
                 let expiry_slot = if self.backing_bucket_for_domain(loss_domain)?.status
                     == BackingBucketStatusV16::Fresh
                 {
@@ -17756,11 +17787,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 } else {
                     batch.expiry_slot
                 };
-                self.add_fresh_counterparty_backing_unchecked(
-                    loss_domain,
-                    batch.transfer_num,
-                    expiry_slot,
-                )?;
+                if transfer_num != 0 {
+                    self.add_fresh_counterparty_backing_unchecked(
+                        loss_domain,
+                        transfer_num,
+                        expiry_slot,
+                    )?;
+                }
             }
             let netted_i128 =
                 i128::try_from(batch.netted).map_err(|_| V16Error::ArithmeticOverflow)?;
@@ -18123,8 +18156,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // (`reserve_new_capital_backed_loss_for_source_domain_not_atomic`).
             self.book_realized_loss_backing_for_domain_not_atomic(loss_domain, paid)?;
         } else {
-            let expiry_slot = self.fresh_counterparty_backing_expiry_slot(loss_domain)?;
-            self.add_fresh_counterparty_backing_unchecked(loss_domain, paid_num, expiry_slot)?;
+            // v22(d5d3ee7) fronting: senior repay of the loss domain's insurance front first.
+            let rest = self.repay_fronted_insurance_from_loss_not_atomic(loss_domain, paid)?;
+            if rest != 0 {
+                let expiry_slot = self.fresh_counterparty_backing_expiry_slot(loss_domain)?;
+                self.add_fresh_counterparty_backing_unchecked(
+                    loss_domain,
+                    V16Core::bound_num_from_amount(rest)?,
+                    expiry_slot,
+                )?;
+            }
+            let _ = paid_num;
         }
         Self::record_account_residual_crystallized_loss(account, paid)?;
         account.header.health_cert.valid = 0;
@@ -18856,6 +18898,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         domain: usize,
         amount: u128,
     ) -> V16Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
+        // v22(d5d3ee7) fronting: loser money bound for `domain` repays its outstanding insurance
+        // front first (Toly `creditMarketFromLoser`, Program.lean:498-512); only the rest is
+        // booked by the rules below. No-op once the payout snapshot is captured.
+        let amount = self.repay_fronted_insurance_from_loss_not_atomic(domain, amount)?;
         if amount == 0 {
             return Ok(());
         }
@@ -28342,6 +28391,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(self.header.payout_snapshot_captured)? {
             return Ok(());
         }
+        // v22(d5d3ee7) fronting: no loser payment can reach a domain after the snapshot, so any
+        // front still outstanding is uncollectible and written off (Toly sweepResolvedDust, L:146).
+        self.write_off_all_fronted_insurance()?;
         let snapshot_residual = self.residual();
         self.header.payout_snapshot = V16PodU128::new(snapshot_residual);
         self.header.payout_snapshot_pnl_pos_tot = V16PodU128::new(self.junior_claim_bound());
@@ -31068,6 +31120,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         asset_index: usize,
     ) -> V16Result<()> {
         self.validate_configured_asset_index(asset_index)?;
+        // v22(d5d3ee7) fronting: an empty asset has no loser left to repay its front.
+        self.write_off_fronted_insurance_for_asset(asset_index)?;
         self.require_empty_asset_lifecycle_state_with_policy(asset_index, true, true, true, true)?;
         let slot = self.markets[asset_index].engine_slot();
         let (budget_long, spent_long) = Self::clear_terminal_spent_domain_budget_pair(

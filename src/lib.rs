@@ -105,6 +105,8 @@ pub use v16::{
     RESOLVED_KF_SETTLEMENT_LEGS_PER_CALL, RESOLVED_STRANDED_PLACEMENTS_PER_CALL,
     TERMINAL_SLAB_SCAN_ASSETS_PER_CALL, V16_ACCOUNT_VERSION, V16_EMPTY_ACTIVE_BITMAP,
     V16_LAYOUT_DISCRIMINATOR, V16_MAX_ACCRUAL_PATH_STEPS, V16_MAX_PORTFOLIO_ASSETS_N,
+    // v22(d5d3ee7) bounded insurance fronting
+    FrontPolicyV16, FRONT_RAMP_COOLDOWN_SLOTS,
 };
 
 // kani_active_bitmap_set is gated #[cfg(any(kani, test, feature="fork-facade"))]
