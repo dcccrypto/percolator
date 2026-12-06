@@ -1273,9 +1273,9 @@ index MUST also advance `risk_epoch`, because every holder of that side then car
 an unsettled loss its certificate does not show (sync 1ec11db F2, percolator#412;
 upstream re-validates each leg against the market instead, `verifyLegFreshAgainstMkt`).
 Upstream d5d3ee75 keeps that re-validation, and its single-leg wind-down close (`Op 13`,
-`closeSingleLegSide`) re-derives A with `deriveAdlU64`. A single-leg Recovery close added here
-(§11 K3'') changes `A_side` the same way, so it MUST go through `sync_side_adl_index` and advance
-`risk_epoch` under this rule.
+`closeSingleLegSide`) re-derives A with `deriveAdlU64`. The single-leg Recovery close
+(§11 K3'', `close_recovery_leg_at_mark_not_atomic`) changes `A_side` the same way; it goes through
+`sync_side_adl_index` (clear or retain) and advances `risk_epoch` under this rule.
 The incremental certificate after a single fill
 MUST be computed from the leg's `effective_pos_q` as stored after the fill.
 
@@ -1711,8 +1711,8 @@ First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee
 delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
 single open leg after the exit window, and adds a plain-English waterfall to the README. It changes no
 layout or ABI on our side. Against it, K3'' is restated, D8 now contradicts a README sentence directly,
-and D9 is new. Each departure is listed with its spec-compliant alternative. None is a behaviour change in
-this revision; this section only records them. The D/K labels are the sync plan's IDs. D2-D6 were never
+and D9 is new. Each departure is listed with its spec-compliant alternative. Only K3'' is a behaviour
+change (the single-leg close, sync d5d3ee7 Khubair decision 4); the rest only records departures. The D/K labels are the sync plan's IDs. D2-D6 were never
 departures (the plan used those numbers for downstream work items), so the gap is not a missing entry.
 
 **D1. Winner fronting is provider-funded; insurance fronting is off.** Upstream (4fcb8ac0) lets
