@@ -605,6 +605,28 @@ pub fn kani_loss_provenance_after_pnl(
     loss_provenance_after_pnl(old, old_pnl, new_pnl, loss_domain, multi_leg)
 }
 
+/// residual-d5d3ee7: may a trade that leaves a single-leg account flat open the close-progress
+/// ledger for its deficit (`begin_terminal_trade_residual_if_needed`)? Yes when the account
+/// entered the trade nonnegative, or when its negative pnl is on record as realized by exactly
+/// the remaining leg's loss domain (a loss realized by an earlier partial reduce, partial
+/// liquidation or refresh of that same leg). A deficit from any other domain, or an
+/// unattributable one, is never charged to the leg closed last (spec req 5). A LOCKED account
+/// (deficit realized while multi-leg) keeps the b-prime-2 flat-close route
+/// (`resolve_flat_unattributed_deficit_locally`), which charges its recorded domain itself.
+/// Pure, a Kani target.
+#[inline]
+pub fn terminal_trade_residual_attributable(
+    locked: bool,
+    pnl_before_refresh: i128,
+    recorded: LossProvenanceV16,
+    leg_loss_domain: usize,
+) -> bool {
+    pnl_before_refresh >= 0
+        || (!locked
+            && effective_loss_provenance(recorded, pnl_before_refresh)
+                == LossProvenanceV16::Domain(leg_loss_domain))
+}
+
 /// What a liquidation close does with the account's bankruptcy residual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiquidationResidualChargeV16 {
@@ -26596,12 +26618,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     fn terminal_trade_residual_asset_before_refresh(
         account: &PortfolioV16View<'_>,
     ) -> V16Result<Option<usize>> {
-        if account.header.pnl.get() < 0
-            || account
-                .header
-                .close_progress
-                .try_to_runtime()?
-                .has_pending_residual()
+        if account
+            .header
+            .close_progress
+            .try_to_runtime()?
+            .has_pending_residual()
             || active_bitmap_count_ones(account.header.active_bitmap.map(V16PodU64::get)) != 1
         {
             return Ok(None);
@@ -26610,11 +26631,34 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
             if leg.active {
+                // residual-d5d3ee7: a deficit already realized into pnl (an earlier partial
+                // reduce, partial liquidation or refresh of this same leg) is still attributable
+                // when the loss record names exactly this leg's loss domain.
+                let leg_loss_domain = (leg.asset_index as usize)
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(encode_side(leg.side) as usize))
+                    .ok_or(V16Error::ArithmeticOverflow)?;
+                if !terminal_trade_residual_attributable(
+                    decode_bool(account.header.liquidation_lock)?,
+                    account.header.pnl.get(),
+                    decode_loss_provenance(account.header.loss_provenance.get())?,
+                    leg_loss_domain,
+                ) {
+                    return Ok(None);
+                }
                 return Ok(Some(leg.asset_index as usize));
             }
             slot += 1;
         }
         Err(V16Error::HiddenLeg)
+    }
+
+    /// residual-d5d3ee7: pass-through for the Kani harness (tests/proofs_residual_d5d3ee7.rs).
+    #[cfg(kani)]
+    pub fn kani_terminal_trade_residual_asset_before_refresh(
+        account: &PortfolioV16View<'_>,
+    ) -> V16Result<Option<usize>> {
+        Self::terminal_trade_residual_asset_before_refresh(account)
     }
 
     fn begin_terminal_trade_residual_if_needed(
