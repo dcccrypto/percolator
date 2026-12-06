@@ -996,6 +996,10 @@ Junior claims are paid by one of two disjoint routes:
   the backing rather than by `Residual`;
 - an account **without** source claims is paid from `Residual`, pro-rata via `h`.
 
+In Live mode the second route pays nothing: `convert_released_pnl_to_capital` converts released
+profit of an account without source claims only after resolution (Live conversion is 0 and the call
+is refused, `src/v16.rs` `convert_released_pnl_to_capital_core_not_atomic`). See §11, departure K3.
+
 The exclusion of `F` from `Residual` is what makes those two routes disjoint: an
 atom earmarked to a backed claim is not also offered to unsecured claimants. A
 reader who applies `h` to a source-backed claim, or who computes `Residual`
@@ -1687,3 +1691,42 @@ Implementations and public wrappers MUST test at least:
 23. self-neutral insurance/oracle-siphon scenarios across multiple valid accrual envelopes;
 24. exposed `target != P_last`, `dt > 0`, `max_delta == 0` cannot advance `slot_last` by feeding `P_last`; it must wait, reject as catch-up-required, or enter explicit recovery;
 25. raw target jumps beyond the cap are never fed directly to exposed live engine accrual except in an explicit recovery/resolution test that confirms conservative failure or privileged recovery semantics.
+
+---
+
+## 11. Flagged departures from upstream (percolator-lean 1ec11db1)
+
+These are the places where this engine knowingly differs from Toly's spec at percolator-lean
+`1ec11db1` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`). Each is listed with the
+spec-compliant alternative. None is a behaviour change in this revision; this section only records them.
+
+**D1. Winner fronting is provider-funded; insurance fronting is off.** Upstream (4fcb8ac0) lets
+insurance pay a winner before losers have paid, capped at `maxFrontBps` of `I + F`, with losers
+repaying insurance first. Here a winner's gain is fronted by counterparty backing that a provider
+(or the LP vault) deposits into the source domain (§2.2). Insurance never fronts a winner. This is
+upstream's behaviour at `maxFrontBps = 0`, its default, plus a provider-funded front that upstream does
+not have. Spec-compliant alternative: move the insurance-credit reservation (D7) into the production
+build, add a senior refill of consumed insurance from losers' K/F losses, and add a per-market front cap
+(default 0) as a config field. That is a header layout change and a migration.
+
+**D7. The insurance-credit reservation is Kani/fuzz-only.** `reserve_insurance_credit_not_atomic`,
+`create_source_credit_lien_from_insurance_not_atomic`, `consume_source_credit_lien_from_insurance_not_atomic`
+and `impair_source_credit_lien_from_insurance_not_atomic` (with its `_core`) are compiled only under
+`cfg(any(kani, feature = "fuzz"))`. The insurance-credit text in §2.2 describes machinery that a production
+build cannot reach. `release_source_credit_lien_from_insurance_not_atomic` is not cfg-gated. It is inert in
+production: it only releases an insurance lien, and no production path can create one. Spec-compliant
+alternative: as D1 (production reservation + senior refill + cap). Short of that, gate the release path the
+same way, so the production build has no insurance-lien entry point at all.
+
+**K3. Unbacked winner profit is not cashable while Live; resolve under a live oracle is admin-only.**
+Upstream S8 (1ec11db1) lets anyone start wind-down once a market has a deficit, even with a live oracle,
+so that frozen winner profit can be paid. Here there is no market-wide deficit latch. An account's gates on
+converting profit are its own (§8, `h_lock_lane`), and each releases by permissionless refresh, crank or the
+bounded bankrupt-close lifetime. But released profit of an account without source claims converts to 0 in
+Live (§3, the `Residual` route) and is paid through `h` only after resolution, and the wrapper allows
+resolution under a live oracle only to the market authority (a stale oracle allows permissionless
+resolution). Upstream's own Rust engine has the same Live rule. Spec-compliant alternative: a
+market-wide deficit flag, set when a bankruptcy leaves uncovered loss, that lets anyone start wind-down or
+resolve under a live oracle. Upstream's version can be griefed (anyone can freeze a live market after one
+bankruptcy), so it would need a bound such as a minimum deficit or a delay.
+

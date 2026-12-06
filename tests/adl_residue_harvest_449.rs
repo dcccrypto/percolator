@@ -800,3 +800,147 @@ fn harvest_449_no_phantom_to_realize_in_either_direction() {
         }
     }
 }
+
+/// sync 1ec11db (Toly #17-2, the post-ADL dilution loop): upstream let an account on a
+/// haircut side open a small position (its basis minted rounded up) and close a large one,
+/// repeating to drain the side's other legs, until A could reach 0. Here:
+///
+/// * every attempt to add risk on the haircut side (grow an attacker leg, or a fresh
+///   account opening a long) is refused with `AdlReduceOnly`, so nothing is ever minted, and
+/// * the attacker's reductions and full closes, in any order and size, lower the exact share
+///   of the honest legs it never touches (`sum(raw_h) * A_long / ADL_ONE`) by less than one
+///   effective unit per attacker leg in total. That is the bounded rounding of
+///   `kernel_raw_basis_after_adl_reduction` (its `.max(1)` keeps one raw unit) and of a full
+///   close removing the ceiled quantity, each at most once per leg: a closed leg cannot
+///   reopen while the side is haircut.
+///
+/// A, the side's raw-basis total and the exact-exposure bounds are re-checked after every
+/// operation (`assert_side_totals_are_exact`), and A never reaches 0.
+mod adl_reduce_only_dilution_1ec11db {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum AttackOp {
+        /// attacker long `i` buys `q` more from short `j` (growth on the haircut side)
+        Grow { i: usize, j: usize, q: u128 },
+        /// a fresh account buys `q` from short `j` (attach on the haircut side)
+        FreshOpen { j: usize, q: u128 },
+        /// attacker long `i` sells `q` to short `j` (bilateral reduction)
+        TradeReduce { i: usize, j: usize, q: u128 },
+        /// attacker long `i` reduces `q` on its own (ADLs the short side)
+        RebalReduce { i: usize, q: u128 },
+        /// attacker long `i` sells its whole effective quantity to short `j`
+        CloseAll { i: usize, j: usize },
+    }
+
+    fn attack_op() -> impl Strategy<Value = AttackOp> {
+        let q = prop_oneof![1u128..=3, 1u128..=10_000, Just(u128::MAX >> 8)];
+        prop_oneof![
+            (0usize..8, 0usize..8, q.clone()).prop_map(|(i, j, q)| AttackOp::Grow { i, j, q }),
+            (0usize..8, q.clone()).prop_map(|(j, q)| AttackOp::FreshOpen { j, q }),
+            (0usize..8, 0usize..8, q.clone())
+                .prop_map(|(i, j, q)| AttackOp::TradeReduce { i, j, q }),
+            (0usize..8, q).prop_map(|(i, q)| AttackOp::RebalReduce { i, q }),
+            (0usize..8, 0usize..8).prop_map(|(i, j)| AttackOp::CloseAll { i, j }),
+        ]
+    }
+
+    fn honest_share_num(w: &World, honest: core::ops::Range<usize>) -> u128 {
+        let a = w.asset();
+        honest
+            .map(|k| {
+                let (side, raw, ab, ep) = w.leg(k).expect("honest legs are never touched");
+                assert_eq!(side, SideV16::Long);
+                assert_eq!(ab, ADL_ONE);
+                assert_eq!(ep, a.epoch_long, "the long side must not reset under the attack");
+                raw * a.a_long
+            })
+            .sum()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+        #[test]
+        fn adl_reduce_only_open_close_cannot_lower_other_legs_more_than_leg_count(
+            na in 1usize..=3,
+            nh in 1usize..=3,
+            ns in 1usize..=2,
+            base in prop_oneof![Just(1_000u128), Just(3 * POS_SCALE + 1), Just(1_000 * POS_SCALE)],
+            (fnum, fden) in prop_oneof![Just((1u128, 1_000u128)), Just((1, 3)), Just((2, 3)), Just((95, 100))],
+            ops in proptest::collection::vec(attack_op(), 1..48),
+        ) {
+            // longs: attackers [0, na), honest [na, na + nh); shorts after them; one fresh account last
+            let nl = na + nh;
+            let mut w = open(nl, ns, base);
+            w.accts.push(account(200));
+            let fresh = w.accts.len() - 1;
+            w.deposit(fresh, DEPOSIT);
+            // ADL the long side: short 0 reduces on its own
+            let s0 = w.eff(nl);
+            w.rebalance(nl, (s0 * fnum / fden).max(1)).unwrap();
+            prop_assume!(w.asset().a_long != ADL_ONE);
+            assert_side_totals_are_exact(&w);
+            let honest = na..nl;
+            let raw_before: Vec<u128> = honest.clone().map(|k| w.leg(k).unwrap().1).collect();
+            let start = honest_share_num(&w, honest.clone());
+            let mut refused_opens = 0u32;
+            let mut landed = 0u32;
+            for op in ops {
+                let snapshot = w.clone();
+                let haircut = w.asset().a_long != ADL_ONE;
+                let result = match op {
+                    AttackOp::Grow { i, j, q } => {
+                        let (i, j) = (i % na, nl + j % ns);
+                        if w.leg(i).is_none() {
+                            continue;
+                        }
+                        let r = w.trade_raw(i, j, q);
+                        if haircut {
+                            prop_assert_eq!(r, Err(percolator::V16Error::AdlReduceOnly), "{:?}", op);
+                            refused_opens += 1;
+                        }
+                        r
+                    }
+                    AttackOp::FreshOpen { j, q } => {
+                        let r = w.trade_raw(fresh, nl + j % ns, q);
+                        if haircut {
+                            prop_assert_eq!(r, Err(percolator::V16Error::AdlReduceOnly), "{:?}", op);
+                            refused_opens += 1;
+                        }
+                        r
+                    }
+                    AttackOp::TradeReduce { i, j, q } => w.trade_raw(nl + j % ns, i % na, q),
+                    AttackOp::RebalReduce { i, q } => w.rebalance(i % na, q).map(|_| ()),
+                    AttackOp::CloseAll { i, j } => {
+                        let q = w.eff(i % na);
+                        if q == 0 {
+                            continue;
+                        }
+                        w.trade_raw(nl + j % ns, i % na, q)
+                    }
+                };
+                if result.is_err() {
+                    w = snapshot;
+                    continue;
+                }
+                landed += 1;
+                assert_side_totals_are_exact(&w);
+                let a = w.asset();
+                prop_assert!(a.a_long >= 1 && a.oi_eff_long_q > 0);
+                // honest legs keep their raw basis (only A moves their share)
+                let raw_now: Vec<u128> = honest.clone().map(|k| w.leg(k).unwrap().1).collect();
+                prop_assert_eq!(&raw_now, &raw_before);
+                let now = honest_share_num(&w, honest.clone());
+                prop_assert!(
+                    now + (na as u128) * ADL_ONE > start,
+                    "honest share fell by {} raw-unit-ADL_ONE (>= {} attacker legs) after {:?}",
+                    start - now,
+                    na,
+                    op
+                );
+            }
+            let _ = (refused_opens, landed);
+        }
+    }
+}

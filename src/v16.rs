@@ -32718,6 +32718,31 @@ pub fn kani_adl_effective_quantity_ceil(
     V16Core::kernel_adl_effective_quantity_ceil(raw_abs_q, a_basis, current_a)
 }
 
+/// The effective quantity the health cert and every margin gate read for a
+/// stored leg (current epoch: ADL ceil; prior-reset obligation: 0).
+#[cfg(kani)]
+pub fn kani_effective_abs_quantity_for_leg(
+    asset: AssetStateV16,
+    leg: PortfolioLegV16,
+) -> V16Result<u128> {
+    V16Core::effective_abs_quantity_for_leg(asset, leg)
+}
+
+/// The per-leg (initial, maintenance, risk notional) requirements the full
+/// health cert sums, with the config's nonzero-leg floors.
+#[cfg(kani)]
+pub fn kani_health_requirements_from_notional_and_target_lag(
+    config: V16Config,
+    risk_notional: u128,
+    target_lag_penalty: u128,
+) -> V16Result<(u128, u128, u128)> {
+    V16Core::health_requirements_from_notional_and_target_lag(
+        config,
+        risk_notional,
+        target_lag_penalty,
+    )
+}
+
 #[cfg(any(kani, feature = "fuzz"))]
 pub fn kani_raw_basis_for_adl_effective_quantity(
     effective_abs_q: u128,
