@@ -555,6 +555,18 @@ fn s2_expired_bucket_loss_refills_provider_receivable_only() {
 /// asset-0 winner converts before the provider's expiry, the other waits past
 /// it and is demoted to junior.
 ///
+/// residual2-d5d3ee7 (#418): debtor 5's residual of 150 (refreshed to -150, then
+/// closed flat by a trade) used to open no close ledger. It was written off
+/// unattributed at resolution, and winner 4 was refilled from asset 0's lapsed
+/// provider backing. It is now booked by B on winner 4's own market, once
+/// (ledger: B 150, no support, insurance or explicit loss), exactly as when
+/// debtor 5 holds its leg to resolution. Winner 4 keeps a junior receipt of face
+/// 50 (what debtor 5 paid), which is still underpaid until the provider's bucket
+/// lapses. The provider's lapsed backing, beyond what the receipts need, stays
+/// in the vault as forfeited surplus. A provider that withdraws its resolved
+/// surplus before expiry recovers it
+/// (tests/residual2_no_double_absorption.rs).
+///
 /// The late debt beyond the support gap now joins the provider's domain instead
 /// of the snapshot residual, but the provider cannot take it out while junior
 /// receipts are underpaid (the resolved surplus keeps the junior need, and
@@ -685,14 +697,21 @@ fn s2_late_debt_beyond_gap_still_reaches_underpaid_receipt_holders() {
                     m.advance_resolved_slot_not_atomic(landing).unwrap();
                     close(&mut m, &mut a[waiting], waiting);
                     close(&mut m, &mut a[waiting], waiting);
+                    // residual2: debtor 5 closes in one call now (its residual is
+                    // booked by B at once), so the converter's realization lands a
+                    // call later than the scripted order above; drive it to the end.
+                    close(&mut m, &mut a[converter], converter);
                     for _ in 0..2 {
                         if let Ok(p) = m.claim_resolved_payout_topup_not_atomic(&mut a[4]) {
                             paid[4] += p;
                         }
                     }
-                    let den = FACE[4] + FACE[waiting];
+                    // residual2: B leaves winner 4 the face debtor 5 paid for.
+                    let face4 = DEPOSITS[5];
+                    let face = |i: usize| if i == 4 { face4 } else { FACE[i] };
+                    let den = face4 + FACE[waiting];
                     let pool = backing + DEPOSITS[5] + 1 + FACE[waiting];
-                    let junior = |i: usize| FACE[i] * pool.min(den) / den;
+                    let junior = |i: usize| face(i) * pool.min(den) / den;
                     let expected: [u128; 6] = std::array::from_fn(|i| match i {
                         1 | 3 => DEPOSITS[i] - FACE[i - 1],
                         5 => 0,
@@ -703,9 +722,15 @@ fn s2_late_debt_beyond_gap_still_reaches_underpaid_receipt_holders() {
                         paid, expected,
                         "debtors={debtors:?} backing={backing} converter={converter} landing={landing}"
                     );
-                    // Only surplus and rounding dust remain; the provider got nothing.
+                    // Only the forfeited lapsed backing (beyond the receipts' need)
+                    // and rounding dust remain; the idle provider got nothing.
                     assert_eq!(m.header.source_fresh_backing_total_num.get(), 0);
-                    assert!(m.header.vault.get() <= 2);
+                    let forfeited = pool - pool.min(den);
+                    assert!(
+                        m.header.vault.get() >= forfeited && m.header.vault.get() <= forfeited + 2,
+                        "vault {} forfeited {forfeited}",
+                        m.header.vault.get()
+                    );
                     assert_conserved(&m, false);
                 }
             }
