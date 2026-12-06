@@ -4209,6 +4209,19 @@ impl V16Core {
         }
     }
 
+    /// PRODUCTION KERNEL: whether a side's A index moving from `a_before` to
+    /// `a_after` must advance the risk epoch. Any change does, unless the side's
+    /// raw basis is held wholly by the acting leg (`acting_raw_after_q`), whose
+    /// own account the caller invalidates (sync-1ec11db F2).
+    pub(crate) fn kernel_adl_index_change_invalidates_certs(
+        a_before: u128,
+        a_after: u128,
+        raw_basis_sum_q: u128,
+        acting_raw_after_q: u128,
+    ) -> bool {
+        a_after != a_before && raw_basis_sum_q > acting_raw_after_q
+    }
+
     /// PRODUCTION KERNEL: the certificate-currentness predicate. A certificate
     /// is current when it is valid, every epoch it was taken under still matches
     /// the market, and the account's active-leg bitmap has not changed since.
@@ -24859,6 +24872,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         )? {
             self.set_asset_state(asset_index, asset)?;
             self.mark_bankruptcy_hlock_event(asset_index, bankrupt_side);
+            // A booked chunk raises the loss side's B index (`delta_b > 0`): every
+            // holder of that side now carries an unsettled loss its certificate does
+            // not show, so no certificate issued before the booking stays current
+            // (sync-1ec11db F2; upstream 1ec11db invalidates on any K move).
+            self.header.risk_epoch = V16PodU64::new(
+                self.header
+                    .risk_epoch
+                    .get()
+                    .checked_add(1)
+                    .ok_or(V16Error::CounterOverflow)?,
+            );
             return Ok(outcome);
         }
         if decode_market_mode(self.header.mode)? == MarketModeV16::Resolved {
@@ -25141,15 +25165,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// or a haircut (`kernel_sync_side_adl_index`, #449), and keep cached health
     /// certificates sound.
     ///
-    /// A lower index only shrinks the effective quantity of the side's legs, so
-    /// a certificate issued before it stays conservative. A higher index can
-    /// raise the effective quantity of the side's other legs by a unit without
-    /// any action of their owners, so it advances the risk epoch and no
-    /// certificate issued before the change is current. `acting_raw_after_q` is
-    /// the raw basis the leg that just changed keeps on this side: zero if it
-    /// left, and zero for a haircut, which changes no leg of this side. The
-    /// caller invalidates that leg's own account, so the epoch moves only when
-    /// the side holds raw basis beyond it.
+    /// Any change of the index changes the effective quantity of the side's other
+    /// legs without any action of their owners, so it advances the risk epoch and
+    /// no certificate issued before the change is current
+    /// (`kernel_adl_index_change_invalidates_certs`). A higher index can raise a
+    /// leg's quantity by a unit; a lower one only shrinks it (the old certificate
+    /// overstates the requirement), but the certificate no longer describes the
+    /// account, as in upstream 1ec11db `verifyLegFreshAgainstMkt`, which requires
+    /// the cached margin to equal the one at the live index (sync-1ec11db F2).
+    /// `acting_raw_after_q` is the raw basis the leg that just changed keeps on
+    /// this side: zero if it left, and zero for a haircut, which changes no leg of
+    /// this side. The caller invalidates that leg's own account, so the epoch
+    /// moves only when the side holds raw basis beyond it.
     fn sync_side_adl_index(
         &mut self,
         asset: AssetStateV16,
@@ -25165,7 +25192,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             SideV16::Long => (asset.a_long, asset.raw_basis_sum_long_q),
             SideV16::Short => (asset.a_short, asset.raw_basis_sum_short_q),
         };
-        if a_after > a_before && raw_basis_sum_q > acting_raw_after_q {
+        if V16Core::kernel_adl_index_change_invalidates_certs(
+            a_before,
+            a_after,
+            raw_basis_sum_q,
+            acting_raw_after_q,
+        ) {
             self.header.risk_epoch = V16PodU64::new(
                 self.header
                     .risk_epoch
@@ -32760,6 +32792,21 @@ pub fn kani_side_adl_index(
     current_a: u128,
 ) -> V16Result<u128> {
     V16Core::kernel_side_adl_index(oi_eff_q, raw_basis_sum_q, current_a)
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn kani_adl_index_change_invalidates_certs(
+    a_before: u128,
+    a_after: u128,
+    raw_basis_sum_q: u128,
+    acting_raw_after_q: u128,
+) -> bool {
+    V16Core::kernel_adl_index_change_invalidates_certs(
+        a_before,
+        a_after,
+        raw_basis_sum_q,
+        acting_raw_after_q,
+    )
 }
 
 #[cfg(any(kani, feature = "fuzz"))]
