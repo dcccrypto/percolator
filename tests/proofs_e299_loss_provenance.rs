@@ -1,7 +1,7 @@
 //! #299 path 2b: Kani proofs for the loss-provenance record and the liquidation charge decision.
 //! Spec: upstream spec.md req 5 (residual charged only to the domain whose exposure generated it)
 //! and req 27 (residual attribution deterministic and independent of caller ordering).
-//! Run locally only: `cargo kani --tests -Z stubbing --harness proof_e299_`.
+//! Run locally only: `cargo kani --tests --features fuzz -Z stubbing --harness proof_e299_`.
 #![cfg(kani)]
 
 use percolator::v16::{

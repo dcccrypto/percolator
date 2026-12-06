@@ -15,7 +15,7 @@
 //! Repeated charges (one per touch) compose: each step preserves the deficit, so any sequence does.
 //!
 //! Run locally only (never in CI), once on final code:
-//!   cargo kani --tests -j 2 --harness proof_v22_rentstale_rent_charge_never_creates_or_grows_a_deficit
+//!   cargo kani --tests --features fuzz -j 2 --harness proof_v22_rentstale_rent_charge_never_creates_or_grows_a_deficit
 //! Mutant (must FAIL): `rent_chargeable_atoms` returning `due.min(capital)` (drop the loss cap).
 
 use percolator::band_rent::rent_chargeable_atoms;

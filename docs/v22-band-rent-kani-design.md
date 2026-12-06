@@ -149,7 +149,7 @@ on it.
 
 ## 6. Run plan (once, on the final code)
 
-`cargo kani --harness 'kani_band_.*|kani_rent_.*|kani_inv_.*|kani_bsl_.*'` in the engine and
+`cargo kani --tests --features fuzz --harness 'kani_band_.*|kani_rent_.*|kani_inv_.*|kani_bsl_.*'` in the engine and
 `--harness 'kani_rent_rate.*|kani_band_lambda.*|kani_graduation.*|kani_c_launch.*'` in the
 wrapper, after review of this design, on the commit that goes to the v2.2 security review.
 Every harness must be SUCCESSFUL with every cover satisfied.
