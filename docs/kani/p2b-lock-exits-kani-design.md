@@ -200,10 +200,10 @@ engine returns them (see the E7 hunks in `tests/proofs_v16.rs`). No new harness.
 ## Run plan (once, locally, after review)
 
 ```
-cargo kani --tests --harness proof_p2b_ --output-format terse   # A1-A4, B1-B4
-cargo kani --tests --harness proof_v16_trade_preflight_risk_gate_blocks_only_unsafe_risk_increase
-cargo kani --tests --harness proof_v16_persisted_risk_gate_is_complete_for_all_lifecycles_and_side_modes
-cargo kani --tests --harness proof_v16_adl_position_change_gate_is_route_complete_and_exit_live
+cargo kani --tests --features fuzz --harness proof_p2b_ --output-format terse   # A1-A4, B1-B4
+cargo kani --tests --features fuzz --harness proof_v16_trade_preflight_risk_gate_blocks_only_unsafe_risk_increase
+cargo kani --tests --features fuzz --harness proof_v16_persisted_risk_gate_is_complete_for_all_lifecycles_and_side_modes
+cargo kani --tests --features fuzz --harness proof_v16_adl_position_change_gate_is_route_complete_and_exit_live
 ```
 
 Expected cost: A1, A3, A4, B3, B4 seconds each; A2 under a minute (scalar); B1 minutes (one

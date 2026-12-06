@@ -103,7 +103,7 @@ use percolator::{ADL_ONE, MIN_A_SIDE, POS_SCALE};
 /// can reach `a_long != a_short AND price_delta != 0 AND k_delta_long !=
 /// k_delta_short`, ruling out a proof that trivially holds because no
 /// interesting state is reachable. Running `cargo kani --harness
-/// proof_asymmetric_a_accrual_formula_matches_spec_53 --tests` with
+/// proof_asymmetric_a_accrual_formula_matches_spec_53 --tests --features fuzz` with
 /// `--enable-unstable` should report this cover SATISFIED.
 ///
 /// **Why the balanced-book proofs missed #114**: in all prior harnesses

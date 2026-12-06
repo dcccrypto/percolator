@@ -1272,6 +1272,10 @@ description of the account. Every bankrupt-residual chunk that raises a side's `
 index MUST also advance `risk_epoch`, because every holder of that side then carries
 an unsettled loss its certificate does not show (sync 1ec11db F2, percolator#412;
 upstream re-validates each leg against the market instead, `verifyLegFreshAgainstMkt`).
+Upstream d5d3ee75 keeps that re-validation, and its single-leg wind-down close (`Op 13`,
+`closeSingleLegSide`) re-derives A with `deriveAdlU64`. A single-leg Recovery close added here
+(§11 K3'') changes `A_side` the same way, so it MUST go through `sync_side_adl_index` and advance
+`risk_epoch` under this rule.
 The incremental certificate after a single fill
 MUST be computed from the leg's `effective_pos_q` as stored after the fill.
 
@@ -1699,13 +1703,17 @@ Implementations and public wrappers MUST test at least:
 
 ---
 
-## 11. Flagged departures from upstream (percolator-lean a29033cb)
+## 11. Flagged departures from upstream (percolator-lean d5d3ee75)
 
 These are the places where this engine knowingly differs from Toly's spec at percolator-lean
-`a29033cb` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`;
-first written against `1ec11db1`, re-checked against the `1ec11db1 -> a29033cb` delta, which changes
-no layout, ABI or departure listed here). Each is listed with the spec-compliant alternative. None is a
-behaviour change in this revision; this section only records them.
+`d5d3ee75` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`).
+First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee75`. The `d5d3ee75`
+delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
+single open leg after the exit window, and adds a plain-English waterfall to the README. It changes no
+layout or ABI on our side. Against it, K3'' is restated, D8 now contradicts a README sentence directly,
+and D9 is new. Each departure is listed with its spec-compliant alternative. None is a behaviour change in
+this revision; this section only records them. The D/K labels are the sync plan's IDs. D2-D6 were never
+departures (the plan used those numbers for downstream work items), so the gap is not a missing entry.
 
 **D1. Winner fronting is provider-funded; insurance fronting is off.** Upstream (4fcb8ac0) lets
 insurance pay a winner before losers have paid, capped at `maxFrontBps` of `I + F`, with losers
@@ -1725,51 +1733,106 @@ production: it only releases an insurance lien, and no production path can creat
 alternative: as D1 (production reservation + senior refill + cap). Short of that, gate the release path the
 same way, so the production build has no insurance-lien entry point at all.
 
-**D8. Insurance is first-loss for ADL bad debt and can be lent to the LP vault.** Upstream insurance
-only fronts winners (capped by `maxFrontBps`) and is refilled from losers; it never absorbs a
-bankruptcy. Here a bankrupt account's loss left after its principal is charged to the opposing side's
-domain insurance first (`consume_domain_insurance_for_negative_pnl`; §4.6) and only the remainder
-(`liquidation_residual_after_principal_and_insurance`) is socialized through `B`/ADL; and the wrapper
-can lend insurance to the LP vault (G9, wrapper tag 111) against a receivable. So one pool carries two claims upstream does not have. This is our
-product design and is kept; the LP risk is that a run of bankruptcies (or an unpaid G9 receivable) can
-empty insurance before any winner is haircut. Spec-compliant alternative: insurance takes no bad debt
-(every residual goes to `B`/ADL) and G9 is off.
+**D8. Insurance is first-loss for ADL bad debt and can be lent to the LP vault.** The upstream README
+waterfall (d5d3ee75, "How a bankruptcy is handled", step 4) now says this outright: insurance is
+fronting-only, "**never** directly drained to pay bad debt", and its worst-case loss is an unpaid front
+when the market closes in deficit. This engine contradicts that sentence. A bankrupt account's loss left
+after its principal is charged to the opposing side's domain insurance first
+(`consume_domain_insurance_for_negative_pnl`; §4.6). Only the remainder
+(`liquidation_residual_after_principal_and_insurance`) is socialized through `B`/ADL. The wrapper can
+also lend insurance to the LP vault (G9, wrapper tag 111) against a receivable. So one pool carries two
+claims upstream does not have. This is our product design and is kept. The LP risk is that a run of
+bankruptcies (or an unpaid G9 receivable) can empty insurance before any winner is haircut.
+Spec-compliant alternative: insurance takes no bad debt (every residual goes to `B`/ADL and, past that,
+to the Recovery/resolution haircut) and G9 is off.
+
+**D9. Principal settlement draws on the whole account, not on one market's locked margin (new at
+d5d3ee75).** The upstream README waterfall takes a settling loss from (1) the position's own unpaid profit
+on that market, (2) the trader's free collateral, (3) that position's own locked maintenance margin. It
+states that "maintenance margin locked on the trader's *other* markets is never touched, so one market's
+loss never creates bad debt in another market" (README Promise 7, with a $10,000 example). Here an
+account has one `capital` balance for all its legs, with no per-leg or per-asset locked-margin partition.
+`kernel_settle_principal` pays a loss from the whole `capital`, and the bankrupt residual is
+`|pnl| - capital - domain insurance` (`liquidation_residual_after_principal_and_insurance`). Steps 1 and 2
+are the same in effect: K/F net per leg, then the B chunk, then capital. Step 3 is the difference. A loss on
+one asset can consume capital that was backing maintenance on the account's other assets. Those legs
+are then under-margined and can be liquidated. A hostile or broken price on one asset can therefore reach
+the account's positions on other assets. Upstream rules this out. This is the cross-margin product we
+chose, and it is kept. It is the same rule for every settle path (crank, liquidation, tag 64, owner
+close). Spec-compliant alternative: a per-asset margin firewall. Keep a locked-MM amount per leg (upstream
+`syncLegMargins`). When settling a loss on asset X, cap the principal draw at free collateral plus X's
+own locked MM, and send the rest down the bankruptcy path of X (B/ADL, or Recovery). That changes the
+account layout, health and the liquidation residual. It also makes losses socialize while the trader
+still holds capital on other assets, which is upstream's intended trade.
 
 **K3. Unbacked winner profit is not cashable while Live; resolve under a live oracle is admin-only.**
-Upstream S8 (1ec11db1) lets anyone start wind-down once a market has a deficit, even with a live oracle,
-so that frozen winner profit can be paid. Here there is no market-wide deficit latch. An account's gates on
-converting profit are its own (§8, `h_lock_lane`), and each releases by permissionless refresh, crank or the
-bounded bankrupt-close lifetime. But released profit of an account without source claims converts to 0 in
-Live (§3, the `Residual` route) and is paid through `h` only after resolution, and the wrapper allows
-resolution under a live oracle only to the market authority (a stale oracle allows permissionless
-resolution). Upstream's own Rust engine has the same Live rule. Spec-compliant alternative: a
-market-wide deficit flag, set when a bankruptcy leaves uncovered loss, that lets anyone start wind-down or
+Upstream S8 (1ec11db1, unchanged at d5d3ee75: `handleStartWindDown` requires `age > maxStale ||
+deficitMode != 0`; README Promise 10) lets anyone start wind-down once a market has a deficit, even with a
+live oracle, so that frozen winner profit can be paid. Here there is no market-wide deficit latch. An
+account's gates on converting profit are its own (§8, `h_lock_lane`), and each releases by permissionless
+refresh, crank or the bounded bankrupt-close lifetime. But released profit of an account without source
+claims converts to 0 in Live (§3, the `Residual` route) and is paid through `h` only after resolution, and
+the wrapper allows resolution under a live oracle only to the market authority (a stale oracle allows
+permissionless resolution). Upstream's own Rust engine has the same Live rule. Spec-compliant alternative:
+a market-wide deficit flag, set when a bankruptcy leaves uncovered loss, that lets anyone start wind-down or
 resolve under a live oracle. Upstream's version can be griefed (anyone can freeze a live market after one
 bankruptcy), so it would need a bound such as a minimum deficit or a delay.
 
-**K3''. A one-sided Recovery residue can need its owner (measured, percolator-prog #815).** Upstream
-a29033cb (S10) closes Recovery/wind-down legs by side caps and its program lets anyone forfeit a
-leg that has no opposite. Here a Recovery pair close (`force_close_recovery_pair_not_atomic`, wrapper
-tag 64) needs one live leg on each side. When one side is left only with a prior-reset obligation (the
-owner of the last short used the owner exit, so `oi_short = 0`, `pending_short = 1`) and the remaining
-long's owner is absent, no permissionless path makes progress while another asset of the market keeps
-the oracle fresh: tag 64, the crank, tag 104, `FinalizeResetSide` and stale resolve all refuse or do
-nothing, and the short's owner cannot withdraw. Exits that work today: the long's owner closes (tag
-43); or admin resolve; or the market goes stale and the (mandatory, for Recovery) permissionless
-resolve runs, after which everyone is paid in full. Spec-compliant alternative: upstream's
-permissionless forfeit; not copied on purpose (it spends an owner's principal, C-W-02). Closer-to-spec
-options that keep principal safe, decision open (PLAN-delta K3''): a delayed permissionless exit that only
-releases the position and never spends principal, or a per-asset stale clock for Recovery assets so the
-existing stale resolve can reach it. The engine side of the stuck
-state is pinned by `tests/recovery_pair_zero_close_nonprogress.rs`: a pair close whose landed
-quantity is 0 is refused as NonProgress and writes nothing.
+**K3''. No permissionless single-leg close at the frozen mark (measured, percolator-prog #815).**
+Upstream d5d3ee75 deleted the wind-down pair close. After `windDownSlot + exitWindow`, `Op 13 ClearDeadLeg`
+closes **any single open leg**, with no counterparty and no owner signature (README Promise 10: "closes
+every open leg one by one ... without needing any counterparty or owner signature"). It settles the leg at
+the frozen last mark (`settleAndRefreshLeg`). A loss goes down the normal waterfall; positive PnL stays on
+the leg as a claim paid pro rata at resolve. The leg's raw basis and a proportional share of the side's OI
+are then removed (`closeSingleLegSide`), and A is re-derived. Nothing is forfeited, and no taker is needed:
+the mark is frozen, and zero-sum holds through the resolve haircut. Before the exit window it returns 117.
+In ACTIVE it still needs the leg's side to have zero OI.
+
+Here the only permissionless Recovery close is the pair close (`force_close_recovery_pair_not_atomic`,
+wrapper tag 64), which needs one live leg on each side. The single-leg Recovery path,
+`forfeit_recovery_leg_not_atomic`, is owner-signed (wrapper tag 43) and drops the leg's positive K/F PnL.
+Wiring it permissionlessly is ruled out (C-W-02: an owner's gain would be forfeited by a stranger). So
+when one side is left only with a prior-reset obligation (the owner of the last short used the owner exit,
+so `oi_short = 0`, `pending_short = 1`) and the remaining long's owner is absent, no permissionless path
+makes progress while another asset of the market keeps the oracle fresh. Tag 64, the crank, tag 104,
+`FinalizeResetSide` and stale resolve all refuse or do nothing, and the short's owner cannot withdraw.
+Exits that work today: the long's owner closes (tag 43); admin resolve; or the market goes stale and the
+(mandatory, for Recovery) permissionless resolve runs, after which everyone is paid in full. The engine
+side of the stuck state is pinned by `tests/recovery_pair_zero_close_nonprogress.rs`: a pair close whose
+landed quantity is 0 is refused as NonProgress and writes nothing.
+
+Spec-compliant alternative (PLAN-delta-d5d3ee7 §3-A; decision pending with Khubair; no code in this
+revision): a permissionless `close_recovery_leg_at_mark_not_atomic(account, asset)`, allowed after
+`force_close_delay`. It reuses the forfeit skeleton without the forfeit. Steps:
+1. Refresh from committed state (no oracle accrual).
+2. Settle K/F at the frozen mark. Positive net is kept as a claim (paid pro rata at resolve). Negative net
+   is the holder's own loss and goes through the normal waterfall: B chunk, capital, insurance (D8),
+   booked residual.
+3. Release the leg (pending obligation, or clear plus zero-OI resets).
+4. Re-derive A through `sync_side_adl_index`, so `risk_epoch` advances (§5.1a).
+
+The B budget is an engine constant, not caller input. Exposed as a new wrapper tag (preferred over
+overloading tag 64's 4-account shape). It spends an absent owner's principal only on that owner's own
+mark-to-market loss, which tag 64 already does to two unsigned owners. The acceptance test is the ignored
+T3 test from prog #815. Weaker stopgaps: a per-asset stale clock for Recovery assets, so the existing
+stale resolve can reach the asset; or requiring permissionless resolve on Recovery-capable markets (this
+does not fix a fresh oracle on another asset).
+
+**Not a departure: keeping the pair close (tag 64, PLAN K8).** Upstream deleted `Op 15 ForceClosePair`
+(data `[15]` now returns Custom 123). Our tag 64 closes a pair at the frozen mark with fee 0, which pays
+out the same as two single-leg closes. Keeping it is one extra instruction (about one transaction per
+pair instead of two for a keeper) and breaks no upstream promise. The departure is the *missing*
+single-leg path (K3''), not the extra pair path. Spec-compliant alternative if wanted: retire tag 64
+(`InvalidInstruction`) once the K3'' single-leg close ships.
 
 **Not a departure (noted for readers of upstream S10).** Upstream a29033cb fixed a wind-down deadlock
-where a leg's floor-rounded size was 0 while its side still had open interest. That cannot happen here:
-a current-epoch leg's effective quantity rounds up and `A_side` is re-derived from the side totals
-(§5.1a), so `1 <= eff <= oi_side` and the side's last leg equals `oi_side`
-(`proof_s10_analogue_no_zero_effective_leg_while_side_oi_positive`, `tests/s10_analogue_*`). A leg
-with effective quantity >= 1 also carries at least `min_nonzero_mm_req` of maintenance
-(`proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded`), so upstream's #17-1 zero-margin dust leg
-has no counterpart.
-
+where a leg's floor-rounded size was 0 while its side still had open interest. In d5d3ee75 the pair close
+it fixed is gone and `closeSingleLegSide` removes `floor(rawB * oi / r)` per leg, snapping the side's last
+leg to all of the OI. That deadlock cannot happen here either: a current-epoch leg's effective quantity
+rounds up and `A_side` is re-derived from the side totals (§5.1a), so `1 <= eff <= oi_side` and the side's
+last leg equals `oi_side` (`proof_s10_analogue_no_zero_effective_leg_while_side_oi_positive`,
+`tests/s10_analogue_*`). A leg with effective quantity >= 1 also carries at least `min_nonzero_mm_req`
+of maintenance (`proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded`), so upstream's #17-1
+zero-margin dust leg has no counterpart. In ACTIVE, upstream's `Op 13` clears a leg whose side's OI was
+taken to 0 by ADL. Here that leg becomes a prior-epoch reset obligation settled by the crank and
+`FinalizeResetSide`.
