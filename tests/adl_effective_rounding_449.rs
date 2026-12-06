@@ -410,8 +410,10 @@ fn current_certificate_is_conservative(
 /// other legs, by a unit and without any action of their owners. A health
 /// certificate issued before the rise would understate their requirement, so
 /// the rise advances the risk epoch and no earlier certificate is current.
-/// A falling index needs no new epoch, and neither does a leg that is alone on
-/// its side: its own account is certified again by the route that changed it.
+/// Since sync-1ec11db F2 a falling index does too (upstream 1ec11db requires the
+/// cached margin at the live index): any index change advances the epoch. A leg
+/// alone on its side needs none: its own account is certified again by the route
+/// that changed it.
 #[test]
 fn issue_449_an_index_rise_retires_earlier_certificates() {
     // Two longs share the haircut side; L1 gives up one unit at a time. A further haircut of
@@ -443,9 +445,10 @@ fn issue_449_an_index_rise_retires_earlier_certificates() {
         }
         let a_after = asset(&markets).a_long;
         let rose = a_after > a_before;
+        let changed = a_after != a_before;
         assert_eq!(
             header.risk_epoch.get() > epoch_before,
-            rose,
+            changed,
             "step {step}: index {a_before} -> {a_after}, risk epoch {epoch_before} -> {}",
             header.risk_epoch.get()
         );
@@ -455,7 +458,7 @@ fn issue_449_an_index_rise_retires_earlier_certificates() {
         // refresh of the same account.
         let peer_after = long_effective(&markets, &accts[1]);
         let current = current_certificate_is_conservative(&header, &markets, &accts[1]);
-        assert_eq!(current, !rose, "step {step}");
+        assert_eq!(current, !changed, "step {step}");
         if peer_after > peer_before {
             assert!(rose && peer_after == peer_before + 1, "step {step}");
             peer_quantity_rises += 1;
@@ -464,8 +467,8 @@ fn issue_449_an_index_rise_retires_earlier_certificates() {
     }
     assert!(index_rises > 0 && peer_quantity_rises > 0);
 
-    // A haircut lowers the index. The peer's certificate, exact before it, stays current and
-    // is only more conservative afterwards: no new epoch.
+    // A haircut lowers the index. The peer's certificate, exact before it, would only be more
+    // conservative afterwards, but it no longer describes the account: a new epoch (F2).
     {
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut peer = PortfolioV16ViewMut::new(&mut accts[1]);
@@ -481,8 +484,8 @@ fn issue_449_an_index_rise_retires_earlier_certificates() {
         );
     }
     assert!(asset(&markets).a_long < a_before);
-    assert_eq!(header.risk_epoch.get(), epoch_before);
-    assert!(current_certificate_is_conservative(
+    assert!(header.risk_epoch.get() > epoch_before);
+    assert!(!current_certificate_is_conservative(
         &header, &markets, &accts[1]
     ));
 
