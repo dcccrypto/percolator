@@ -1747,22 +1747,36 @@ market-wide deficit flag, set when a bankruptcy leaves uncovered loss, that lets
 resolve under a live oracle. Upstream's version can be griefed (anyone can freeze a live market after one
 bankruptcy), so it would need a bound such as a minimum deficit or a delay.
 
-**K3''. A one-sided Recovery residue can need its owner (measured, percolator-prog #815).** Upstream
-a29033cb (S10) closes Recovery/wind-down legs by side caps and its program lets anyone forfeit a
-leg that has no opposite. Here a Recovery pair close (`force_close_recovery_pair_not_atomic`, wrapper
-tag 64) needs one live leg on each side. When one side is left only with a prior-reset obligation (the
-owner of the last short used the owner exit, so `oi_short = 0`, `pending_short = 1`) and the remaining
-long's owner is absent, no permissionless path makes progress while another asset of the market keeps
-the oracle fresh: tag 64, the crank, tag 104, `FinalizeResetSide` and stale resolve all refuse or do
-nothing, and the short's owner cannot withdraw. Exits that work today: the long's owner closes (tag
-43); or admin resolve; or the market goes stale and the (mandatory, for Recovery) permissionless
-resolve runs, after which everyone is paid in full. Spec-compliant alternative: upstream's
-permissionless forfeit; not copied on purpose (it spends an owner's principal, C-W-02). Closer-to-spec
-options that keep principal safe, decision open (PLAN-delta K3''): a delayed permissionless exit that only
-releases the position and never spends principal, or a per-asset stale clock for Recovery assets so the
-existing stale resolve can reach it. The engine side of the stuck
-state is pinned by `tests/recovery_pair_zero_close_nonprogress.rs`: a pair close whose landed
-quantity is 0 is refused as NonProgress and writes nothing.
+**K3''. One-sided Recovery residue — FIXED by copying Toly's single-leg close (sync d5d3ee7,
+Khubair decision 4, 6 Dec 2026).** Before: a Recovery pair close (`force_close_recovery_pair_not_atomic`,
+wrapper tag 64) needs one live leg on each side, so when one side was left only with a pending obligation
+and the remaining leg's owner was absent nothing permissionless made progress while another asset kept the
+oracle fresh (percolator-prog #815). Toly percolator-lean d5d3ee75 deleted his pair close (Op 15) and made
+Op 13 close ANY single open leg in wind-down after the exit window, at the frozen mark, with no counterparty
+and no owner signature (`handleClearDeadLeg` Program.lean:1918-1960; README Promise 10).
+Now: `close_recovery_leg_at_mark_not_atomic` (wrapper tag 130, gated on `force_close_delay_slots` after the
+asset's last good oracle slot, the same gate as tag 64). The leg's K/F is settled the ordinary way: a gain is
+credited as a source-attributed claim and **kept** (Toly `creditSatGain` :679; his leg keeps `posPnl` until
+`ClaimResolved` :2001-2033 pays it pro rata), never forfeited. A loss is the holder's own and takes the tag-43
+waterfall (B chunk at `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, booked residual or CommitRecovery).
+Only the leg's side loses OI (`min(eff, oi_side)`, Toly `closeSingleLegSide` :1899-1916); A is re-derived
+through `sync_side_adl_index` (risk-epoch bump, F2). While the opposite side still holds real legs the closed
+leg stays attached as a zero-basis pending obligation (it keeps its Recovery loss weight) and a crank clears it
+once that side empties. Tag 64 is kept (same economics as two single-leg closes).
+**C-W-02 reversed.** We used to refuse any permissionless path that spends an owner's principal (C-W-02).
+Toly's Op 13 does exactly that for the leg's own loss at the frozen mark, and Khubair chose his rule.
+Trade-off: after the delay a stranger can crystallise an absent owner's mark-to-market loss (the owner cannot
+wait it out), but the mark is frozen, the caller chooses no price, size or budget, no fee is charged, and a gain
+is kept. Still NOT copied from Toly's Rust wrapper (`percolator-prog upstream/main:9771-9811`): its forfeit
+(positive PnL dropped) and its caller-sized B budget. Remaining departures for this path: **D9** a loss draws
+the whole portfolio's capital (Toly: free capital plus only this leg's locked MM; alternative: a per-leg MM
+firewall); **D8** bad debt hits the domain insurance first (Toly writes it off with `deficitMode`; alternative:
+skip insurance here); scope is one Recovery asset of a Live market, not a whole wind-down market; the delay has
+no 10-slot floor (Toly `MIN_EXIT_WINDOW`; alternative: floor `force_close_delay_slots` at 10); a close may take
+several bounded calls (B chunk, source expiry) where Toly takes one; an emptied Recovery asset is retired by the
+market authority (Toly resolves permissionlessly). Pinned by `tests/k3_recovery_single_leg_close.rs` and
+`tests/proofs_k3_single_leg_close.rs`; `tests/recovery_pair_zero_close_nonprogress.rs` still pins tag 64's
+refusal on the same state.
 
 **Not a departure (noted for readers of upstream S10).** Upstream a29033cb fixed a wind-down deadlock
 where a leg's floor-rounded size was 0 while its side still had open interest. That cannot happen here:
