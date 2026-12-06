@@ -1263,11 +1263,16 @@ A side whose raw basis exceeds `ADL_ONE * OI_eff_side` is held at `A_side = 1`.
 Because `A_side` is re-derived on same-side transitions, a leg's
 `effective_pos_q` can change by one unit through another leg's reduction or
 close. A haircut side whose effective OI again equals its raw basis is at
-`A_side == ADL_ONE` without a reset and accepts new positions. A falling
-`A_side` only lowers effective quantities, so an earlier health certificate stays
-conservative. Whenever a transition leaves `A_side` higher than it found it
-while the side holds raw basis beyond the leg that changed, `risk_epoch` MUST
-advance in the same transition. The incremental certificate after a single fill
+`A_side == ADL_ONE` without a reset and accepts new positions. Whenever a
+transition changes `A_side`, in either direction, while the side holds raw basis
+beyond the leg that changed, `risk_epoch` MUST advance in the same transition: a
+higher `A_side` can raise other legs' effective quantities by a unit, and a lower
+one leaves an earlier certificate conservative on the requirement but no longer a
+description of the account. Every bankrupt-residual chunk that raises a side's `B`
+index MUST also advance `risk_epoch`, because every holder of that side then carries
+an unsettled loss its certificate does not show (sync 1ec11db F2, percolator#412;
+upstream re-validates each leg against the market instead, `verifyLegFreshAgainstMkt`).
+The incremental certificate after a single fill
 MUST be computed from the leg's `effective_pos_q` as stored after the fill.
 
 ### 5.2 Settlement of side effects
@@ -1694,11 +1699,13 @@ Implementations and public wrappers MUST test at least:
 
 ---
 
-## 11. Flagged departures from upstream (percolator-lean 1ec11db1)
+## 11. Flagged departures from upstream (percolator-lean a29033cb)
 
 These are the places where this engine knowingly differs from Toly's spec at percolator-lean
-`1ec11db1` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`). Each is listed with the
-spec-compliant alternative. None is a behaviour change in this revision; this section only records them.
+`a29033cb` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`;
+first written against `1ec11db1`, re-checked against the `1ec11db1 -> a29033cb` delta, which changes
+no layout, ABI or departure listed here). Each is listed with the spec-compliant alternative. None is a
+behaviour change in this revision; this section only records them.
 
 **D1. Winner fronting is provider-funded; insurance fronting is off.** Upstream (4fcb8ac0) lets
 insurance pay a winner before losers have paid, capped at `maxFrontBps` of `I + F`, with losers
@@ -1718,6 +1725,16 @@ production: it only releases an insurance lien, and no production path can creat
 alternative: as D1 (production reservation + senior refill + cap). Short of that, gate the release path the
 same way, so the production build has no insurance-lien entry point at all.
 
+**D8. Insurance is first-loss for ADL bad debt and can be lent to the LP vault.** Upstream insurance
+only fronts winners (capped by `maxFrontBps`) and is refilled from losers; it never absorbs a
+bankruptcy. Here a bankrupt account's loss left after its principal is charged to the opposing side's
+domain insurance first (`consume_domain_insurance_for_negative_pnl`; §4.6) and only the remainder
+(`liquidation_residual_after_principal_and_insurance`) is socialized through `B`/ADL; and the wrapper
+can lend insurance to the LP vault (G9, wrapper tag 111) against a receivable. So one pool carries two claims upstream does not have. This is our
+product design and is kept; the LP risk is that a run of bankruptcies (or an unpaid G9 receivable) can
+empty insurance before any winner is haircut. Spec-compliant alternative: insurance takes no bad debt
+(every residual goes to `B`/ADL) and G9 is off.
+
 **K3. Unbacked winner profit is not cashable while Live; resolve under a live oracle is admin-only.**
 Upstream S8 (1ec11db1) lets anyone start wind-down once a market has a deficit, even with a live oracle,
 so that frozen winner profit can be paid. Here there is no market-wide deficit latch. An account's gates on
@@ -1729,4 +1746,30 @@ resolution). Upstream's own Rust engine has the same Live rule. Spec-compliant a
 market-wide deficit flag, set when a bankruptcy leaves uncovered loss, that lets anyone start wind-down or
 resolve under a live oracle. Upstream's version can be griefed (anyone can freeze a live market after one
 bankruptcy), so it would need a bound such as a minimum deficit or a delay.
+
+**K3''. A one-sided Recovery residue can need its owner (measured, percolator-prog #815).** Upstream
+a29033cb (S10) closes Recovery/wind-down legs by side caps and its program lets anyone forfeit a
+leg that has no opposite. Here a Recovery pair close (`force_close_recovery_pair_not_atomic`, wrapper
+tag 64) needs one live leg on each side. When one side is left only with a prior-reset obligation (the
+owner of the last short used the owner exit, so `oi_short = 0`, `pending_short = 1`) and the remaining
+long's owner is absent, no permissionless path makes progress while another asset of the market keeps
+the oracle fresh: tag 64, the crank, tag 104, `FinalizeResetSide` and stale resolve all refuse or do
+nothing, and the short's owner cannot withdraw. Exits that work today: the long's owner closes (tag
+43); or admin resolve; or the market goes stale and the (mandatory, for Recovery) permissionless
+resolve runs, after which everyone is paid in full. Spec-compliant alternative: upstream's
+permissionless forfeit; not copied on purpose (it spends an owner's principal, C-W-02). Closer-to-spec
+options that keep principal safe, decision open (PLAN-delta K3''): a delayed permissionless exit that only
+releases the position and never spends principal, or a per-asset stale clock for Recovery assets so the
+existing stale resolve can reach it. The engine side of the stuck
+state is pinned by `tests/recovery_pair_zero_close_nonprogress.rs`: a pair close whose landed
+quantity is 0 is refused as NonProgress and writes nothing.
+
+**Not a departure (noted for readers of upstream S10).** Upstream a29033cb fixed a wind-down deadlock
+where a leg's floor-rounded size was 0 while its side still had open interest. That cannot happen here:
+a current-epoch leg's effective quantity rounds up and `A_side` is re-derived from the side totals
+(§5.1a), so `1 <= eff <= oi_side` and the side's last leg equals `oi_side`
+(`proof_s10_analogue_no_zero_effective_leg_while_side_oi_positive`, `tests/s10_analogue_*`). A leg
+with effective quantity >= 1 also carries at least `min_nonzero_mm_req` of maintenance
+(`proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded`), so upstream's #17-1 zero-margin dust leg
+has no counterpart.
 

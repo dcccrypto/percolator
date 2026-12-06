@@ -839,11 +839,25 @@ mod adl_reduce_only_dilution_1ec11db {
         prop_oneof![
             (0usize..8, 0usize..8, q.clone()).prop_map(|(i, j, q)| AttackOp::Grow { i, j, q }),
             (0usize..8, q.clone()).prop_map(|(j, q)| AttackOp::FreshOpen { j, q }),
-            (0usize..8, 0usize..8, q.clone())
-                .prop_map(|(i, j, q)| AttackOp::TradeReduce { i, j, q }),
+            (0usize..8, 0usize..8, q.clone()).prop_map(|(i, j, q)| AttackOp::TradeReduce {
+                i,
+                j,
+                q
+            }),
             (0usize..8, q).prop_map(|(i, q)| AttackOp::RebalReduce { i, q }),
             (0usize..8, 0usize..8).prop_map(|(i, j)| AttackOp::CloseAll { i, j }),
         ]
+    }
+
+    /// An add-risk request on the haircut side must be refused. A size above the position
+    /// cap is refused earlier by the size check (`InvalidConfig`); any in-range size must hit
+    /// the ADL reduce-only gate itself.
+    fn open_refused(r: Result<(), percolator::V16Error>, q: u128) -> bool {
+        if q > percolator::MAX_POSITION_ABS_Q {
+            r.is_err()
+        } else {
+            r == Err(percolator::V16Error::AdlReduceOnly)
+        }
     }
 
     fn honest_share_num(w: &World, honest: core::ops::Range<usize>) -> u128 {
@@ -853,7 +867,10 @@ mod adl_reduce_only_dilution_1ec11db {
                 let (side, raw, ab, ep) = w.leg(k).expect("honest legs are never touched");
                 assert_eq!(side, SideV16::Long);
                 assert_eq!(ab, ADL_ONE);
-                assert_eq!(ep, a.epoch_long, "the long side must not reset under the attack");
+                assert_eq!(
+                    ep, a.epoch_long,
+                    "the long side must not reset under the attack"
+                );
                 raw * a.a_long
             })
             .sum()
@@ -897,7 +914,7 @@ mod adl_reduce_only_dilution_1ec11db {
                         }
                         let r = w.trade_raw(i, j, q);
                         if haircut {
-                            prop_assert_eq!(r, Err(percolator::V16Error::AdlReduceOnly), "{:?}", op);
+                            prop_assert!(open_refused(r, q), "{:?} -> {:?}", op, r);
                             refused_opens += 1;
                         }
                         r
@@ -905,7 +922,7 @@ mod adl_reduce_only_dilution_1ec11db {
                     AttackOp::FreshOpen { j, q } => {
                         let r = w.trade_raw(fresh, nl + j % ns, q);
                         if haircut {
-                            prop_assert_eq!(r, Err(percolator::V16Error::AdlReduceOnly), "{:?}", op);
+                            prop_assert!(open_refused(r, q), "{:?} -> {:?}", op, r);
                             refused_opens += 1;
                         }
                         r
