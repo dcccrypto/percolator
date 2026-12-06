@@ -100,16 +100,17 @@ fn proof_v22_front_repay_senior_exact_and_mutex() {
 }
 
 /// Whole-trace bound on two steps: front then repay returns insurance to at most where it was.
+/// Compositional: a front draws x <= I (asserted for every in-room draw by
+/// `proof_v22_front_draw_within_room_keeps_cap_and_nav`), so the kernel is not re-run here.
 #[kani::proof]
 #[kani::solver(cadical)]
 fn proof_v22_front_then_repay_never_mints_insurance() {
-    let (i, f, g) = (atoms(), atoms(), atoms());
-    let b = bps();
-    let room = kani_v22_front_room_atoms(i, f, g, b).unwrap();
+    let (i, f) = (atoms(), atoms());
     let x = atoms();
-    kani::assume(x <= room);
+    kani::assume(x <= i);
     let paid = atoms();
     let (repay, _) = kani_v22_fronted_repay_split(paid, f + x);
     let i_end = i - x + repay;
     assert!(i_end <= i + f, "insurance never exceeds its NAV through front/repay");
+    assert_eq!(i_end + (f + x - repay), i + f, "I + F conserved over the two steps");
 }
