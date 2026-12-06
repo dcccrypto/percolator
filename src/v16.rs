@@ -25209,6 +25209,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(asset)
     }
 
+    /// Kani-only entry to the production `sync_side_adl_index` (risk-epoch wiring
+    /// included), so a proof drives the real A path, not just its kernel.
+    #[cfg(kani)]
+    pub fn kani_sync_side_adl_index_wired(
+        &mut self,
+        asset: AssetStateV16,
+        side: SideV16,
+        acting_raw_after_q: u128,
+    ) -> V16Result<AssetStateV16> {
+        self.sync_side_adl_index(asset, side, acting_raw_after_q)
+    }
+
     fn begin_full_drain_reset_inner(&mut self, asset_index: usize, side: SideV16) -> V16Result<()> {
         self.validate_configured_asset_index(asset_index)?;
         if self.has_pending_domain_loss_barrier(asset_index, side)? {
