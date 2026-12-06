@@ -86,6 +86,7 @@ pub use v16::{
     AutoCrankWorkV16, BackingBucketStatusV16, BackingBucketV16, BackingBucketV16Account,
     BackingDomainFeeSplitV16, BandStepContextV16, BatchTradeOutcomeV16, CloseProgressLedgerV16,
     CloseProgressLedgerV16Account, DeadLegForfeitOutcomeV16, EngineAssetSlotV16Account,
+    RecoveryLegCloseOutcomeV16,
     HealthCertV16, HealthCertV16Account, InsuranceCreditReservationV16,
     InsuranceCreditReservationV16Account, LiquidationOutcomeV16, LiquidationRequestV16, Market,
     MarketGroupV16HeaderAccount, MarketGroupV16View, MarketGroupV16ViewMut, MarketModeV16,
