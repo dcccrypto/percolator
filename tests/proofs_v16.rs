@@ -15,12 +15,12 @@ use percolator::v16::{
     kani_eq_engine_asset_slot_v16_account, kani_eq_market_group_v16_header_account,
     kani_expected_source_credit_rate_num_for_state, kani_first_actionable_slot,
     kani_health_cert_after_capital_debit, kani_health_requirements_from_base_and_target_lag,
+    kani_health_requirements_from_notional_and_target_lag,
     kani_insert_account_kf_settlement_plan_entry, kani_kernel_accumulate_batch_trade,
     kani_kernel_advance_close_ledger, kani_kernel_advance_leg_b_snap,
     kani_kernel_initial_margin_gate, kani_kernel_locked_margin_gate,
-    kani_kernel_principal_cure_close_ledger,
-    kani_kernel_settle_close_ledger_principal, kani_kernel_settle_principal,
-    kani_liquidation_close_would_leave_uncovered_loss_with_open_risk,
+    kani_kernel_principal_cure_close_ledger, kani_kernel_settle_close_ledger_principal,
+    kani_kernel_settle_principal, kani_liquidation_close_would_leave_uncovered_loss_with_open_risk,
     kani_liquidation_engine_close_request_q, kani_liquidation_fee_from_raw_fee,
     kani_liquidation_partial_search_hi, kani_liquidation_projected_healthy_after_close,
     kani_loss_stale_trade_scope_allowed, kani_mark_kf_stale_cohorts,
@@ -28,27 +28,25 @@ use percolator::v16::{
     kani_position_change_requires_unit_adl, kani_position_delta_increases_risk,
     kani_prepare_asset_recovery_transition, kani_provider_protection_floor_observe,
     kani_provider_protection_floor_shift, kani_provider_protection_num,
-    kani_refresh_detached_selected_leg,
-    kani_select_auto_crank_plan, kani_settle_kf_stale_cohort,
-    kani_settle_stranded_loser_backing_resolved,
-    kani_settle_resolved_pnl_after_booking, kani_should_clear_prior_reset_obligation,
+    kani_refresh_detached_selected_leg, kani_risk_notional_ceil, kani_select_auto_crank_plan,
+    kani_settle_kf_stale_cohort, kani_settle_resolved_pnl_after_booking,
+    kani_settle_stranded_loser_backing_resolved, kani_should_clear_prior_reset_obligation,
     kani_source_claim_domain_first_burn_partition,
     kani_source_credit_state_in_flight_support_for_claim_num,
     kani_source_credit_state_realizable_support_for_claim_num,
     kani_source_credit_state_realizable_support_for_face,
-    kani_source_domain_capacity_after_admission,
-    kani_source_lien_fee_after_backing_release, kani_target_effective_lag_adverse_delta,
-    kani_terminal_claim_free_overlap_recredit, kani_terminal_slab_asset_step,
-    kani_terminal_slab_wait_continuation, kani_trade_preexisting_oi_reduction_gate,
-    kani_trade_preflight_risk_gate, kani_unattributed_loss_lock_after_pnl,
-    kani_validate_positive_pnl_source_attribution, AccrualStepV16, ActionableSummaryV16,
-    AssetLifecycleV16, AssetStateV16, AssetStateV16Account, AutoCrankPlanV16,
-    BackingBucketStatusV16, BackingBucketV16, BackingBucketV16Account, BatchTradeOutcomeV16,
-    CloseProgressLedgerV16, CloseProgressLedgerV16Account, EngineAssetSlotV16Account, HLockLaneV16,
-    HealthCertV16, HealthCertV16Account, InsuranceCreditReservationV16,
-    InsuranceCreditReservationV16Account, Market, MarketGroupV16HeaderAccount,
-    MarketGroupV16ViewMut, MarketModeV16, PermissionlessCrankActionV16,
-    PermissionlessCrankRequestV16, PermissionlessProgressOutcomeV16,
+    kani_source_domain_capacity_after_admission, kani_source_lien_fee_after_backing_release,
+    kani_target_effective_lag_adverse_delta, kani_terminal_claim_free_overlap_recredit,
+    kani_terminal_slab_asset_step, kani_terminal_slab_wait_continuation,
+    kani_trade_preexisting_oi_reduction_gate, kani_trade_preflight_risk_gate,
+    kani_unattributed_loss_lock_after_pnl, kani_validate_positive_pnl_source_attribution,
+    AccrualStepV16, ActionableSummaryV16, AssetLifecycleV16, AssetStateV16, AssetStateV16Account,
+    AutoCrankPlanV16, BackingBucketStatusV16, BackingBucketV16, BackingBucketV16Account,
+    BatchTradeOutcomeV16, CloseProgressLedgerV16, CloseProgressLedgerV16Account,
+    EngineAssetSlotV16Account, HLockLaneV16, HealthCertV16, HealthCertV16Account,
+    InsuranceCreditReservationV16, InsuranceCreditReservationV16Account, Market,
+    MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, MarketModeV16,
+    PermissionlessCrankActionV16, PermissionlessCrankRequestV16, PermissionlessProgressOutcomeV16,
     PermissionlessRecoveryReasonV16, PortfolioAccountV16Account, PortfolioLegV16,
     PortfolioLegV16Account, PortfolioSourceDomainV16Account, PortfolioV16View, PortfolioV16ViewMut,
     ProvenanceHeaderV16, ProvenanceHeaderV16Account, ResolvedCloseOutcomeV16,
@@ -22538,4 +22536,63 @@ fn proof_v16_canonicalizing_the_slot_of_an_active_asset_is_rejected_without_muta
 #[kani::solver(cadical)]
 fn proof_v16_canonicalizing_the_backing_history_of_an_active_asset_is_rejected_without_mutation() {
     canonicalization_of_a_live_asset_is_rejected_without_mutation(true);
+}
+
+// sync 1ec11db (Toly #17-1 dust leg + the minMm per-leg floor), E1, minMm half: a leg
+// whose effective quantity is at least 1 can never be a zero-margin leg. Its risk notional
+// is ceiled, so it is at least 1 for any valid price, and the per-leg requirements the full
+// health cert sums are then floored at the config's nonzero-leg minimums
+// (min_nonzero_mm_req >= 1 and < min_nonzero_im_req by config validation, E:6996).
+// The other half (a stored current-epoch leg with raw basis >= 1 has effective
+// quantity >= 1) is proof_s10_analogue_no_zero_effective_leg_while_side_oi_positive
+// (tests/proofs_s10_analogue.rs, #413). Bounded like #413: effective quantity and price
+// are any value in 1..=u8::MAX (the floor only binds on small notionals; the wide-product
+// path at the maxima does not finish in CBMC); margin bps, floors and the target-lag
+// penalty are fully symbolic.
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::solver(cadical)]
+fn proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded() {
+    let q_small: u8 = kani::any();
+    let price_small: u8 = kani::any();
+    let mm_bps: u16 = kani::any();
+    let im_bps: u16 = kani::any();
+    let min_mm: u64 = kani::any();
+    let min_im: u64 = kani::any();
+    let target_lag_penalty: u64 = kani::any();
+    kani::assume(q_small >= 1 && price_small >= 1);
+    let effective_q: u128 = q_small as u128;
+    let price: u64 = price_small as u64;
+    kani::assume(mm_bps <= im_bps && im_bps as u64 <= MAX_MARGIN_BPS);
+    // The config shape rule the market is created under (E:6996).
+    kani::assume(min_mm != 0 && min_mm < min_im);
+
+    let notional = kani_risk_notional_ceil(effective_q, price).unwrap();
+    let mut config = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
+    config.maintenance_margin_bps = mm_bps as u64;
+    config.initial_margin_bps = im_bps as u64;
+    config.min_nonzero_mm_req = min_mm as u128;
+    config.min_nonzero_im_req = min_im as u128;
+    let (initial_req, maintenance_req, risk_notional) =
+        kani_health_requirements_from_notional_and_target_lag(
+            config,
+            notional,
+            target_lag_penalty as u128,
+        )
+        .unwrap();
+
+    kani::cover!(
+        effective_q == 1 && price == 1 && mm_bps == 0 && target_lag_penalty == 0,
+        "smallest notional with a zero bps requirement: only the floor holds"
+    );
+    kani::cover!(
+        mm_bps as u64 == MAX_MARGIN_BPS && effective_q == 255 && price == 255,
+        "largest bounded notional at the largest bps"
+    );
+    assert!(notional >= 1);
+    assert!(risk_notional >= notional);
+    assert!(maintenance_req >= config.min_nonzero_mm_req);
+    assert!(maintenance_req >= 1);
+    assert!(initial_req >= config.min_nonzero_im_req);
+    assert!(initial_req >= maintenance_req);
 }

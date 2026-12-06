@@ -32750,6 +32750,21 @@ pub fn kani_adl_effective_quantity_ceil(
     V16Core::kernel_adl_effective_quantity_ceil(raw_abs_q, a_basis, current_a)
 }
 
+/// The per-leg (initial, maintenance, risk notional) requirements the full
+/// health cert sums, with the config's nonzero-leg floors.
+#[cfg(kani)]
+pub fn kani_health_requirements_from_notional_and_target_lag(
+    config: V16Config,
+    risk_notional: u128,
+    target_lag_penalty: u128,
+) -> V16Result<(u128, u128, u128)> {
+    V16Core::health_requirements_from_notional_and_target_lag(
+        config,
+        risk_notional,
+        target_lag_penalty,
+    )
+}
+
 #[cfg(any(kani, feature = "fuzz"))]
 pub fn kani_raw_basis_for_adl_effective_quantity(
     effective_abs_q: u128,
