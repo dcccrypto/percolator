@@ -6,13 +6,16 @@
 //!   capital, up to `maxFrontBps` of `I_m + insFronted`, all-or-nothing over the market's winners,
 //!   only while the market is healthy (no deficit, no ADL, ACTIVE; the d5d3ee75 ramp window was deleted at 06b4f17).
 //! - `creditMarketFromLoser` (L:498-512): every loser payment repays `insFronted` FIRST.
-//! - `sweepResolvedDust` (L:146): the unpaid front is written off at resolve.
+//! - `handleResolveMarket` / `sweepResolvedDust`: the unpaid front is written off at resolve.
 //!
 //! Mapping (seat-front/DESIGN.md §2): the market is an asset slot; `R_m` is the backing of the
 //! source domain `D = 2*asset + loser_side`; the outstanding front of `D` is stored in
 //! `InsuranceCreditReservationV16::consumed_insurance_num` of `D` (BOUND_SCALE units, whole atoms;
 //! no layout change); the insurance it is drawn from is the winners' insurance domain `W = D ^ 1`
-//! (the same domain the bad debt of `D`'s losers is charged to). Fronting runs at conversion.
+//! (the same domain the bad debt of `D`'s losers is charged to). Round 3: fronting runs on EVERY
+//! certifying settle, open positions included (`front_at_settle_not_atomic`, Toly
+//! `settleAndRefreshLeg` -> `realizeWinnerPnl`), and at conversion (tags 28/100). The policy is
+//! engine state (asset 0's `front_policy_word`s). The unrepaid front is written off at resolve.
 //!
 //! This is a child module of `v16` so it can use the engine's private helpers without widening
 //! their visibility.
