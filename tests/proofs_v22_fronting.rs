@@ -54,7 +54,12 @@ fn proof_v22_front_draw_within_room_keeps_cap_and_nav() {
     assert_eq!(i2 + f2 + g, i + f + g, "NAV unchanged by a front");
     // u16 inputs: every product below fits u64 (cheaper for the solver than u128).
     let (f2, g, i2) = (f2 as u64, g as u64, i2 as u64);
-    assert!((f2 + g) * BPS_DEN as u64 <= (i2 + f2 + g) * b as u64, "origination cap");
+    // Origination cap (Toly MktInsStepLaw: "fronting ran -> F'*1e4 <= (I'+F')*bps"): it binds the
+    // steps that front. With x = 0 nothing is fronted and the pool may already sit above the cap
+    // (e.g. a G9 loan alone exceeds it); then room = 0 and no front can happen.
+    if x > 0 {
+        assert!((f2 + g) * BPS_DEN as u64 <= (i2 + f2 + g) * b as u64, "origination cap");
+    }
     kani::cover!(x > 0, "a non-trivial front is reachable");
 }
 
@@ -74,17 +79,27 @@ fn proof_v22_front_never_dips_into_reserve() {
     assert!(i - x >= reserve);
 }
 
-/// The room is maximal: a draw one atom beyond it would break the cap (unless capped by cash).
-#[kani::proof]
-#[kani::solver(cadical)]
-fn proof_v22_front_room_is_tight() {
+/// The room is maximal: one atom beyond it breaks the cap (unless the cash I binds). Not a safety
+/// property (the safety law is the harness above); checked at fixed caps to stay in budget.
+fn room_is_tight_at(b: u16) {
     let (i, f, g) = (atoms(), atoms(), atoms());
-    let b = bps();
     let room = kani_v22_front_room_atoms(i, f, g, b).unwrap();
     kani::assume(room < i);
     let x = (room + 1) as u64;
     let (i, f, g) = (i as u64, f as u64, g as u64);
     assert!((f + x + g) * BPS_DEN as u64 > (i - x + f + x + g) * b as u64);
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+fn proof_v22_front_room_is_tight_2500() {
+    room_is_tight_at(2_500);
+}
+
+#[kani::proof]
+#[kani::solver(cadical)]
+fn proof_v22_front_room_is_tight_10000() {
+    room_is_tight_at(10_000);
 }
 
 /// INV-F3 (creditMarketFromLoser + PotMutex in flow form): a loser payment repays the front
