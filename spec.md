@@ -1273,9 +1273,9 @@ index MUST also advance `risk_epoch`, because every holder of that side then car
 an unsettled loss its certificate does not show (sync 1ec11db F2, percolator#412;
 upstream re-validates each leg against the market instead, `verifyLegFreshAgainstMkt`).
 Upstream d5d3ee75 keeps that re-validation, and its single-leg wind-down close (`Op 13`,
-`closeSingleLegSide`) re-derives A with `deriveAdlU64`. A single-leg Recovery close added here
-(§11 K3'') changes `A_side` the same way, so it MUST go through `sync_side_adl_index` and advance
-`risk_epoch` under this rule.
+`closeSingleLegSide`) re-derives A with `deriveAdlU64`. The single-leg Recovery close
+(§11 K3'', `close_recovery_leg_at_mark_not_atomic`) changes `A_side` the same way; it goes through
+`sync_side_adl_index` (clear or retain) and advances `risk_epoch` under this rule.
 The incremental certificate after a single fill
 MUST be computed from the leg's `effective_pos_q` as stored after the fill.
 
@@ -1711,8 +1711,8 @@ First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee
 delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
 single open leg after the exit window, and adds a plain-English waterfall to the README. It changes no
 layout or ABI on our side. Against it, K3'' is restated, D8 now contradicts a README sentence directly,
-and D9 is new. Each departure is listed with its spec-compliant alternative. None is a behaviour change in
-this revision; this section only records them. The D/K labels are the sync plan's IDs. D2-D6 were never
+and D9 is new. Each departure is listed with its spec-compliant alternative. Only K3'' is a behaviour
+change (the single-leg close, sync d5d3ee7 Khubair decision 4); the rest only records departures. The D/K labels are the sync plan's IDs. D2-D6 were never
 departures (the plan used those numbers for downstream work items), so the gap is not a missing entry.
 
 **D1. Winner fronting is provider-funded; insurance fronting is off.** Upstream (4fcb8ac0) lets
@@ -1778,52 +1778,72 @@ a market-wide deficit flag, set when a bankruptcy leaves uncovered loss, that le
 resolve under a live oracle. Upstream's version can be griefed (anyone can freeze a live market after one
 bankruptcy), so it would need a bound such as a minimum deficit or a delay.
 
-**K3''. No permissionless single-leg close at the frozen mark (measured, percolator-prog #815).**
-Upstream d5d3ee75 deleted the wind-down pair close. After `windDownSlot + exitWindow`, `Op 13 ClearDeadLeg`
-closes **any single open leg**, with no counterparty and no owner signature (README Promise 10: "closes
-every open leg one by one ... without needing any counterparty or owner signature"). It settles the leg at
-the frozen last mark (`settleAndRefreshLeg`). A loss goes down the normal waterfall; positive PnL stays on
-the leg as a claim paid pro rata at resolve. The leg's raw basis and a proportional share of the side's OI
-are then removed (`closeSingleLegSide`), and A is re-derived. Nothing is forfeited, and no taker is needed:
-the mark is frozen, and zero-sum holds through the resolve haircut. Before the exit window it returns 117.
-In ACTIVE it still needs the leg's side to have zero OI.
+**K3''. One-sided Recovery residue — FIXED by copying Toly's single-leg close (sync d5d3ee7,
+Khubair decision 4, 6 Dec 2026).** Before: a Recovery pair close (`force_close_recovery_pair_not_atomic`,
+wrapper tag 64) needs one live leg on each side, so when one side was left only with a pending obligation
+and the remaining leg's owner was absent nothing permissionless made progress while another asset kept the
+oracle fresh (percolator-prog #815). Toly percolator-lean d5d3ee75 deleted his pair close (Op 15) and made
+Op 13 close ANY single open leg in wind-down after the exit window, at the frozen mark, with no counterparty
+and no owner signature (`handleClearDeadLeg` Program.lean:1918-1960; README Promise 10).
+Now: `close_recovery_leg_at_mark_not_atomic` (wrapper tag 130, gated on `max(force_close_delay_slots, 10)`
+slots after the asset's last good oracle slot: tag 64's gate plus Toly's 10-slot exit-window floor). The leg's K/F is settled the ordinary way: a gain is
+credited as a source-attributed claim and **kept** (Toly `creditSatGain` :679; his leg keeps `posPnl` until
+`ClaimResolved` :2001-2033 pays it pro rata), never forfeited. A loss is the holder's own and takes the tag-43
+waterfall (B chunk at `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, booked residual or CommitRecovery).
+Only the leg's side loses OI (`min(eff, oi_side)`, Toly `closeSingleLegSide` :1899-1916); A is re-derived
+through `sync_side_adl_index` (risk-epoch bump, F2). While the opposite side still holds real legs the closed
+leg stays attached as a zero-basis pending obligation (it keeps its Recovery loss weight) and a crank clears it
+once that side empties. Tag 64 is kept (same economics as two single-leg closes).
+**C-W-02 reversed.** We used to refuse any permissionless path that spends an owner's principal (C-W-02).
+Toly's Op 13 does exactly that for the leg's own loss at the frozen mark, and Khubair chose his rule.
+Trade-off: after the exit window a stranger can crystallise an absent owner's mark-to-market loss (the owner
+cannot wait it out), but the mark is frozen, the caller chooses no price, size or budget and is paid nothing,
+and a gain is kept. Still NOT copied from Toly's Rust wrapper (`percolator-prog upstream/main:9771-9811`): its
+forfeit (positive PnL dropped) and its caller-sized B budget.
 
-Here the only permissionless Recovery close is the pair close (`force_close_recovery_pair_not_atomic`,
-wrapper tag 64), which needs one live leg on each side. The single-leg Recovery path,
-`forfeit_recovery_leg_not_atomic`, is owner-signed (wrapper tag 43) and drops the leg's positive K/F PnL.
-Wiring it permissionlessly is ruled out (C-W-02: an owner's gain would be forfeited by a stranger). So
-when one side is left only with a prior-reset obligation (the owner of the last short used the owner exit,
-so `oi_short = 0`, `pending_short = 1`) and the remaining long's owner is absent, no permissionless path
-makes progress while another asset of the market keeps the oracle fresh. Tag 64, the crank, tag 104,
-`FinalizeResetSide` and stale resolve all refuse or do nothing, and the short's owner cannot withdraw.
-Exits that work today: the long's owner closes (tag 43); admin resolve; or the market goes stale and the
-(mandatory, for Recovery) permissionless resolve runs, after which everyone is paid in full. The engine
-side of the stuck state is pinned by `tests/recovery_pair_zero_close_nonprogress.rs`: a pair close whose
-landed quantity is 0 is refused as NonProgress and writes nothing.
+Departures that remain on this path (council 2026-12-07 round 1, finding 10), each with the spec-compliant
+alternative:
 
-Spec-compliant alternative (PLAN-delta-d5d3ee7 §3-A; decision pending with Khubair; no code in this
-revision): a permissionless `close_recovery_leg_at_mark_not_atomic(account, asset)`, allowed after
-`force_close_delay`. It reuses the forfeit skeleton without the forfeit. Steps:
-1. Refresh from committed state (no oracle accrual).
-2. Settle K/F at the frozen mark. Positive net is kept as a claim (paid pro rata at resolve). Negative net
-   is the holder's own loss and goes through the normal waterfall: B chunk, capital, insurance (D8),
-   booked residual.
-3. Release the leg (pending obligation, or clear plus zero-OI resets).
-4. Re-derive A through `sync_side_adl_index`, so `risk_epoch` advances (§5.1a).
+| # | Toly d5d3ee75 | Ours | Spec-compliant alternative |
+|---|---|---|---|
+| D9 | a loss burns the leg's own `posPnl`, free capital, then only THIS leg's `lockedMm` (`settleFirewallLoss` :634-660) | the whole portfolio's capital (cross-margin) | a per-leg MM firewall |
+| D8 | bad debt is written off (`writeOffShortfall` :602-606, `deficitMode`); Op 13 settles ONLY the closed leg (`settleAndRefreshLeg`) and books nothing else | a deficit that is THIS leg's own (unlocked single-leg account, or locked with this leg's loss domain on `loss_provenance`) draws the opposing domain's insurance first, then booked residual / CommitRecovery. Council r2 veto fix: any other deficit (realized on another asset, by several loss domains, or with no record) is NEVER charged to this asset's insurance or B index: the leg closes reduce-only and the deficit stays on the account; the exit that leaves the account flat resolves it as liquidation's `ResolveFlat` (the recorded live domain as far as it absorbs, the rest written off account-locally). Same rule as liquidation (`recovery_leg_exit_residual_charge` = `liquidation_residual_charge` at a full close, #299 / req 5 + 27), for tag 130 and tag 43 alike | skip insurance and B booking here and write the leg's own shortfall off as Toly does |
+| scope | whole market in WINDDOWN | one Recovery asset of a Live market | none needed (market-wide Recovery/Resolved has its own close) |
+| window | `exitWindow >= MIN_EXIT_WINDOW = 10` (Layout.lean:24, :911) | tag 130 waits `max(force_close_delay_slots, 10)` slots after the asset's last good oracle slot (`MIN_EXIT_WINDOW_SLOTS`, wrapper); the CONFIG floor stays 1 (tag 64, CloseResolved and SHUTDOWN still use the configured value) | floor `ConfigurePermissionlessResolve.force_close_delay_slots` itself at 10 |
+| steps | one call | may take several bounded calls (B chunk, source expiry) | none (same liveness, more transactions) |
+| (i) after the last leg | anyone `ResolveMarket` (:1979-1999) | the emptied asset stays Recovery; every account withdraws, both sides reset/finalize permissionlessly; RETIRE of the empty slot is market-authority housekeeping and moves no funds | a permissionless retire of an empty Recovery asset |
+| (ii) leg slot | flattened and freed in the same call (`freeLegIfEmpty` :387-398, kept only while `posPnl > 0`) | while the opposite side still holds real legs or a loss barrier, the closed leg stays attached as a zero-basis pending obligation (keeps its Recovery loss weight), cleared by a later crank; OI and raw basis leave the side at once | detach immediately and move the loss weight to a side-level record |
+| (iii) gain payout | `realizeWinnerPnl` (:544-591) pays the gain into free capital at once when the pool fully backs all winners (`rPool >= totPnl`), else it waits for `ClaimResolved` | the gain stays a source-attributed pnl claim; it becomes capital by the normal Live conversion rules or at resolution | run the backing conversion inside the close when backing covers it |
+| (iv) fee | Op 13 charges nothing | the call itself charges nothing and pays the caller nothing, but the wrapper first crystallises the account's ACCRUED maintenance fee (owed anyway; same as tag 64, `collect_maintenance_fee_before_value_debit_view`) | skip the fee crystallisation in tag 130 |
 
-The B budget is an engine constant, not caller input. Exposed as a new wrapper tag (preferred over
-overloading tag 64's 4-account shape). It spends an absent owner's principal only on that owner's own
-mark-to-market loss, which tag 64 already does to two unsigned owners. The acceptance test is the ignored
-T3 test from prog #815. Weaker stopgaps: a per-asset stale clock for Recovery assets, so the existing
-stale resolve can reach the asset; or requiring permissionless resolve on Recovery-capable markets (this
-does not fix a fresh oracle on another asset).
+Pinned by `tests/k3_recovery_single_leg_close.rs` (incl. the bankrupt waterfall at insurance 0 / partial /
+full, zero equity, one atom short, two-asset D9, proptest), the wired Kani harnesses in
+`tests/proofs_k3_single_leg_close_wired.rs` (production close) and the kernel-only bounded checks in
+`tests/proofs_k3_single_leg_close.rs`; `tests/recovery_pair_zero_close_nonprogress.rs` still pins tag 64's
+refusal on the same state.
+Loss provenance on this path (council r2 veto): `k3_cross_asset_deficit_not_charged_to_recovery_asset`,
+`k3_beneficiary_cannot_move_its_haircut_to_the_recovery_asset`,
+`k3_owner_forfeit_cross_asset_deficit_not_charged_to_recovery_asset` (tag 43),
+`k3_unattributable_deficit_not_charged_to_recovery_asset` and the positive control
+`k3_own_domain_deficit_still_charged_to_recovery_asset`; the pure rule by
+`proof_k3_recovery_exit_charges_only_its_own_recorded_loss` (`tests/proofs_e299_loss_provenance.rs`).
+
+Follow-ups (not in this change):
+- SDK: no v22 SDK instruction builder for tag 130 (`CloseRecoveryLegAtMark`) exists yet; the wrapper parity
+  fixture covers the wire tag only. Add the builder (and keeper wiring) in the SDK repo.
+- Mutant M1 (the engine's `lifecycle == Recovery` gate in `close_recovery_leg_at_mark_not_atomic` dropped) is
+  not killed by engine tests: every non-Recovery state an engine fixture reaches is also refused by
+  `leg_is_dead_for_forfeit`. The wrapper checks RECOVERY first; a zero-OI DrainOnly / Retired fixture with a
+  basis-carrying leg would kill it.
+- Tag 64 (`ForceCloseAbandonedAsset`) still waits the raw configured `force_close_delay_slots` (floor 1), not
+  the tag-130 floor of 10.
 
 **Not a departure: keeping the pair close (tag 64, PLAN K8).** Upstream deleted `Op 15 ForceClosePair`
 (data `[15]` now returns Custom 123). Our tag 64 closes a pair at the frozen mark with fee 0, which pays
 out the same as two single-leg closes. Keeping it is one extra instruction (about one transaction per
 pair instead of two for a keeper) and breaks no upstream promise. The departure is the *missing*
-single-leg path (K3''), not the extra pair path. Spec-compliant alternative if wanted: retire tag 64
-(`InvalidInstruction`) once the K3'' single-leg close ships.
+single-leg path (K3''), not the extra pair path. The K3'' single-leg close has shipped (tag 130); spec-compliant alternative if wanted: retire tag 64
+(`InvalidInstruction`).
 
 **Not a departure (noted for readers of upstream S10).** Upstream a29033cb fixed a wind-down deadlock
 where a leg's floor-rounded size was 0 while its side still had open interest. In d5d3ee75 the pair close
