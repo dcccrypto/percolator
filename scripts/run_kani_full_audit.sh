@@ -80,7 +80,7 @@ for proof in "${PROOFS[@]}"; do
     START=$(date +%s)
     LOGFILE=$(mktemp)
 
-    if timeout 1200 cargo kani --tests --exact --harness "$proof" --output-format terse > "$LOGFILE" 2>&1; then
+    if timeout 1200 cargo kani --tests --features fuzz --exact --harness "$proof" --output-format terse > "$LOGFILE" 2>&1; then
         STATUS="PASS"
         PASS=$((PASS + 1))
     else
