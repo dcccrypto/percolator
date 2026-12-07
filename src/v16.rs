@@ -1247,6 +1247,16 @@ pub fn active_bitmap_count_ones(bitmap: V16ActiveBitmap) -> u32 {
 
 struct V16Core;
 
+#[path = "v16_fronting.rs"]
+mod fronting;
+pub use self::fronting::FrontPolicyV16;
+#[cfg(kani)]
+pub use self::fronting::{
+    kani_v22_conversion_partition, kani_v22_front_admissible, kani_v22_front_domain_gap_atoms,
+    kani_v22_front_room_atoms, kani_v22_fronted_repay_split, kani_v22_haircut_equity,
+    kani_v22_support_at_rate,
+};
+
 impl V16Core {
     /// ceil(a * b / denominator) with a u128 fast path and a U256 fallback
     /// (upstream 4c4dfb20 / ba7a84b7; zero denominator is InvalidConfig).
@@ -7475,7 +7485,6 @@ pub struct InsuranceCreditReservationV16 {
     pub valid_liened_insurance_num: u128,
     pub impaired_liened_insurance_num: u128,
     pub consumed_insurance_num: u128,
-    pub source_credit_epoch: u64,
 }
 
 impl InsuranceCreditReservationV16 {
@@ -7484,7 +7493,6 @@ impl InsuranceCreditReservationV16 {
         valid_liened_insurance_num: 0,
         impaired_liened_insurance_num: 0,
         consumed_insurance_num: 0,
-        source_credit_epoch: 0,
     };
 }
 
@@ -10357,7 +10365,14 @@ pub struct InsuranceCreditReservationV16Account {
     pub valid_liened_insurance_num: V16PodU128,
     pub impaired_liened_insurance_num: V16PodU128,
     pub consumed_insurance_num: V16PodU128,
-    pub source_credit_epoch: V16PodU64,
+    /// v22(d5d3ee7) fronting (was the kani/fuzz-only `source_credit_epoch`, never written in
+    /// production; round 2 used it for the F-D3 ramp stamp, dropped in round 3 as Toly did at
+    /// 06b4f17). Engine CONFIG, not value, and only on asset 0: the LONG-domain word holds the
+    /// market's birth-frozen `max_front_bps` (Toly `Market.maxFrontBps`, 0 = fronting off), the
+    /// SHORT-domain word the wrapper's G9 receivable mirror that shares the origination cap. 0 on
+    /// every other asset. The runtime reservation does not carry it, so every reservation write
+    /// preserves it; no emptiness check reads it.
+    pub front_policy_word: V16PodU64,
 }
 
 impl InsuranceCreditReservationV16Account {
@@ -10367,7 +10382,7 @@ impl InsuranceCreditReservationV16Account {
             valid_liened_insurance_num: V16PodU128::new(value.valid_liened_insurance_num),
             impaired_liened_insurance_num: V16PodU128::new(value.impaired_liened_insurance_num),
             consumed_insurance_num: V16PodU128::new(value.consumed_insurance_num),
-            source_credit_epoch: V16PodU64::new(value.source_credit_epoch),
+            front_policy_word: V16PodU64::new(0),
         }
     }
 
@@ -10377,7 +10392,6 @@ impl InsuranceCreditReservationV16Account {
             valid_liened_insurance_num: self.valid_liened_insurance_num.get(),
             impaired_liened_insurance_num: self.impaired_liened_insurance_num.get(),
             consumed_insurance_num: self.consumed_insurance_num.get(),
-            source_credit_epoch: self.source_credit_epoch.get(),
         };
         V16Core::validate_insurance_reservation_static(out)?;
         Ok(out)
@@ -10980,7 +10994,7 @@ impl EngineAssetSlotV16Account {
             && state.valid_liened_insurance_num.get() == 0
             && state.impaired_liened_insurance_num.get() == 0
             && state.consumed_insurance_num.get() == 0
-            && state.source_credit_epoch.get() == 0
+        // `front_policy_word` is config (asset 0 only), not reservation value: not checked.
     }
 
     #[cfg(any(test, kani, feature = "audit-scan"))]
@@ -12141,6 +12155,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 .checked_sub(1)
                 .ok_or(V16Error::CounterUnderflow)?,
         );
+        // v22(d5d3ee7) fronting r2: dematerializing the last resolved portfolio completes the
+        // terminal claim-free state; write off any front no loser is left to repay.
+        if decode_market_mode(self.header.mode)? == MarketModeV16::Resolved {
+            self.sweep_terminal_fronted_insurance_not_atomic()?;
+        }
         self.validate_shape_audit_scan()
     }
 
@@ -13434,6 +13453,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<u128> {
         self.validate_shape()?;
         self.require_terminal_claim_free_state()?;
+        self.sweep_terminal_fronted_insurance_not_atomic()?;
         let recredited =
             self.recredit_terminal_claim_free_residual_for_asset_core_not_atomic(asset_index)?;
         self.validate_shape()?;
@@ -13464,6 +13484,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<TerminalSlabOutcomeV16> {
         self.validate_shape()?;
         self.require_terminal_claim_free_state()?;
+        // v22(d5d3ee7) fronting r2: terminal F == 0 before any cleanup step (Toly sweepResolvedDust).
+        self.sweep_terminal_fronted_insurance_not_atomic()?;
         self.advance_resolved_slot_not_atomic(authenticated_slot)?;
 
         let configured_assets = self.header.config.max_market_slots.get() as usize;
@@ -14180,7 +14202,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut reservation = current_reservation;
         let mut source = self.source_credit_for_domain(domain)?;
         reservation.insurance_credit_reserved_num = new_reserved;
-        reservation.source_credit_epoch = source.credit_epoch;
         source.insurance_credit_reserved_num = source
             .insurance_credit_reserved_num
             .checked_add(amount)
@@ -15631,13 +15652,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let (asset_index, side) = self.domain_asset_side(domain)?;
         let slot = self.markets[asset_index].engine_slot_mut();
         match side {
+            // v22 fronting: the stored `front_policy_word` is config, not runtime value; keep it.
             SideV16::Long => {
+                let ramp = slot.insurance_reservation_long.front_policy_word;
                 slot.insurance_reservation_long =
-                    InsuranceCreditReservationV16Account::from_runtime(&reservation)
+                    InsuranceCreditReservationV16Account::from_runtime(&reservation);
+                slot.insurance_reservation_long.front_policy_word = ramp;
             }
             SideV16::Short => {
+                let ramp = slot.insurance_reservation_short.front_policy_word;
                 slot.insurance_reservation_short =
-                    InsuranceCreditReservationV16Account::from_runtime(&reservation)
+                    InsuranceCreditReservationV16Account::from_runtime(&reservation);
+                slot.insurance_reservation_short.front_policy_word = ramp;
             }
         }
         Ok(())
@@ -16280,11 +16306,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(0);
         }
         self.mark_bankruptcy_hlock_event(asset_index, bankrupt_side);
+        // v22(d5d3ee7) fronting (DESIGN F-D9): the part of this bad debt that insurance already
+        // paid to the winners as a front is written off against that front, not paid again.
+        let loss_domain = domain ^ 1;
+        let absorbed = self
+            .absorb_bad_debt_into_front(loss_domain, account.header.pnl.get().unsigned_abs())?;
+        if absorbed != 0 {
+            let absorbed_i128 =
+                i128::try_from(absorbed).map_err(|_| V16Error::ArithmeticOverflow)?;
+            let new_pnl = account
+                .header
+                .pnl
+                .get()
+                .checked_add(absorbed_i128)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            self.set_account_pnl(account, new_pnl)?;
+            account.header.health_cert.valid = 0;
+            if account.header.pnl.get() >= 0 {
+                return Ok(absorbed);
+            }
+        }
         let residual = account.header.pnl.get().unsigned_abs();
         let domain_available = self.available_domain_insurance(domain)?;
         let used = residual.min(domain_available);
         if used == 0 {
-            return Ok(0);
+            return Ok(absorbed);
         }
         let vault_before = self.header.vault.get();
         self.header.insurance = V16PodU128::new(
@@ -16315,7 +16361,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.header.vault.get(),
         )?;
         account.header.health_cert.valid = 0;
-        Ok(used)
+        used.checked_add(absorbed).ok_or(V16Error::ArithmeticOverflow)
     }
 
     #[cfg(kani)]
@@ -17859,6 +17905,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     batch.transfer_num / BOUND_SCALE,
                 )?;
             } else if batch.transfer_num != 0 {
+                // v22(d5d3ee7) fronting: the moved loser money repays the loss domain's
+                // outstanding insurance front first (Toly `creditMarketFromLoser`).
+                let transfer_atoms = batch.transfer_num / BOUND_SCALE;
+                let rest_atoms =
+                    self.repay_fronted_insurance_from_loss_not_atomic(loss_domain, transfer_atoms)?;
+                let transfer_num = batch.transfer_num
+                    - V16Core::bound_num_from_amount(transfer_atoms - rest_atoms)?;
                 let expiry_slot = if self.backing_bucket_for_domain(loss_domain)?.status
                     == BackingBucketStatusV16::Fresh
                 {
@@ -17866,11 +17919,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 } else {
                     batch.expiry_slot
                 };
-                self.add_fresh_counterparty_backing_unchecked(
-                    loss_domain,
-                    batch.transfer_num,
-                    expiry_slot,
-                )?;
+                if transfer_num != 0 {
+                    self.add_fresh_counterparty_backing_unchecked(
+                        loss_domain,
+                        transfer_num,
+                        expiry_slot,
+                    )?;
+                }
             }
             let netted_i128 =
                 i128::try_from(batch.netted).map_err(|_| V16Error::ArithmeticOverflow)?;
@@ -18233,8 +18288,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // (`reserve_new_capital_backed_loss_for_source_domain_not_atomic`).
             self.book_realized_loss_backing_for_domain_not_atomic(loss_domain, paid)?;
         } else {
-            let expiry_slot = self.fresh_counterparty_backing_expiry_slot(loss_domain)?;
-            self.add_fresh_counterparty_backing_unchecked(loss_domain, paid_num, expiry_slot)?;
+            // v22(d5d3ee7) fronting: senior repay of the loss domain's insurance front first.
+            let rest = self.repay_fronted_insurance_from_loss_not_atomic(loss_domain, paid)?;
+            if rest != 0 {
+                let expiry_slot = self.fresh_counterparty_backing_expiry_slot(loss_domain)?;
+                self.add_fresh_counterparty_backing_unchecked(
+                    loss_domain,
+                    V16Core::bound_num_from_amount(rest)?,
+                    expiry_slot,
+                )?;
+            }
+            let _ = paid_num;
         }
         Self::record_account_residual_crystallized_loss(account, paid)?;
         account.header.health_cert.valid = 0;
@@ -18966,6 +19030,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         domain: usize,
         amount: u128,
     ) -> V16Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
+        // v22(d5d3ee7) fronting: loser money bound for `domain` repays its outstanding insurance
+        // front first (Toly `creditMarketFromLoser`, Program.lean:498-512); only the rest is
+        // booked by the rules below. No-op once the payout snapshot is captured.
+        let amount = self.repay_fronted_insurance_from_loss_not_atomic(domain, amount)?;
         if amount == 0 {
             return Ok(());
         }
@@ -20107,6 +20178,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(account.header.stale_state)? {
             self.clear_account_stale(account)?;
         }
+        // v22(d5d3ee7) fronting r3 (F-D2 implemented): every certifying settle realizes the
+        // account's backed / frontable positive claims into capital (Toly settleAndRefreshLeg ->
+        // realizeWinnerPnl), open positions included, before the certificate below is computed.
+        // Default markets (bps 0) pay one 8-byte read.
+        self.front_at_settle_not_atomic(account)?;
         let equity = self.account_haircut_equity(&account.as_view())?;
         let cert = HealthCertV16 {
             certified_equity: equity,
@@ -27937,6 +28013,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.header.c_tot = V16PodU128::new(c_tot);
         self.set_account_pnl_after_principal_settlement(account, new_pnl)?;
         Self::record_account_residual_crystallized_loss(account, paid)?;
+        // v22(d5d3ee7) fronting r2 (council veto 2): principal paid toward a loss is loser money;
+        // it repays outstanding insurance fronts FIRST (Toly `creditMarketFromLoser` on every
+        // `capDeb`). The rest stays in the junior pool exactly as before.
+        self.repay_fronted_insurance_from_principal_settlement_not_atomic(&account.as_view(), paid)?;
         // F-02 (ledger half): the debt an open close ledger is tracking just got
         // smaller by `paid`. Credit it before the hlock auto-clear below, so a
         // settlement that finishes the close releases
@@ -28486,6 +28566,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(self.header.payout_snapshot_captured)? {
             return Ok(());
         }
+        // v22(d5d3ee7) fronting: no loser payment can reach a domain after the snapshot, so any
+        // front still outstanding is uncollectible and written off (Toly sweepResolvedDust, L:146).
+        self.write_off_all_fronted_insurance()?;
         let snapshot_residual = self.residual();
         self.header.payout_snapshot = V16PodU128::new(snapshot_residual);
         self.header.payout_snapshot_pnl_pos_tot = V16PodU128::new(self.junior_claim_bound());
@@ -29479,6 +29562,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // A-6: clear the stress envelope on resolution (fork 9cee487) — restore accumulator +
         // sentinels to the no-envelope-open state BEFORE validate_shape so the pairing invariant holds.
         self.clear_stress_envelope_v16();
+        // v22(d5d3ee7) fronting r3 (Toly #24, handleResolveMarket `insFronted := 0`,
+        // Program.lean:1919 @06b4f17): the unrepaid front is written off AT resolve. The cash
+        // left insurance when it was fronted; only the counter is zeroed. Losers settling after
+        // this pay the resolved pot, never a front (repay finds F == 0). Resolved => F == 0.
+        self.write_off_all_fronted_insurance()?;
         self.validate_shape()
     }
 
@@ -30241,6 +30329,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.header.vault.get(),
         )?
         .validate()?;
+        // v22(d5d3ee7) fronting r2 (council veto 1): the last close can complete the terminal
+        // claim-free state; no loser is left to repay a front then, so it is written off.
+        self.sweep_terminal_fronted_insurance_not_atomic()?;
         self.validate_shape()?;
         account.validate_with_market(&self.as_view())?;
         Ok(ResolvedCloseOutcomeV16::Closed { payout })
@@ -31212,6 +31303,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         asset_index: usize,
     ) -> V16Result<()> {
         self.validate_configured_asset_index(asset_index)?;
+        // v22(d5d3ee7) fronting: an empty asset has no loser left to repay its front.
+        self.write_off_fronted_insurance_for_asset(asset_index)?;
         self.require_empty_asset_lifecycle_state_with_policy(asset_index, true, true, true, true)?;
         let slot = self.markets[asset_index].engine_slot();
         let (budget_long, spent_long) = Self::clear_terminal_spent_domain_budget_pair(
@@ -33544,7 +33637,7 @@ pub fn kani_eq_insurance_credit_reservation_v16_account(
         && a.valid_liened_insurance_num.get() == b.valid_liened_insurance_num.get()
         && a.impaired_liened_insurance_num.get() == b.impaired_liened_insurance_num.get()
         && a.consumed_insurance_num.get() == b.consumed_insurance_num.get()
-        && a.source_credit_epoch.get() == b.source_credit_epoch.get()
+        && a.front_policy_word.get() == b.front_policy_word.get()
 }
 
 #[cfg(kani)]
