@@ -20177,6 +20177,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(account.header.stale_state)? {
             self.clear_account_stale(account)?;
         }
+        // v22(d5d3ee7) fronting r3 (F-D2 implemented): every certifying settle realizes the
+        // account's backed / frontable positive claims into capital (Toly settleAndRefreshLeg ->
+        // realizeWinnerPnl), open positions included, before the certificate below is computed.
+        // Default markets (bps 0) pay one 8-byte read.
+        self.front_at_settle_not_atomic(account)?;
         let equity = self.account_haircut_equity(&account.as_view())?;
         let cert = HealthCertV16 {
             certified_equity: equity,
