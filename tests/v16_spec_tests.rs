@@ -1597,9 +1597,910 @@ fn v16_fee_sync_on_nonflat_account_settles_hidden_k_loss_before_fee() {
     assert_eq!(long.header.capital.get(), 0);
     assert_eq!(long.header.pnl.get(), 0);
     assert_eq!(market.header.insurance.get(), 50);
+    assert!(
+        !long.header.health_cert.try_to_runtime().unwrap().valid,
+        "a sync whose settlement moved PnL leaves the certificate void"
+    );
     market.validate_shape().unwrap();
     long.validate_with_market(&market.as_view()).unwrap();
 }
+
+#[test]
+fn v16_fee_sync_keeps_a_current_certificate_when_its_settlement_changes_nothing() {
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut long_header = account_fixture(1, 14);
+    let mut short_header = account_fixture(1, 15);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market.deposit_not_atomic(&mut long, 1_000).unwrap();
+        market.deposit_not_atomic(&mut short, 1_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        // Two slots at the same price and without funding: no epoch moves.
+        market
+            .accrue_asset_to_not_atomic(0, 2, 100, 0, true)
+            .unwrap();
+    }
+    let epochs = (
+        header.oracle_epoch.get(),
+        header.funding_epoch.get(),
+        header.risk_epoch.get(),
+        header.asset_set_epoch.get(),
+    );
+    let cert_epochs = |cert: HealthCertV16| {
+        (
+            cert.cert_oracle_epoch,
+            cert.cert_funding_epoch,
+            cert.cert_risk_epoch,
+            cert.cert_asset_set_epoch,
+        )
+    };
+    let before = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(before.valid);
+    assert_eq!(cert_epochs(before), epochs, "the certificate is current");
+    let capital_before = long_header.capital.get();
+
+    let charged = {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let charged = market
+            .sync_account_fee_to_slot_not_atomic(&mut long, 2, 7)
+            .unwrap();
+        market.validate_shape().unwrap();
+        long.validate_with_market(&market.as_view()).unwrap();
+        charged
+    };
+    assert!(charged > 0, "the fixture must charge a fee");
+    assert_eq!(long_header.capital.get(), capital_before - charged);
+    let kept = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(
+        kept.valid,
+        "a fee sync that settled nothing keeps a current certificate"
+    );
+    assert_eq!(cert_epochs(kept), epochs);
+    assert_eq!(
+        kept.certified_equity,
+        before.certified_equity - charged as i128
+    );
+
+    // A full refresh of the same state computes the same certificate.
+    let (mut refresh_header, mut refresh_markets) = (header.clone(), markets.clone());
+    let mut refresh_long_header = long_header.clone();
+    let refreshed = {
+        let mut market = MarketGroupV16ViewMut::new(&mut refresh_header, &mut refresh_markets);
+        let mut long = PortfolioV16ViewMut::new(&mut refresh_long_header);
+        market.full_account_refresh_not_atomic(&mut long).unwrap()
+    };
+    assert_eq!(refreshed.certified_equity, kept.certified_equity);
+    assert_eq!(refreshed.certified_initial_req, kept.certified_initial_req);
+    assert_eq!(
+        refreshed.certified_maintenance_req,
+        kept.certified_maintenance_req
+    );
+    assert_eq!(refreshed.certified_liq_deficit, kept.certified_liq_deficit);
+    assert_eq!(
+        refreshed.certified_worst_case_loss,
+        kept.certified_worst_case_loss
+    );
+}
+
+#[test]
+fn v16_fee_sync_keeps_a_current_certificate_for_a_winner_with_source_claims() {
+    // Fork: a winner holding source claims (PnL > 0) values its certificate's deficit from the
+    // liquidation equity (in-flight support). The kept certificate must still equal a refresh.
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut long_header = account_fixture(1, 14);
+    let mut short_header = account_fixture(1, 15);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market.deposit_not_atomic(&mut long, 1_000).unwrap();
+        market.deposit_not_atomic(&mut short, 1_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        market
+            .accrue_asset_to_not_atomic(0, 2, 101, 0, true)
+            .unwrap();
+        market.full_account_refresh_not_atomic(&mut short).unwrap();
+        market.full_account_refresh_not_atomic(&mut long).unwrap();
+    }
+    assert!(long_header.pnl.get() > 0, "the long account is a winner");
+    assert!(
+        long_header.source_domains.iter().any(|s| s.is_occupied()),
+        "the winner holds a source claim"
+    );
+    let before = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(before.valid);
+
+    let charged = {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let charged = market
+            .sync_account_fee_to_slot_not_atomic(&mut long, 2, 7)
+            .unwrap();
+        market.validate_shape().unwrap();
+        long.validate_with_market(&market.as_view()).unwrap();
+        charged
+    };
+    assert!(charged > 0, "the fixture must charge a fee");
+    let kept = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(kept.valid, "nothing to settle: the certificate is kept");
+    assert_eq!(kept.certified_equity, before.certified_equity - charged as i128);
+
+    let (mut refresh_header, mut refresh_markets) = (header.clone(), markets.clone());
+    let mut refresh_long_header = long_header.clone();
+    let refreshed = {
+        let mut market = MarketGroupV16ViewMut::new(&mut refresh_header, &mut refresh_markets);
+        let mut long = PortfolioV16ViewMut::new(&mut refresh_long_header);
+        market.full_account_refresh_not_atomic(&mut long).unwrap()
+    };
+    assert_eq!(refreshed.certified_equity, kept.certified_equity);
+    assert_eq!(refreshed.certified_maintenance_req, kept.certified_maintenance_req);
+    assert_eq!(refreshed.certified_liq_deficit, kept.certified_liq_deficit);
+    assert_eq!(refreshed.certified_initial_req, kept.certified_initial_req);
+    assert_eq!(refreshed.certified_worst_case_loss, kept.certified_worst_case_loss);
+}
+#[test]
+fn v16_fee_sync_skip_writes_every_byte_the_settlement_writes_except_the_certificate() {
+    // Three legs on three assets. Asset 2, the asset of the settlement's last entry (a long's
+    // largest insurance domain), is current; asset 0 lags and was accrued last, so the market's
+    // loss-stale summary is set before the sync and the settlement would clear it.
+    let (mut header, mut markets) = market_fixture(3, 100);
+    let mut long_header = account_fixture(3, 14);
+    let mut short_header = account_fixture(3, 15);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market.deposit_not_atomic(&mut long, 10_000).unwrap();
+        market.deposit_not_atomic(&mut short, 10_000).unwrap();
+        for asset_index in 0..3 {
+            market
+                .accrue_asset_to_not_atomic(asset_index, 3, 100, 0, true)
+                .unwrap();
+        }
+        for asset_index in 0..3 {
+            market
+                .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                    &mut long,
+                    &mut short,
+                    TradeRequestV16 {
+                        asset_index,
+                        size_q: signed_q(POS_SCALE),
+                        exec_price: 100,
+                        fee_bps: 0,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        // The same price and no funding: no epoch moves and every leg stays settled. One call
+        // moves an asset by at most `max_accrual_dt_slots` (1 here), so assets 1 and 2 are
+        // accrued until they reach their slot, and asset 0 once, short of its slot.
+        for (asset_index, to_slot) in [(1usize, 5u64), (2, 6)] {
+            while market.markets[asset_index].engine.asset.slot_last.get() < to_slot {
+                market
+                    .accrue_asset_to_not_atomic(asset_index, to_slot, 100, 0, true)
+                    .unwrap();
+            }
+        }
+        market
+            .accrue_asset_to_not_atomic(0, 6, 100, 0, true)
+            .unwrap();
+    }
+    assert_eq!(header.current_slot.get(), 6);
+    assert_eq!(
+        markets[2].engine.asset.slot_last.get(),
+        6,
+        "asset 2 is current"
+    );
+    assert!(markets[0].engine.asset.slot_last.get() < 6, "asset 0 lags");
+    assert_eq!(
+        header.loss_stale_active, 1,
+        "the lagging asset was accrued last"
+    );
+    assert!(long_header.health_cert.try_to_runtime().unwrap().valid);
+
+    // The same state with only the certificate's validity cleared: the sync then settles.
+    let (mut settled_header, mut settled_markets) = (header.clone(), markets.clone());
+    let mut settled_long = long_header.clone();
+    settled_long.health_cert.valid = 0;
+
+    let sync = |header: &mut MarketGroupV16HeaderAccount,
+                markets: &mut Vec<Market<u64>>,
+                account: &mut PortfolioAccountV16Account| {
+        let mut market = MarketGroupV16ViewMut::new(header, markets);
+        let mut long = PortfolioV16ViewMut::new(account);
+        market
+            .sync_account_fee_to_slot_not_atomic(&mut long, 6, 7)
+            .unwrap()
+    };
+    let charged = sync(&mut header, &mut markets, &mut long_header);
+    let charged_settled = sync(&mut settled_header, &mut settled_markets, &mut settled_long);
+    assert!(charged > 0);
+    assert_eq!(charged, charged_settled);
+    assert!(
+        long_header.health_cert.try_to_runtime().unwrap().valid,
+        "the sync kept the current certificate"
+    );
+    assert!(
+        !settled_long.health_cert.try_to_runtime().unwrap().valid,
+        "the control settled and voided its certificate"
+    );
+    assert_eq!(
+        header.loss_stale_active, 0,
+        "the summary ends on asset 2, the settlement's last entry"
+    );
+    assert_eq!(
+        bytemuck::bytes_of(&header),
+        bytemuck::bytes_of(&settled_header)
+    );
+    assert_eq!(markets, settled_markets);
+    long_header.health_cert = HealthCertV16Account::default();
+    settled_long.health_cert = HealthCertV16Account::default();
+    assert_eq!(
+        bytemuck::bytes_of(&long_header),
+        bytemuck::bytes_of(&settled_long)
+    );
+}
+
+#[test]
+fn v16_fee_sync_settles_a_b_loss_booked_under_a_current_certificate() {
+    // Booking a social loss (B) moves no epoch, so the long's certificate stays current while its
+    // leg owes the loss. The fee sync must still settle it before charging: the skip requires every
+    // leg's B at or above its target. The control clears only the certificate's validity.
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut long_header = account_fixture(1, 14);
+    let mut short_header = account_fixture(1, 15);
+    let loss_weight = {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market.deposit_not_atomic(&mut long, 1_000).unwrap();
+        market.deposit_not_atomic(&mut short, 1_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        market
+            .accrue_asset_to_not_atomic(0, 2, 100, 0, true)
+            .unwrap();
+        long.header
+            .legs
+            .iter()
+            .find_map(|leg| {
+                let leg = leg.try_to_runtime().ok()?;
+                leg.active.then_some(leg.loss_weight)
+            })
+            .unwrap()
+    };
+    const LOSS: u128 = 50;
+    markets[0].engine.asset.b_long_num =
+        V16PodU128::new(LOSS.checked_mul(SOCIAL_LOSS_DEN).unwrap() / loss_weight);
+    assert!(long_header.health_cert.try_to_runtime().unwrap().valid);
+    let capital_before = long_header.capital.get();
+
+    let (mut control_header, mut control_markets) = (header.clone(), markets.clone());
+    let mut control_long = long_header.clone();
+    control_long.health_cert.valid = 0;
+    let sync = |header: &mut MarketGroupV16HeaderAccount,
+                markets: &mut Vec<Market<u64>>,
+                account: &mut PortfolioAccountV16Account| {
+        let mut market = MarketGroupV16ViewMut::new(header, markets);
+        let mut long = PortfolioV16ViewMut::new(account);
+        market.sync_account_fee_to_slot_not_atomic(&mut long, 2, 7)
+    };
+    let charged = sync(&mut header, &mut markets, &mut long_header).unwrap();
+    let control_charged =
+        sync(&mut control_header, &mut control_markets, &mut control_long).unwrap();
+    assert_eq!(charged, control_charged);
+    // The settled loss is paid from principal before the charge.
+    assert!(
+        long_header.capital.get() + charged < capital_before,
+        "the booked loss was settled before the charge"
+    );
+    assert!(
+        !long_header.health_cert.try_to_runtime().unwrap().valid,
+        "a sync that settled a loss leaves the certificate void"
+    );
+    assert_eq!(
+        bytemuck::bytes_of(&header),
+        bytemuck::bytes_of(&control_header)
+    );
+    assert_eq!(markets, control_markets);
+    assert_eq!(
+        bytemuck::bytes_of(&long_header),
+        bytemuck::bytes_of(&control_long)
+    );
+}
+
+#[test]
+fn v16_fee_sync_reconciles_a_lien_on_backing_that_lapsed_under_a_current_certificate() {
+    // A counterparty lien on Fresh backing whose expiry passes moves no epoch, so the
+    // certificate stays current. The fee sync must still run the reconciliation that moves the
+    // lapsed lien to the impaired lane: the skip requires no lien on a lapsed Fresh or an
+    // Impaired bucket. The control clears only the certificate's validity.
+    const Q: u128 = 1_000 * POS_SCALE;
+    let (market_id, _, _) = ids();
+    let mut cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
+    cfg.maintenance_margin_bps = 1_000;
+    cfg.initial_margin_bps = 5_000;
+    cfg.max_price_move_bps_per_slot = 500;
+    cfg.max_accrual_dt_slots = 1;
+    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
+    let mut markets = vec![Market::new(0, EngineAssetSlotV16Account::default())];
+    header
+        .activate_empty_asset_slot_not_atomic(0, &mut markets[0].engine, 100, 1)
+        .unwrap();
+    let mut long_header = account_fixture(1, 44);
+    let mut short_header = account_fixture(1, 45);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market
+            .deposit_fresh_counterparty_backing_not_atomic(1, 100_000, 3)
+            .unwrap();
+        market.deposit_not_atomic(&mut long, 52_501).unwrap();
+        market.deposit_not_atomic(&mut short, 1_000_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(Q),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        market
+            .set_asset_raw_oracle_target_not_atomic(0, 105)
+            .unwrap();
+        market
+            .accrue_asset_to_not_atomic(0, 2, 105, 0, true)
+            .unwrap();
+        market.full_account_refresh_not_atomic(&mut short).unwrap();
+        market.full_account_refresh_not_atomic(&mut long).unwrap();
+        // The increase needs the long's backed gain: it liens the short side's fresh backing.
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 105,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        // The same price and no funding, one slot per call, past the backing's expiry.
+        while market.markets[0].engine.asset.slot_last.get() < 4 {
+            market
+                .accrue_asset_to_not_atomic(0, 4, 105, 0, true)
+                .unwrap();
+        }
+    }
+    assert_eq!(header.current_slot.get(), 4);
+    assert!(
+        long_header.source_domains[0]
+            .source_lien_counterparty_backing_num
+            .get()
+            > 0
+    );
+    let fresh = markets[0].engine.backing_short.try_to_runtime().unwrap();
+    assert_eq!(fresh.status, BackingBucketStatusV16::Fresh);
+    assert!(
+        fresh.expiry_slot <= header.current_slot.get(),
+        "the backing lapsed"
+    );
+    let cert = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(cert.valid);
+    assert_eq!(cert.cert_oracle_epoch, header.oracle_epoch.get());
+    assert_eq!(cert.cert_funding_epoch, header.funding_epoch.get());
+    assert_eq!(cert.cert_risk_epoch, header.risk_epoch.get());
+    assert_eq!(cert.cert_asset_set_epoch, header.asset_set_epoch.get());
+
+    let (mut control_header, mut control_markets) = (header.clone(), markets.clone());
+    let mut control_long = long_header.clone();
+    control_long.health_cert.valid = 0;
+    let sync = |header: &mut MarketGroupV16HeaderAccount,
+                markets: &mut Vec<Market<u64>>,
+                account: &mut PortfolioAccountV16Account| {
+        let mut market = MarketGroupV16ViewMut::new(header, markets);
+        let mut long = PortfolioV16ViewMut::new(account);
+        market.sync_account_fee_to_slot_not_atomic(&mut long, 4, 7)
+    };
+    let charged = sync(&mut header, &mut markets, &mut long_header).unwrap();
+    let control_charged =
+        sync(&mut control_header, &mut control_markets, &mut control_long).unwrap();
+    assert!(charged > 0);
+    assert_eq!(charged, control_charged);
+    assert_ne!(
+        markets[0]
+            .engine
+            .backing_short
+            .try_to_runtime()
+            .unwrap()
+            .status,
+        BackingBucketStatusV16::Fresh,
+        "the sync reconciled the lapsed bucket"
+    );
+    assert_eq!(
+        long_header.source_domains[0]
+            .source_lien_counterparty_backing_num
+            .get(),
+        0,
+        "the lien moved to the impaired lane"
+    );
+    assert!(
+        !long_header.health_cert.try_to_runtime().unwrap().valid,
+        "a sync that reconciled a lien leaves the certificate void"
+    );
+    assert_eq!(
+        bytemuck::bytes_of(&header),
+        bytemuck::bytes_of(&control_header)
+    );
+    assert_eq!(markets, control_markets);
+    assert_eq!(
+        bytemuck::bytes_of(&long_header),
+        bytemuck::bytes_of(&control_long)
+    );
+}
+
+#[test]
+fn v16_fee_sync_voids_a_certificate_that_counts_lapsed_backing() {
+    // A source claim (no lien) on Fresh backing whose expiry passed: no epoch moves, so the
+    // certificate stays current, but a refresh refuses until the bucket is expired. The fee sync
+    // must not keep that certificate (the skip requires none of the account's source domains
+    // to sit on a lapsed Fresh or an Impaired bucket), so the next position action refreshes
+    // as before. The control clears only the certificate's validity.
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut long_header = account_fixture(1, 23);
+    let mut short_header = account_fixture(1, 24);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market.deposit_not_atomic(&mut long, 10_000).unwrap();
+        market.deposit_not_atomic(&mut short, 10_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        market
+            .deposit_fresh_counterparty_backing_not_atomic(1, 40, 5)
+            .unwrap();
+        market
+            .add_account_source_positive_pnl_not_atomic(&mut long, 1, 40)
+            .unwrap();
+        market.full_account_refresh_not_atomic(&mut long).unwrap();
+        // The same price and no funding, one slot per call, past the backing's expiry.
+        while market.markets[0].engine.asset.slot_last.get() < 6 {
+            market
+                .accrue_asset_to_not_atomic(0, 6, 100, 0, true)
+                .unwrap();
+        }
+    }
+    assert!(long_header
+        .source_domains
+        .iter()
+        .any(|source| source.source_claim_bound_num.get() != 0));
+    assert!(long_header
+        .source_domains
+        .iter()
+        .all(|source| source.source_lien_counterparty_backing_num.get() == 0));
+    let cert = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(cert.valid);
+    assert_eq!(cert.cert_oracle_epoch, header.oracle_epoch.get());
+    assert_eq!(cert.cert_funding_epoch, header.funding_epoch.get());
+    assert_eq!(cert.cert_risk_epoch, header.risk_epoch.get());
+    assert_eq!(cert.cert_asset_set_epoch, header.asset_set_epoch.get());
+    {
+        let (mut probe_header, mut probe_markets) = (header.clone(), markets.clone());
+        let mut probe_long = long_header.clone();
+        let mut market = MarketGroupV16ViewMut::new(&mut probe_header, &mut probe_markets);
+        let mut long = PortfolioV16ViewMut::new(&mut probe_long);
+        assert_eq!(
+            market.full_account_refresh_not_atomic(&mut long),
+            Err(V16Error::Stale),
+            "a refresh refuses while the claim's backing has lapsed"
+        );
+    }
+
+    let (mut control_header, mut control_markets) = (header.clone(), markets.clone());
+    let mut control_long = long_header.clone();
+    control_long.health_cert.valid = 0;
+    let sync = |header: &mut MarketGroupV16HeaderAccount,
+                markets: &mut Vec<Market<u64>>,
+                account: &mut PortfolioAccountV16Account| {
+        let mut market = MarketGroupV16ViewMut::new(header, markets);
+        let mut long = PortfolioV16ViewMut::new(account);
+        market.sync_account_fee_to_slot_not_atomic(&mut long, 6, 7)
+    };
+    let charged = sync(&mut header, &mut markets, &mut long_header).unwrap();
+    let control_charged =
+        sync(&mut control_header, &mut control_markets, &mut control_long).unwrap();
+    assert!(charged > 0);
+    assert_eq!(charged, control_charged);
+    assert!(
+        !long_header.health_cert.try_to_runtime().unwrap().valid,
+        "a certificate that counts lapsed backing is not kept"
+    );
+    assert_eq!(
+        bytemuck::bytes_of(&header),
+        bytemuck::bytes_of(&control_header)
+    );
+    assert_eq!(markets, control_markets);
+    assert_eq!(
+        bytemuck::bytes_of(&long_header),
+        bytemuck::bytes_of(&control_long)
+    );
+}
+
+#[test]
+fn v16_fee_sync_keeps_the_refreshed_certificate_of_an_account_with_backed_gains() {
+    // Equity's positive-PnL branch counts the realizable support of the account's source
+    // claims, which reads only stored source-credit state; the charge moves capital to
+    // insurance and touches none of it. So the kept certificate is exactly what a refresh of
+    // the post-state issues, as on the capital-only branch.
+    const Q: u128 = 100 * POS_SCALE;
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut long_header = account_fixture(1, 23);
+    let mut short_header = account_fixture(1, 24);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market
+            .deposit_fresh_counterparty_backing_not_atomic(1, 100_000, 1_000)
+            .unwrap();
+        market.deposit_not_atomic(&mut long, 100_000).unwrap();
+        market.deposit_not_atomic(&mut short, 100_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(Q),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        let slot = market.markets[0].engine.asset.slot_last.get();
+        market
+            .set_asset_raw_oracle_target_not_atomic(0, 101)
+            .unwrap();
+        market
+            .accrue_asset_to_not_atomic(0, slot + 1, 101, 0, true)
+            .unwrap();
+        market.full_account_refresh_not_atomic(&mut short).unwrap();
+        market.full_account_refresh_not_atomic(&mut long).unwrap();
+        // One more slot at the same price and no funding: the fee anchor advances, no epoch
+        // moves and the asset stays current.
+        market
+            .accrue_asset_to_not_atomic(0, slot + 2, 101, 0, true)
+            .unwrap();
+    }
+    assert_eq!(
+        header.current_slot.get(),
+        markets[0].engine.asset.slot_last.get()
+    );
+    assert!(long_header.pnl.get() > 0, "the long holds a gain");
+    assert!(long_header
+        .source_domains
+        .iter()
+        .any(|source| source.source_claim_bound_num.get() != 0));
+    let held = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(held.valid);
+    assert_eq!(held.cert_oracle_epoch, header.oracle_epoch.get());
+    assert_eq!(held.cert_funding_epoch, header.funding_epoch.get());
+    let refresh = |header: &MarketGroupV16HeaderAccount,
+                   markets: &Vec<Market<u64>>,
+                   account: &PortfolioAccountV16Account| {
+        let (mut probe_header, mut probe_markets) = (header.clone(), markets.clone());
+        let mut probe_long = account.clone();
+        let mut market = MarketGroupV16ViewMut::new(&mut probe_header, &mut probe_markets);
+        let mut long = PortfolioV16ViewMut::new(&mut probe_long);
+        market.full_account_refresh_not_atomic(&mut long).unwrap()
+    };
+    assert_eq!(
+        refresh(&header, &markets, &long_header),
+        held,
+        "the held certificate is exact"
+    );
+
+    let (mut control_header, mut control_markets) = (header.clone(), markets.clone());
+    let mut control_long = long_header.clone();
+    control_long.health_cert.valid = 0;
+    let now_slot = header.current_slot.get();
+    let sync = |header: &mut MarketGroupV16HeaderAccount,
+                markets: &mut Vec<Market<u64>>,
+                account: &mut PortfolioAccountV16Account| {
+        let mut market = MarketGroupV16ViewMut::new(header, markets);
+        let mut long = PortfolioV16ViewMut::new(account);
+        market.sync_account_fee_to_slot_not_atomic(&mut long, now_slot, 7)
+    };
+    let charged = sync(&mut header, &mut markets, &mut long_header).unwrap();
+    let control_charged =
+        sync(&mut control_header, &mut control_markets, &mut control_long).unwrap();
+    assert!(charged > 0);
+    assert_eq!(charged, control_charged);
+    let kept = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(kept.valid, "the sync kept the current certificate");
+    assert_eq!(
+        kept.certified_equity,
+        held.certified_equity - charged as i128
+    );
+    assert_eq!(
+        kept,
+        refresh(&header, &markets, &long_header),
+        "the kept certificate is the post-state's refresh"
+    );
+    assert_eq!(
+        bytemuck::bytes_of(&header),
+        bytemuck::bytes_of(&control_header)
+    );
+    assert_eq!(markets, control_markets);
+    long_header.health_cert = HealthCertV16Account::default();
+    control_long.health_cert = HealthCertV16Account::default();
+    assert_eq!(
+        bytemuck::bytes_of(&long_header),
+        bytemuck::bytes_of(&control_long)
+    );
+}
+
+#[test]
+fn v16_fee_sync_voids_a_certificate_the_charge_leaves_liquidatable() {
+    // Only a healthy certificate is kept. A charge that leaves a liquidation deficit voids the
+    // held certificate as the settlement would have, so the account is refreshed before it can
+    // be liquidated and no transaction carries both the charge and a liquidation. The control
+    // clears only the certificate's validity; every byte must match, the certificate included.
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut long_header = account_fixture(1, 14);
+    let mut short_header = account_fixture(1, 15);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market.deposit_not_atomic(&mut long, 150).unwrap();
+        market.deposit_not_atomic(&mut short, 10_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        let slot = market.markets[0].engine.asset.slot_last.get();
+        market
+            .accrue_asset_to_not_atomic(0, slot + 1, 100, 0, true)
+            .unwrap();
+    }
+    let held = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(held.valid);
+    assert_eq!(held.cert_oracle_epoch, header.oracle_epoch.get());
+    assert_eq!(held.cert_funding_epoch, header.funding_epoch.get());
+    assert_eq!(held.certified_liq_deficit, 0, "healthy before the charge");
+    const RATE: u128 = 60;
+
+    let now_slot = header.current_slot.get();
+    let (mut control_header, mut control_markets) = (header.clone(), markets.clone());
+    let mut control_long = long_header.clone();
+    control_long.health_cert.valid = 0;
+    let sync = |header: &mut MarketGroupV16HeaderAccount,
+                markets: &mut Vec<Market<u64>>,
+                account: &mut PortfolioAccountV16Account| {
+        let mut market = MarketGroupV16ViewMut::new(header, markets);
+        let mut long = PortfolioV16ViewMut::new(account);
+        market.sync_account_fee_to_slot_not_atomic(&mut long, now_slot, RATE)
+    };
+    let charged = sync(&mut header, &mut markets, &mut long_header).unwrap();
+    let control_charged =
+        sync(&mut control_header, &mut control_markets, &mut control_long).unwrap();
+    assert_eq!(charged, control_charged);
+    assert!(
+        held.certified_equity - (charged as i128) < held.certified_maintenance_req as i128,
+        "the charge leaves the account below maintenance"
+    );
+    assert!(
+        !long_header.health_cert.try_to_runtime().unwrap().valid,
+        "a charge that leaves a deficit voids the certificate"
+    );
+    assert_eq!(
+        bytemuck::bytes_of(&header),
+        bytemuck::bytes_of(&control_header)
+    );
+    assert_eq!(markets, control_markets);
+    assert_eq!(
+        bytemuck::bytes_of(&long_header),
+        bytemuck::bytes_of(&control_long),
+        "the voided certificate is the held one with its validity cleared"
+    );
+}
+
+#[test]
+fn v16_fee_sync_kept_certificate_leaves_utilization_fees_to_the_next_collection() {
+    // A refresh collects the backing utilization fee accrued on the account's liens before it
+    // certifies; the fee sync's skip does not. The kept certificate then differs from a refresh
+    // of the post-state by exactly that fee, as any current certificate does in a market
+    // without a maintenance fee, and the next refresh collects it.
+    const Q: u128 = 1_000 * POS_SCALE;
+    let (market_id, _, _) = ids();
+    let mut cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
+    cfg.maintenance_margin_bps = 1_000;
+    cfg.initial_margin_bps = 5_000;
+    cfg.max_price_move_bps_per_slot = 500;
+    cfg.max_accrual_dt_slots = 1;
+    cfg.backing_fee_base_rate_e9_per_slot = 10_000_000;
+    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
+    let mut markets = vec![Market::new(0, EngineAssetSlotV16Account::default())];
+    header
+        .activate_empty_asset_slot_not_atomic(0, &mut markets[0].engine, 100, 1)
+        .unwrap();
+    let mut long_header = account_fixture(1, 44);
+    let mut short_header = account_fixture(1, 45);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let mut short = PortfolioV16ViewMut::new(&mut short_header);
+        market
+            .deposit_fresh_counterparty_backing_not_atomic(1, 100_000, 1_000)
+            .unwrap();
+        market.deposit_not_atomic(&mut long, 52_501).unwrap();
+        market.deposit_not_atomic(&mut short, 1_000_000).unwrap();
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(Q),
+                    exec_price: 100,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        market
+            .set_asset_raw_oracle_target_not_atomic(0, 105)
+            .unwrap();
+        market
+            .accrue_asset_to_not_atomic(0, 2, 105, 0, true)
+            .unwrap();
+        market.full_account_refresh_not_atomic(&mut short).unwrap();
+        market.full_account_refresh_not_atomic(&mut long).unwrap();
+        // The increase needs the long's backed gain: it liens the short side's fresh backing.
+        market
+            .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut long,
+                &mut short,
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: signed_q(POS_SCALE),
+                    exec_price: 105,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        // The same price and no funding: no epoch moves while the lien's fee accrues.
+        for now_slot in 3..=12u64 {
+            market
+                .accrue_asset_to_not_atomic(0, now_slot, 105, 0, true)
+                .unwrap();
+        }
+    }
+    assert!(
+        long_header.source_domains[0]
+            .source_lien_counterparty_backing_num
+            .get()
+            > 0
+    );
+    let held = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(held.valid);
+    assert_eq!(held.cert_oracle_epoch, header.oracle_epoch.get());
+    assert_eq!(held.cert_funding_epoch, header.funding_epoch.get());
+
+    let now_slot = header.current_slot.get();
+    let charged = {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        market
+            .sync_account_fee_to_slot_not_atomic(&mut long, now_slot, 7)
+            .unwrap()
+    };
+    assert!(charged > 0);
+    let kept = long_header.health_cert.try_to_runtime().unwrap();
+    assert!(kept.valid, "the sync kept the current certificate");
+    assert_eq!(
+        kept.certified_equity,
+        held.certified_equity - charged as i128
+    );
+
+    let (mut probe_header, mut probe_markets) = (header.clone(), markets.clone());
+    let mut probe_long = long_header.clone();
+    let (refreshed, collected) = {
+        let mut market = MarketGroupV16ViewMut::new(&mut probe_header, &mut probe_markets);
+        let mut long = PortfolioV16ViewMut::new(&mut probe_long);
+        let capital_before = long.header.capital.get();
+        let refreshed = market.full_account_refresh_not_atomic(&mut long).unwrap();
+        (refreshed, capital_before - long.header.capital.get())
+    };
+    assert!(
+        collected > 0,
+        "the refresh collects the accrued utilization fee first"
+    );
+    let mut expected = kept;
+    expected.certified_equity = kept.certified_equity - collected as i128;
+    expected.certified_liq_deficit = if expected.certified_equity < 0 {
+        expected.certified_equity.unsigned_abs()
+    } else {
+        kept.certified_maintenance_req
+            .saturating_sub(expected.certified_equity as u128)
+    };
+    assert_eq!(
+        refreshed, expected,
+        "the kept certificate differs from the refresh by the utilization fee alone"
+    );
+}
+
 
 #[test]
 fn v16_finalize_side_reset_is_public_value_neutral_and_epoch_bumping() {
@@ -2293,7 +3194,9 @@ fn v16_resolved_close_caps_adl_reduced_basis_before_reset_detach() {
     asset.oi_eff_short_q = POS_SCALE;
     asset.a_long = ADL_ONE / 2;
     asset.loss_weight_sum_long = 2 * POS_SCALE;
+    asset.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset.loss_weight_sum_short = POS_SCALE;
+    asset.raw_basis_sum_short_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -2447,8 +3350,11 @@ fn v16_recovery_forfeit_migrates_legacy_normal_adl_residue_before_detach() {
     let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
     asset.oi_eff_long_q = 0;
     asset.oi_eff_short_q = 0;
-    asset.a_long = ADL_ONE / 2;
+    // An exhausted side: no effective OI under a leg that still has raw basis,
+    // so the index derived from the two totals is the smallest one.
+    asset.a_long = 1;
     asset.loss_weight_sum_long = POS_SCALE;
+    asset.raw_basis_sum_long_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(1);
@@ -3213,7 +4119,9 @@ fn v16_exact_oi_cross_starts_reset_for_adl_basis_residue() {
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     asset.loss_weight_sum_long = SURVIVOR_Q;
+    asset.raw_basis_sum_long_q = SURVIVOR_Q;
     asset.loss_weight_sum_short = MATCHED_Q;
+    asset.raw_basis_sum_short_q = MATCHED_Q;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(2);
 
@@ -3758,7 +4666,9 @@ fn v16_auto_crank_settles_released_recovery_obligation_before_finalizing_recover
         asset.pending_obligation_count_long = 0;
         asset.pending_obligation_count_short = 1;
         asset.loss_weight_sum_long = 0;
+        asset.raw_basis_sum_long_q = 0;
         asset.loss_weight_sum_short = 30_000;
+        asset.raw_basis_sum_short_q = 0;
         markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
 
         account_header.capital = V16PodU128::new(7);
@@ -3862,7 +4772,9 @@ fn v16_exact_oi_unilateral_reduce_starts_reset_for_adl_basis_residue() {
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     asset.loss_weight_sum_long = SURVIVOR_Q;
+    asset.raw_basis_sum_long_q = SURVIVOR_Q;
     asset.loss_weight_sum_short = MATCHED_Q;
+    asset.raw_basis_sum_short_q = MATCHED_Q;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(2);
 
@@ -4094,7 +5006,9 @@ fn v16_exact_oi_liquidation_close_starts_reset_for_adl_basis_residue() {
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     asset.loss_weight_sum_long = SURVIVOR_Q;
+    asset.raw_basis_sum_long_q = SURVIVOR_Q;
     asset.loss_weight_sum_short = MATCHED_Q;
+    asset.raw_basis_sum_short_q = MATCHED_Q;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(2);
 
@@ -4208,7 +5122,9 @@ fn v16_adl_reduced_basis_caps_exit_to_effective_oi_then_detaches_residue() {
     asset.oi_eff_short_q = POS_SCALE;
     asset.a_long = ADL_ONE / 2;
     asset.loss_weight_sum_long = 2 * POS_SCALE;
+    asset.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset.loss_weight_sum_short = POS_SCALE;
+    asset.raw_basis_sum_short_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -4574,7 +5490,9 @@ fn v16_public_empty_asset_oracle_anchor_reset_rejects_any_group_position_state()
     other_asset.stored_pos_count_long = 1;
     other_asset.stored_pos_count_short = 1;
     other_asset.loss_weight_sum_long = POS_SCALE;
+    other_asset.raw_basis_sum_long_q = POS_SCALE;
     other_asset.loss_weight_sum_short = POS_SCALE;
+    other_asset.raw_basis_sum_short_q = POS_SCALE;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&other_asset);
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
@@ -4607,6 +5525,226 @@ fn v16_public_empty_asset_oracle_anchor_reset_is_value_neutral() {
     assert_eq!(market.header.c_tot.get(), c_tot_before);
     assert_eq!(market.header.insurance.get(), insurance_before);
     market.validate_shape().unwrap();
+}
+
+// ── #447 (upstream percolator-prog 780e1138): the oracle-anchor reset is scoped to the
+// asset being reset. A non-zero empty asset can be (re)anchored while another asset holds
+// positions; asset 0 keeps the market-wide rule; global locks still block every asset.
+
+fn positioned_asset0_two_asset_market() -> (
+    MarketGroupV16HeaderAccount,
+    Vec<Market<u64>>,
+    PortfolioAccountV16Account,
+    PortfolioAccountV16Account,
+) {
+    let (mut header, mut markets) = market_fixture(2, FUNDING_COUNTER_PRICE);
+    let mut long_account = account_fixture(2, 71);
+    let mut short_account = account_fixture(2, 72);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut long = PortfolioV16ViewMut::new(&mut long_account);
+        let mut short = PortfolioV16ViewMut::new(&mut short_account);
+        open_one_lot_pair(&mut market, &mut long, &mut short);
+    }
+    (header, markets, long_account, short_account)
+}
+
+#[test]
+fn v16_oracle_anchor_reset_of_empty_nonzero_asset_succeeds_while_asset0_is_positioned() {
+    let (mut header, mut markets, mut long_account, mut short_account) =
+        positioned_asset0_two_asset_market();
+    let asset0_before = markets[0];
+    assert_eq!(
+        asset0_before
+            .engine
+            .asset
+            .try_to_runtime()
+            .unwrap()
+            .stored_pos_count_long,
+        1
+    );
+    let vault_before = header.vault.get();
+    let c_tot_before = header.c_tot.get();
+    let insurance_before = header.insurance.get();
+    let pnl_pos_tot_before = header.pnl_pos_tot.get();
+    let oracle_epoch_before = header.oracle_epoch.get();
+    let now_slot = header.current_slot.get() + 5;
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    market
+        .reset_empty_asset_oracle_anchor_not_atomic(1, 123, now_slot)
+        .unwrap();
+
+    let asset1 = market.markets[1].engine.asset.try_to_runtime().unwrap();
+    assert_eq!(asset1.raw_oracle_target_price, 123);
+    assert_eq!(asset1.effective_price, 123);
+    assert_eq!(asset1.fund_px_last, 123);
+    assert_eq!(asset1.slot_last, now_slot);
+    // The positioned asset is byte-for-byte untouched; no quote value moves.
+    assert_eq!(market.markets[0], asset0_before);
+    assert_eq!(market.header.vault.get(), vault_before);
+    assert_eq!(market.header.c_tot.get(), c_tot_before);
+    assert_eq!(market.header.insurance.get(), insurance_before);
+    assert_eq!(market.header.pnl_pos_tot.get(), pnl_pos_tot_before);
+    assert_eq!(market.header.oracle_epoch.get(), oracle_epoch_before);
+    market.validate_shape().unwrap();
+    let long = PortfolioV16ViewMut::new(&mut long_account);
+    long.validate_with_market(&market.as_view()).unwrap();
+    let short = PortfolioV16ViewMut::new(&mut short_account);
+    short.validate_with_market(&market.as_view()).unwrap();
+}
+
+#[test]
+fn v16_oracle_anchor_reset_of_empty_nonzero_asset_succeeds_with_open_pnl_on_asset0() {
+    // Upstream #447's case: a price move on the positioned asset leaves market-wide loss
+    // staleness / open PnL. The old group-wide gate refused every reset; the target-scoped
+    // gate still lets the empty asset re-anchor and leaves asset 0 untouched.
+    let (mut header, mut markets, _long, _short) = positioned_asset0_two_asset_market();
+    let start = header.current_slot.get();
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    market
+        .accrue_asset_to_not_atomic(0, start + 1, FUNDING_COUNTER_PRICE + 1_000, 0, true)
+        .unwrap();
+    assert!(
+        market.header.loss_stale_active != 0 || market.header.pnl_pos_tot.get() != 0,
+        "precondition: the move leaves market-wide PnL / loss state"
+    );
+    let asset0_before = market.markets[0];
+    let header_loss_stale = market.header.loss_stale_active;
+    let pnl_pos_tot = market.header.pnl_pos_tot.get();
+    market
+        .reset_empty_asset_oracle_anchor_not_atomic(1, 777, start + 1)
+        .unwrap();
+    assert_eq!(market.markets[1].engine.asset.effective_price.get(), 777);
+    assert_eq!(market.markets[0], asset0_before);
+    assert_eq!(market.header.loss_stale_active, header_loss_stale);
+    assert_eq!(market.header.pnl_pos_tot.get(), pnl_pos_tot);
+    // Asset 0 itself stays refused under the market-wide rule.
+    assert_eq!(
+        market.reset_empty_asset_oracle_anchor_not_atomic(0, 777, start + 1),
+        Err(V16Error::LockActive)
+    );
+    assert_eq!(market.markets[0], asset0_before);
+    market.validate_shape().unwrap();
+}
+
+#[test]
+fn v16_oracle_anchor_reset_of_asset0_keeps_the_market_wide_rule() {
+    let (mut header, mut markets, _long, _short) = positioned_asset0_two_asset_market();
+    // Asset 1 empty, asset 0 positioned: resetting asset 0 itself is refused ...
+    let header_before = header;
+    let markets_before = markets.clone();
+    let now_slot = header.current_slot.get() + 5;
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    assert_eq!(
+        market.reset_empty_asset_oracle_anchor_not_atomic(0, 123, now_slot),
+        Err(V16Error::LockActive)
+    );
+    assert_eq!(header, header_before);
+    assert_eq!(markets, markets_before);
+
+    // ... and so is an empty asset 0 while another asset is positioned (unchanged rule).
+    let (mut header, mut markets) = market_fixture(2, 100);
+    let mut other = markets[1].engine.asset.try_to_runtime().unwrap();
+    other.oi_eff_long_q = POS_SCALE;
+    other.oi_eff_short_q = POS_SCALE;
+    other.stored_pos_count_long = 1;
+    other.stored_pos_count_short = 1;
+    markets[1].engine.asset = AssetStateV16Account::from_runtime(&other);
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    assert_eq!(
+        market.reset_empty_asset_oracle_anchor_not_atomic(0, 123, 10),
+        Err(V16Error::LockActive)
+    );
+    assert_eq!(market.markets[0].engine.asset.effective_price.get(), 100);
+}
+
+#[test]
+fn v16_oracle_anchor_reset_of_nonzero_asset_still_needs_that_asset_empty() {
+    let (mut header, mut markets) = market_fixture(2, 100);
+    let mut target = markets[1].engine.asset.try_to_runtime().unwrap();
+    target.oi_eff_long_q = POS_SCALE;
+    target.oi_eff_short_q = POS_SCALE;
+    target.stored_pos_count_long = 1;
+    target.stored_pos_count_short = 1;
+    markets[1].engine.asset = AssetStateV16Account::from_runtime(&target);
+    let markets_before = markets.clone();
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    assert_eq!(
+        market.reset_empty_asset_oracle_anchor_not_atomic(1, 123, 10),
+        Err(V16Error::LockActive)
+    );
+    assert_eq!(markets, markets_before);
+
+    // A pending domain loss barrier on the target alone is also enough to refuse.
+    let (mut header, mut markets) = market_fixture(2, 100);
+    markets[1].engine.pending_domain_loss_barrier_short = V16PodU64::new(1);
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    assert_eq!(
+        market.reset_empty_asset_oracle_anchor_not_atomic(1, 123, 10),
+        Err(V16Error::LockActive)
+    );
+}
+
+#[test]
+fn v16_oracle_anchor_reset_of_nonzero_asset_respects_global_locks() {
+    for lock in 0..3 {
+        let (mut header, mut markets) = market_fixture(2, 100);
+        match lock {
+            0 => header.bankruptcy_hlock_active = 1,
+            1 => header.threshold_stress_active = 1,
+            _ => {
+                header.recovery_reason = V16OptionalRecoveryReasonAccount::from_runtime(Some(
+                    PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress,
+                ))
+            }
+        }
+        let markets_before = markets.clone();
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        assert_eq!(
+            market.reset_empty_asset_oracle_anchor_not_atomic(1, 123, 10),
+            Err(V16Error::LockActive),
+            "global lock {lock} must still block a non-zero asset reset"
+        );
+        assert_eq!(markets, markets_before);
+    }
+}
+
+#[test]
+fn v16_accrual_on_positioned_asset_still_works_after_other_asset_oracle_reset() {
+    let (mut header, mut markets, mut long_account, mut short_account) =
+        positioned_asset0_two_asset_market();
+    let start = header.current_slot.get();
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    // Listing-style reset on the empty asset advances the market clock.
+    market
+        .reset_empty_asset_oracle_anchor_not_atomic(1, 123, start + 2)
+        .unwrap();
+    assert_eq!(market.header.current_slot.get(), start + 2);
+    // The positioned asset still accrues forward from its own slot.
+    // The positioned asset still accrues forward from its own slot (bounded progress per
+    // call, as without the reset) and catches up to the advanced market clock.
+    let mut calls = 0;
+    loop {
+        let before = market.markets[0].engine.asset.try_to_runtime().unwrap();
+        if before.slot_last >= start + 3 {
+            break;
+        }
+        let outcome = market
+            .accrue_asset_to_not_atomic(0, start + 3, FUNDING_COUNTER_PRICE + 1_000, 0, true)
+            .unwrap();
+        assert!(outcome.dt > 0);
+        calls += 1;
+        assert!(
+            calls <= 8,
+            "accrual on the positioned asset stopped making progress"
+        );
+    }
+    market.validate_shape().unwrap();
+    let mut long = PortfolioV16ViewMut::new(&mut long_account);
+    market.full_account_refresh_not_atomic(&mut long).unwrap();
+    let mut short = PortfolioV16ViewMut::new(&mut short_account);
+    market.full_account_refresh_not_atomic(&mut short).unwrap();
 }
 
 #[test]
@@ -4895,7 +6033,9 @@ fn v16_retire_normalizes_only_inert_social_loss_audit_state() {
     live_asset.stored_pos_count_long = 1;
     live_asset.stored_pos_count_short = 1;
     live_asset.loss_weight_sum_long = POS_SCALE;
+    live_asset.raw_basis_sum_long_q = POS_SCALE;
     live_asset.loss_weight_sum_short = POS_SCALE;
+    live_asset.raw_basis_sum_short_q = POS_SCALE;
     live_markets[0].engine.asset = AssetStateV16Account::from_runtime(&live_asset);
     let slot_before = live_markets[0].engine;
 
@@ -5845,7 +6985,9 @@ fn v16_public_liquidation_on_unfunded_domain_cannot_drain_shared_insurance() {
     asset.oi_eff_long_q = 2 * POS_SCALE;
     asset.oi_eff_short_q = 2 * POS_SCALE;
     asset.loss_weight_sum_long = 2 * POS_SCALE;
+    asset.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset.loss_weight_sum_short = 2 * POS_SCALE;
+    asset.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset.stored_pos_count_long = 2;
     asset.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -5936,7 +7078,9 @@ fn v16_liquidation_engine_selects_healthy_partial_before_margin_floor() {
     asset.oi_eff_long_q = POSITION_Q * 2;
     asset.oi_eff_short_q = POSITION_Q * 2;
     asset.loss_weight_sum_long = POSITION_Q * 2;
+    asset.raw_basis_sum_long_q = POSITION_Q * 2;
     asset.loss_weight_sum_short = POSITION_Q * 2;
+    asset.raw_basis_sum_short_q = POSITION_Q * 2;
     asset.stored_pos_count_long = 2;
     asset.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -6025,7 +7169,9 @@ fn maintenance_boundary_liquidation(capital: u128) -> (Result<percolator::Liquid
     asset.oi_eff_long_q = POSITION_Q * 2;
     asset.oi_eff_short_q = POSITION_Q * 2;
     asset.loss_weight_sum_long = POSITION_Q * 2;
+    asset.raw_basis_sum_long_q = POSITION_Q * 2;
     asset.loss_weight_sum_short = POSITION_Q * 2;
+    asset.raw_basis_sum_short_q = POSITION_Q * 2;
     asset.stored_pos_count_long = 2;
     asset.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -6098,7 +7244,9 @@ fn v16_permissionless_liquidation_progresses_when_unrelated_asset_is_loss_stale(
     asset0.oi_eff_long_q = 2 * POS_SCALE;
     asset0.oi_eff_short_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_long = 2 * POS_SCALE;
+    asset0.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_short = 2 * POS_SCALE;
+    asset0.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset0.stored_pos_count_long = 2;
     asset0.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -6107,7 +7255,9 @@ fn v16_permissionless_liquidation_progresses_when_unrelated_asset_is_loss_stale(
     asset1.oi_eff_long_q = POS_SCALE;
     asset1.oi_eff_short_q = POS_SCALE;
     asset1.loss_weight_sum_long = POS_SCALE;
+    asset1.raw_basis_sum_long_q = POS_SCALE;
     asset1.loss_weight_sum_short = POS_SCALE;
+    asset1.raw_basis_sum_short_q = POS_SCALE;
     asset1.stored_pos_count_long = 1;
     asset1.stored_pos_count_short = 1;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);
@@ -8836,6 +9986,13 @@ fn v16_trade_keeps_two_sided_risk_reduction_open_during_side_recovery() {
 // The gate must reject with LockActive and mutate NOTHING -- not the asset
 // ledger, not vault/c_tot/insurance, not either leg -- proving this is a
 // preflight rejection, not a partial-apply rollback.
+//
+// Since #449 (upstream c030aa40) this test pins a refusal by the ADL
+// reduce-only gate (AdlReduceOnly), not by E5: a coherent side whose A index
+// is derived from its raw-basis sum cannot show a leg above its side's OI, so
+// the E5 masking shape is unreachable through the public trade path. The E5
+// kernel gate keeps its own proof,
+// proof_v16_trade_reductions_are_funded_only_by_preexisting_side_oi.
 #[test]
 fn v16_crossed_trade_cannot_spend_same_call_addition_as_preexisting_oi() {
     const MATCHED_Q: u128 = 10 * POS_SCALE;
@@ -8846,10 +10003,16 @@ fn v16_crossed_trade_cannot_spend_same_call_addition_as_preexisting_oi() {
     let (mut header, mut markets) = market_fixture(1, 100);
 
     let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
+    // #449 (upstream c030aa40): coherent side totals, as in upstream's fixture.
+    // The survivor's 13 raw units carry the long side's 10 effective units, so
+    // the long side sits at the A index derived from them.
+    asset.a_long = ADL_ONE * MATCHED_Q / SURVIVOR_LONG_Q;
     asset.oi_eff_long_q = MATCHED_Q;
     asset.oi_eff_short_q = MATCHED_Q;
-    asset.loss_weight_sum_long = MATCHED_Q;
+    asset.loss_weight_sum_long = SURVIVOR_LONG_Q;
+    asset.raw_basis_sum_long_q = SURVIVOR_LONG_Q;
     asset.loss_weight_sum_short = MATCHED_Q;
+    asset.raw_basis_sum_short_q = LIQUIDATED_SHORT_Q;
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -8941,7 +10104,16 @@ fn v16_crossed_trade_cannot_spend_same_call_addition_as_preexisting_oi() {
         true,
     );
 
-    assert_eq!(result, Err(V16Error::LockActive));
+    // #449 (upstream c030aa40): the masking shape needs the survivor's
+    // effective size (13) above the long side's effective OI (10), which a
+    // side whose A index is derived from its raw-basis sum cannot hold: at the
+    // derived index the survivor carries exactly the side's 10 units. With
+    // the coherent fixture (upstream's) the trade flips both legs on a haircut
+    // side and is refused by the ADL reduce-only gate, which this fork reports
+    // as AdlReduceOnly where upstream reports LockActive. The E5 kernel gate
+    // keeps its own proof (proof_v16_trade_reductions_are_funded_only_by_
+    // preexisting_side_oi). Either way: refused, and nothing moves.
+    assert_eq!(result, Err(V16Error::AdlReduceOnly));
     assert_eq!(
         market.markets[0].engine.asset, asset_before,
         "rejected trade must not mutate the asset ledger at all"
@@ -9988,8 +11160,11 @@ fn v16_auto_crank_migrates_legacy_normal_adl_residue_into_reset_cleanup() {
     let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
     asset.oi_eff_long_q = 0;
     asset.oi_eff_short_q = 0;
-    asset.a_long = ADL_ONE / 2;
+    // An exhausted side: no effective OI under a leg that still has raw basis,
+    // so the index derived from the two totals is the smallest one.
+    asset.a_long = 1;
     asset.loss_weight_sum_long = POS_SCALE;
+    asset.raw_basis_sum_long_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(1);
@@ -10061,8 +11236,11 @@ fn v16_auto_crank_migrates_exhausted_residue_behind_a_current_certificate() {
     let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
     asset.oi_eff_long_q = 0;
     asset.oi_eff_short_q = 0;
-    asset.a_long = ADL_ONE / 2;
+    // An exhausted side: no effective OI under a leg that still has raw basis,
+    // so the index derived from the two totals is the smallest one.
+    asset.a_long = 1;
     asset.loss_weight_sum_long = POS_SCALE;
+    asset.raw_basis_sum_long_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(1);
@@ -10254,7 +11432,9 @@ fn v16_auto_crank_drives_stale_underwater_account_to_derisked_fixed_point() {
     asset0.oi_eff_long_q = 2 * POS_SCALE;
     asset0.oi_eff_short_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_long = 2 * POS_SCALE;
+    asset0.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_short = 2 * POS_SCALE;
+    asset0.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset0.stored_pos_count_long = 2;
     asset0.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -10263,7 +11443,9 @@ fn v16_auto_crank_drives_stale_underwater_account_to_derisked_fixed_point() {
     asset1.oi_eff_long_q = POS_SCALE;
     asset1.oi_eff_short_q = POS_SCALE;
     asset1.loss_weight_sum_long = POS_SCALE;
+    asset1.raw_basis_sum_long_q = POS_SCALE;
     asset1.loss_weight_sum_short = POS_SCALE;
+    asset1.raw_basis_sum_short_q = POS_SCALE;
     asset1.stored_pos_count_long = 1;
     asset1.stored_pos_count_short = 1;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);
@@ -10617,7 +11799,9 @@ fn v16_auto_crank_liquidates_current_account_without_observation() {
     asset.oi_eff_long_q = 2 * POS_SCALE;
     asset.oi_eff_short_q = 2 * POS_SCALE;
     asset.loss_weight_sum_long = 2 * POS_SCALE;
+    asset.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset.loss_weight_sum_short = 2 * POS_SCALE;
+    asset.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset.stored_pos_count_long = 2;
     asset.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -10710,7 +11894,9 @@ fn v16_auto_crank_commits_recovery_for_uncovered_cross_margin_liquidation() {
         asset.oi_eff_long_q = 2 * POS_SCALE;
         asset.oi_eff_short_q = 2 * POS_SCALE;
         asset.loss_weight_sum_long = 2 * POS_SCALE;
+        asset.raw_basis_sum_long_q = 2 * POS_SCALE;
         asset.loss_weight_sum_short = 2 * POS_SCALE;
+        asset.raw_basis_sum_short_q = 2 * POS_SCALE;
         asset.stored_pos_count_long = 2;
         asset.stored_pos_count_short = 2;
         market_slot.engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -11132,7 +12318,9 @@ fn v16_auto_crank_settles_b_stale_leg() {
     asset0.oi_eff_long_q = POS_SCALE;
     asset0.oi_eff_short_q = POS_SCALE;
     asset0.loss_weight_sum_long = POS_SCALE;
+    asset0.raw_basis_sum_long_q = POS_SCALE;
     asset0.loss_weight_sum_short = POS_SCALE;
+    asset0.raw_basis_sum_short_q = POS_SCALE;
     asset0.stored_pos_count_long = 1;
     asset0.stored_pos_count_short = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -11219,7 +12407,9 @@ fn v16_auto_crank_settles_latent_b_delta_on_recovery_leg() {
     asset.oi_eff_long_q = POS_SCALE;
     asset.oi_eff_short_q = POS_SCALE;
     asset.loss_weight_sum_long = POS_SCALE;
+    asset.raw_basis_sum_long_q = POS_SCALE;
     asset.loss_weight_sum_short = POS_SCALE;
+    asset.raw_basis_sum_short_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     asset.stored_pos_count_short = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -11487,7 +12677,9 @@ fn v16_auto_crank_progress_realizable_without_observation_for_every_class() {
             asset0.oi_eff_long_q = POS_SCALE;
             asset0.oi_eff_short_q = POS_SCALE;
             asset0.loss_weight_sum_long = POS_SCALE;
+            asset0.raw_basis_sum_long_q = POS_SCALE;
             asset0.loss_weight_sum_short = POS_SCALE;
+            asset0.raw_basis_sum_short_q = POS_SCALE;
             asset0.stored_pos_count_long = 1;
             asset0.stored_pos_count_short = 1;
             markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -11537,7 +12729,6 @@ fn v16_auto_crank_progress_realizable_without_observation_for_every_class() {
             header.config.max_price_move_bps_per_slot = V16PodU64::new(500);
             header.config.max_accrual_dt_slots = V16PodU64::new(1);
             header.config.min_funding_lifetime_slots = V16PodU64::new(1);
-            header.config.public_b_chunk_atoms = V16PodU128::new(100);
             let mut long_header = account_fixture(1, 211);
             let mut short_header = account_fixture(1, 212);
             {
@@ -11607,7 +12798,9 @@ fn v16_auto_crank_progress_realizable_without_observation_for_every_class() {
             asset.oi_eff_long_q = 2 * POS_SCALE;
             asset.oi_eff_short_q = 2 * POS_SCALE;
             asset.loss_weight_sum_long = 2 * POS_SCALE;
+            asset.raw_basis_sum_long_q = 2 * POS_SCALE;
             asset.loss_weight_sum_short = 2 * POS_SCALE;
+            asset.raw_basis_sum_short_q = 2 * POS_SCALE;
             asset.stored_pos_count_long = 2;
             asset.stored_pos_count_short = 2;
             markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -11774,7 +12967,9 @@ fn v16_auto_crank_skips_recovery_first_leg_for_live_refresh() {
     asset0.oi_eff_long_q = POS_SCALE;
     asset0.oi_eff_short_q = POS_SCALE;
     asset0.loss_weight_sum_long = POS_SCALE;
+    asset0.raw_basis_sum_long_q = POS_SCALE;
     asset0.loss_weight_sum_short = POS_SCALE;
+    asset0.raw_basis_sum_short_q = POS_SCALE;
     asset0.stored_pos_count_long = 1;
     asset0.stored_pos_count_short = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -11784,7 +12979,9 @@ fn v16_auto_crank_skips_recovery_first_leg_for_live_refresh() {
     asset1.oi_eff_long_q = POS_SCALE;
     asset1.oi_eff_short_q = POS_SCALE;
     asset1.loss_weight_sum_long = POS_SCALE;
+    asset1.raw_basis_sum_long_q = POS_SCALE;
     asset1.loss_weight_sum_short = POS_SCALE;
+    asset1.raw_basis_sum_short_q = POS_SCALE;
     asset1.stored_pos_count_long = 1;
     asset1.stored_pos_count_short = 1;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);
@@ -11891,7 +13088,9 @@ fn v16_auto_crank_detaches_prior_reset_obligation_after_asset_recovery() {
     asset.oi_eff_long_q = 0;
     asset.oi_eff_short_q = 0;
     asset.loss_weight_sum_long = 0;
+    asset.raw_basis_sum_long_q = 0;
     asset.loss_weight_sum_short = 0;
+    asset.raw_basis_sum_short_q = 0;
     asset.stored_pos_count_long = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.resolved_payout_blocker_count = V16PodU64::new(1);
@@ -11975,7 +13174,9 @@ fn v16_auto_crank_skips_prior_reset_obligation_for_live_liquidation() {
     asset0.oi_eff_long_q = 0;
     asset0.oi_eff_short_q = 0;
     asset0.loss_weight_sum_long = 0;
+    asset0.raw_basis_sum_long_q = 0;
     asset0.loss_weight_sum_short = 0;
+    asset0.raw_basis_sum_short_q = 0;
     asset0.stored_pos_count_long = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
 
@@ -11984,7 +13185,9 @@ fn v16_auto_crank_skips_prior_reset_obligation_for_live_liquidation() {
     asset1.oi_eff_long_q = 2 * POS_SCALE;
     asset1.oi_eff_short_q = 2 * POS_SCALE;
     asset1.loss_weight_sum_long = 2 * POS_SCALE;
+    asset1.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset1.loss_weight_sum_short = 2 * POS_SCALE;
+    asset1.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset1.stored_pos_count_long = 2;
     asset1.stored_pos_count_short = 2;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);
@@ -12142,6 +13345,7 @@ fn v16_fractional_social_loss_carry_normalizes_on_reset_and_clear() {
             SideV16::Long => {
                 clear_asset.oi_eff_long_q = basis_q;
                 clear_asset.loss_weight_sum_long = basis_q;
+                clear_asset.raw_basis_sum_long_q = basis_q;
                 clear_asset.stored_pos_count_long = 1;
                 clear_asset.social_loss_dust_long_num = SOCIAL_LOSS_DEN / 2;
                 clear_asset.explicit_unallocated_loss_long = 11;
@@ -12149,6 +13353,7 @@ fn v16_fractional_social_loss_carry_normalizes_on_reset_and_clear() {
             SideV16::Short => {
                 clear_asset.oi_eff_short_q = basis_q;
                 clear_asset.loss_weight_sum_short = basis_q;
+                clear_asset.raw_basis_sum_short_q = basis_q;
                 clear_asset.stored_pos_count_short = 1;
                 clear_asset.social_loss_dust_short_num = SOCIAL_LOSS_DEN / 2;
                 clear_asset.explicit_unallocated_loss_short = 11;
@@ -12914,6 +14119,7 @@ fn v16_recovery_forfeit_commits_terminal_recovery_when_absorbing_side_is_empty()
     let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
     asset.oi_eff_long_q = POS_SCALE;
     asset.loss_weight_sum_long = POS_SCALE;
+    asset.raw_basis_sum_long_q = POS_SCALE;
     asset.stored_pos_count_long = 1;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     header.negative_pnl_account_count = V16PodU64::new(1);
@@ -16450,8 +17656,13 @@ fn owner_rebalance(
 /// Opens `RESIDUE_OPEN_Q` at price 1 with the small reducer on `reducer_side`,
 /// lets the reducer rebalance by `reduces[0]`, trades 999 back, then applies
 /// the remaining rebalances. Each rebalance subtracts the holder side's OI
-/// exactly but floors its A index; with the trade in between, two of them
-/// leave the holder's leg one effective atom below that side's OI.
+/// exactly. Before percolator-prog #449 it also scaled the side's A index by
+/// floor, and with the trade in between two of them left the holder's leg one
+/// effective atom below that side's OI: an atom no leg owned. The A index is
+/// now derived from the side's effective OI and raw basis after every
+/// change, so a side's only leg always carries the side's whole effective OI
+/// and these histories leave nothing unowned. The tests below keep the
+/// histories and pin that.
 fn rebalanced_pair_fixture(
     reducer_side: SideV16,
     reduces: &[u128],
@@ -16547,6 +17758,37 @@ fn assert_side_reset_and_empty(market: &MarketGroupV16ViewMut<'_, u64>, side: Si
     );
 }
 
+/// A side that returned to unit A before its last leg left (its effective
+/// OI caught up with its raw basis) empties like a side that was never
+/// haircut: there is nothing to reset.
+#[track_caller]
+fn assert_side_empty_at_unit_a(market: &MarketGroupV16ViewMut<'_, u64>, side: SideV16) {
+    let asset = market.markets[0].engine.asset.try_to_runtime().unwrap();
+    let state = match side {
+        SideV16::Long => (
+            asset.oi_eff_long_q,
+            asset.raw_basis_sum_long_q,
+            asset.loss_weight_sum_long,
+            asset.stored_pos_count_long,
+            asset.mode_long,
+            asset.a_long,
+        ),
+        SideV16::Short => (
+            asset.oi_eff_short_q,
+            asset.raw_basis_sum_short_q,
+            asset.loss_weight_sum_short,
+            asset.stored_pos_count_short,
+            asset.mode_short,
+            asset.a_short,
+        ),
+    };
+    assert_eq!(
+        state,
+        (0, 0, 0, 0, SideModeV16::Normal, ADL_ONE),
+        "{side:?} side (oi_eff, raw basis, loss_weight_sum, stored, mode, A)"
+    );
+}
+
 #[track_caller]
 fn assert_finalizes_to_empty_sides(market: &mut MarketGroupV16ViewMut<'_, u64>, side: SideV16) {
     assert_eq!(
@@ -16590,8 +17832,8 @@ fn v16_legless_side_dropped_when_last_long_closes_after_resolution() {
     );
     assert_eq!(
         leg_effective_q(&markets, &long_header),
-        49_999_998_749_001,
-        "long leg effective_q"
+        asset.oi_eff_long_q,
+        "the only long leg carries the whole long OI"
     );
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
@@ -16630,8 +17872,8 @@ fn v16_legless_side_dropped_when_last_short_closes_after_resolution() {
     );
     assert_eq!(
         leg_effective_q(&markets, &short_header),
-        49_999_998_749_001,
-        "short leg effective_q"
+        asset.oi_eff_short_q,
+        "the only short leg carries the whole short OI"
     );
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
@@ -16662,55 +17904,58 @@ fn v16_legless_side_dropped_when_last_short_closes_after_resolution() {
 fn v16_legless_side_from_live_trade_out_dropped_by_other_sides_close() {
     let (mut header, mut markets, mut short_header, mut long_header) =
         rebalanced_pair_fixture(SideV16::Short, &[750_000, 500_000], (237, 238));
+    let asset = markets[0].engine.asset.try_to_runtime().unwrap();
     let long_effective_q = leg_effective_q(&markets, &long_header);
-    assert_eq!(long_effective_q, 49_999_998_749_001, "long leg effective_q");
+    assert_eq!(
+        (long_effective_q, leg_effective_q(&markets, &short_header)),
+        (asset.oi_eff_long_q, asset.oi_eff_short_q),
+        "each side's only leg carries its side's whole OI"
+    );
 
     // While Live, the long sells its whole effective size back to the short.
-    // The long leg clears, but the long side keeps one atom of OI that no leg
-    // owns. Under audit-scan the full scan refuses that trade (spec.md:953), so
-    // the test checks the refusal and stops there.
+    // Before #449 the long leg cleared but the long side kept one atom of OI
+    // that no leg owned (and the audit scan refused the trade for it). Now
+    // the trade is the whole OI of both sides: both legs clear, nothing is
+    // left unowned, and the haircut long side starts its reset.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let mut long = PortfolioV16ViewMut::new(&mut long_header);
-    let trade_out = market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+    trade_at(
+        &mut market,
         &mut short,
         &mut long,
-        TradeRequestV16 {
-            asset_index: 0,
-            size_q: signed_q(long_effective_q),
-            exec_price: 1,
-            fee_bps: 0,
-        }, true
+        signed_q(long_effective_q),
+        1,
     );
-    if cfg!(feature = "audit-scan") {
-        assert_eq!(
-            trade_out.map(|_| ()),
-            Err(V16Error::InvalidConfig),
-            "audit-scan trade_out"
-        );
-        return;
-    }
-    trade_out.unwrap();
+    assert_side_reset_and_empty(&market, SideV16::Long);
     let asset = market.markets[0].engine.asset.try_to_runtime().unwrap();
     assert_eq!(
         (
-            asset.oi_eff_long_q,
-            asset.loss_weight_sum_long,
-            asset.stored_pos_count_long,
-            asset.mode_long
+            asset.oi_eff_short_q,
+            asset.loss_weight_sum_short,
+            asset.stored_pos_count_short,
+            asset.mode_short,
+            asset.a_short
         ),
-        (1, 0, 0, SideModeV16::Normal),
-        "long side after trade-out (oi_eff, loss_weight_sum, stored, mode)"
+        (0, 0, 0, SideModeV16::Normal, ADL_ONE),
+        "short side after trade-out (oi_eff, loss_weight_sum, stored, mode, A): never haircut, no reset"
     );
+    market.validate_shape().unwrap();
 
-    // The short is the only leg left. Its resolved close also clears the long
-    // side's unowned atom.
+    // Both accounts are flat: each takes its capital out of the resolved
+    // market, and the asset retires.
     market.resolve_market_not_atomic(1).unwrap();
     let result = crank_at_current_slot(&mut market, &mut short);
     assert_eq!(
         result,
         resolved_closed(RESIDUE_REDUCER_CAPITAL),
         "short close result={result:?}"
+    );
+    let result = crank_at_current_slot(&mut market, &mut long);
+    assert_eq!(
+        result,
+        resolved_closed(RESIDUE_HOLDER_CAPITAL),
+        "long close result={result:?}"
     );
     assert_side_reset_and_empty(&market, SideV16::Long);
     assert_finalizes_and_retires(&mut market, SideV16::Long);
@@ -16766,17 +18011,21 @@ fn v16_legless_side_residue_kept_until_last_long_leaves() {
         small_q,
         "small long effective_q"
     );
+    // Before #449 the two long ceilings fell one atom short of the long OI.
+    // With the derived A index they always cover it (and can exceed it by
+    // less than one atom per leg); here they add up to it exactly.
     assert_eq!(
-        asset.oi_eff_long_q - long_effective_q - small_q,
-        1,
-        "long residue (oi_eff_long minus both leg ceilings)"
+        long_effective_q + small_q,
+        asset.oi_eff_long_q,
+        "long ceilings against the long OI"
     );
     let small_loss_weight = small_long_header.legs[0]
         .try_to_runtime()
         .unwrap()
         .loss_weight;
 
-    // The small long is still stored, so the residue stays on the side.
+    // The large long closes its whole ceiling. The small long is then the
+    // side's only leg and carries exactly what the side still holds.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut long = PortfolioV16ViewMut::new(&mut long_header);
     let result = crank_at_current_slot(&mut market, &mut long);
@@ -16793,8 +18042,17 @@ fn v16_legless_side_residue_kept_until_last_long_leaves() {
             after.stored_pos_count_long,
             after.mode_long
         ),
-        (small_q + 1, small_loss_weight, 1, SideModeV16::Normal),
+        (small_q, small_loss_weight, 1, SideModeV16::Normal),
         "long side after first close (oi_eff, loss_weight_sum, stored, mode)"
+    );
+    assert_eq!(
+        (
+            leg_effective_q(market.markets, &small_long_header),
+            after.raw_basis_sum_long_q,
+            after.a_long
+        ),
+        (small_q, small_q, ADL_ONE),
+        "the remaining long leg carries the whole long OI at its raw basis, so A is back at one"
     );
 
     let mut small_long = PortfolioV16ViewMut::new(&mut small_long_header);
@@ -16804,7 +18062,7 @@ fn v16_legless_side_residue_kept_until_last_long_leaves() {
         resolved_closed(RESIDUE_HOLDER_CAPITAL),
         "small long close result={result:?}"
     );
-    assert_side_reset_and_empty(&market, SideV16::Long);
+    assert_side_empty_at_unit_a(&market, SideV16::Long);
 
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let result = crank_at_current_slot(&mut market, &mut short);
@@ -16829,7 +18087,9 @@ fn v16_legless_side_of_released_obligation_dropped() {
     market.resolve_market_not_atomic(1).unwrap();
 
     // The short still holds a real position, so forfeit keeps the long's loss
-    // weight as a zero-basis obligation and removes only its effective OI.
+    // weight as a zero-basis obligation and removes its effective OI. That is
+    // the side's whole OI: before #449 one atom stayed behind with no basis
+    // to own it.
     let mut long = PortfolioV16ViewMut::new(&mut long_header);
     let forfeit = market
         .forfeit_recovery_leg_not_atomic(&mut long, 0, u128::MAX)
@@ -16839,11 +18099,12 @@ fn v16_legless_side_of_released_obligation_dropped() {
     assert_eq!(
         (
             asset.oi_eff_long_q,
+            asset.raw_basis_sum_long_q,
             asset.stored_pos_count_long,
             asset.pending_obligation_count_long
         ),
-        (1, 1, 1),
-        "long side with obligation (oi_eff, stored, pending_obligations)"
+        (0, 0, 1, 1),
+        "long side with obligation (oi_eff, raw basis, stored, pending_obligations)"
     );
 
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
@@ -16878,19 +18139,22 @@ fn v16_legless_side_residue_above_last_leg_raw_basis_dropped() {
         let mut long = PortfolioV16ViewMut::new(&mut long_header);
         trade_at(&mut market, &mut short, &mut long, signed_q(sell_q), 1);
     }
-    // The long's raw basis now equals its effective quantity, and the side
-    // still carries the residue, so the side's OI exceeds the leg's raw basis
-    // and cannot be removed through the leg clear.
+    // Before #449 the long's raw basis then equalled its effective quantity
+    // while the side still carried one more atom, which the leg clear could
+    // not remove. Now the reduction leaves the side's only leg with the
+    // side's whole OI, and with raw basis and OI equal the side is back at
+    // unit A.
     let asset = markets[0].engine.asset.try_to_runtime().unwrap();
     let long_leg = long_header.legs[0].try_to_runtime().unwrap();
     assert_eq!(
         (
             long_leg.basis_pos_q.unsigned_abs(),
             leg_effective_q(&markets, &long_header),
-            asset.oi_eff_long_q
+            asset.oi_eff_long_q,
+            asset.a_long
         ),
-        (keep_q, keep_q, keep_q + 1),
-        "(long raw basis, long effective_q, oi_eff_long_q)"
+        (keep_q, keep_q, keep_q, ADL_ONE),
+        "(long raw basis, long effective_q, oi_eff_long_q, a_long)"
     );
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
@@ -16902,7 +18166,7 @@ fn v16_legless_side_residue_above_last_leg_raw_basis_dropped() {
         resolved_closed(RESIDUE_HOLDER_CAPITAL),
         "long close result={result:?}"
     );
-    assert_side_reset_and_empty(&market, SideV16::Long);
+    assert_side_empty_at_unit_a(&market, SideV16::Long);
 
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let result = crank_at_current_slot(&mut market, &mut short);
@@ -16943,8 +18207,9 @@ fn v16_legless_side_residue_from_partial_liquidations_dropped() {
             PRICE_0,
         );
         // Each 1% rise takes the fully margined short below maintenance. Each
-        // partial liquidation then subtracts the long OI exactly but floors
-        // A_long, the same arithmetic as an owner rebalance.
+        // partial liquidation then subtracts the long OI exactly and re-derives
+        // A_long from the long side's totals, the same arithmetic as an owner
+        // rebalance.
         let liquidation = LiquidationRequestV16 { asset_index: 0 };
         market
             .accrue_asset_to_not_atomic(0, 2, PRICE_1, 0, true)
@@ -16974,12 +18239,11 @@ fn v16_legless_side_residue_from_partial_liquidations_dropped() {
     assert_eq!(asset.oi_eff_long_q, 48_039_407_901_197, "oi_eff_long_q"); // v2.2: upstream 48_039_407_901_196 (see second closed_q)
     assert_eq!(
         leg_effective_q(&markets, &long_header),
-        asset.oi_eff_long_q - 1,
-        "long leg effective_q"
+        asset.oi_eff_long_q,
+        "the only long leg carries the whole long OI (one atom short of it before #449)"
     );
 
-    // Both accounts carry PnL from the price moves; the payouts are the same
-    // whether or not the residue is zeroed.
+    // Both accounts carry PnL from the price moves.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let result = crank_at_current_slot(&mut market, &mut short);
@@ -17027,21 +18291,30 @@ fn v16_legless_side_residue_grown_by_repeated_reduces_dropped() {
             -signed_q(RESIDUE_OPEN_Q),
             1,
         );
-        // Each reduce floors A_long under the long's unchanged raw basis, and
-        // each trade back stores that basis again by floor. The shortfall adds
-        // up instead of staying within one atom.
+        // Before #449 each reduce floored A_long under the long's unchanged
+        // raw basis and each trade back stored that basis again by floor, so
+        // the shortfall added up (ten atoms after these 200 pairs) instead of
+        // staying within one atom. A is now derived from the side's totals
+        // after every step, and no history can separate the two.
         for _ in 0..200 {
             owner_rebalance(&mut market, &mut short, 1_000_000);
             trade_at(&mut market, &mut short, &mut long, 999, 1);
+            let asset = market.markets[0].engine.asset.try_to_runtime().unwrap();
+            assert_eq!(
+                leg_effective_q(market.markets, long.header),
+                asset.oi_eff_long_q,
+                "the only long leg carries the whole long OI after every pair"
+            );
         }
         market.resolve_market_not_atomic(1).unwrap();
     }
     let asset = markets[0].engine.asset.try_to_runtime().unwrap();
     assert_eq!(
-        asset.oi_eff_long_q - leg_effective_q(&markets, &long_header),
-        10,
-        "long residue after 200 reduce and trade pairs"
+        leg_effective_q(&markets, &long_header),
+        asset.oi_eff_long_q,
+        "long leg effective_q after 200 reduce and trade pairs"
     );
+    assert_ne!(asset.a_long, ADL_ONE, "the long side is still haircut");
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut long = PortfolioV16ViewMut::new(&mut long_header);
@@ -17072,38 +18345,42 @@ fn v16_legless_side_kept_with_loss_barrier() {
         rebalanced_pair_fixture(SideV16::Short, &[750_000, 500_000], (251, 252));
     let long_effective_q = leg_effective_q(&markets, &long_header);
     {
-        // The Live trade-out leaves one unowned atom on the legless long side;
-        // under audit-scan the trade is refused, so there is nothing to test.
+        // The Live trade-out clears both legs. Before #449 it left one unowned
+        // atom on the legless long side; now the haircut long side holds
+        // nothing and resets at once.
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut short = PortfolioV16ViewMut::new(&mut short_header);
         let mut long = PortfolioV16ViewMut::new(&mut long_header);
-        let trade_out = market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+        trade_at(
+            &mut market,
             &mut short,
             &mut long,
-            TradeRequestV16 {
-                asset_index: 0,
-                size_q: signed_q(long_effective_q),
-                exec_price: 1,
-                fee_bps: 0,
-            }, true
+            signed_q(long_effective_q),
+            1,
         );
-        if cfg!(feature = "audit-scan") {
-            assert_eq!(
-                trade_out.map(|_| ()),
-                Err(V16Error::InvalidConfig),
-                "audit-scan trade_out"
-            );
-            return;
-        }
-        trade_out.unwrap();
+        assert_side_reset_and_empty(&market, SideV16::Long);
+        market.validate_shape().unwrap();
         market.resolve_market_not_atomic(1).unwrap();
     }
-    // A pending loss barrier on the legless long side, written directly.
+    if cfg!(feature = "audit-scan") {
+        // The rest writes OI that no leg owns, which the full scan refuses
+        // (spec §5: effective OI needs loss weight).
+        return;
+    }
+    // The engine keeps its rule for OI on a legless side behind a pending loss
+    // barrier: such OI stays until the barrier clears. No public history
+    // leaves OI unowned any more, so both are written directly: the one atom
+    // the trade-out used to leave on the long side, and a pending loss barrier
+    // on that side.
+    let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
+    asset.oi_eff_long_q = 1;
+    asset.mode_long = SideModeV16::Normal;
+    markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
     markets[0].engine.pending_domain_loss_barrier_long = V16PodU64::new(1);
     header.resolved_payout_blocker_count =
         V16PodU64::new(header.resolved_payout_blocker_count.get() + 1);
 
-    // The barrier side keeps its OI, so the short still closes.
+    // The barrier side keeps its OI, and the short still closes.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let result = crank_at_current_slot(&mut market, &mut short);
@@ -17131,8 +18408,8 @@ fn v16_legless_side_kept_with_loss_barrier() {
 fn v16_legless_side_absent_when_legs_exceed_oi() {
     // percolator-prog#449 issue_state(): longs of 500_000 and 250_000 against a
     // 750_000 short at price 1,000,000, then the short reduces 500_000. The long
-    // ceilings, 166_667 + 83_334, exceed the long OI of 250_000 by one, the
-    // opposite of a residue, and the existing caps close it cleanly.
+    // ceilings, 166_667 + 83_334, exceed the long OI of 250_000 by one: each
+    // leg is rounded up on its own. They can never fall short of it.
     const PRICE: u64 = POS_SCALE as u64;
     let (mut header, mut markets) = market_fixture(1, PRICE);
     let mut long_a_header = account_fixture(1, 253);
@@ -17173,26 +18450,31 @@ fn v16_legless_side_absent_when_legs_exceed_oi() {
         resolved_closed(RESIDUE_HOLDER_CAPITAL),
         "long_a close"
     );
-    // The second long is capped at the remaining OI, the side resets, and its
-    // prior-epoch remainder detaches on the next call.
+    // The first close takes its whole ceiling, 166_667, out of the long OI.
+    // A is derived again from what is left, so the second long now carries
+    // exactly the remaining 83_333 and closes in one call. Before #449 its
+    // ceiling stayed at 83_334: the close was capped at the remaining OI, the
+    // side reset, and the prior-epoch remainder needed a second call.
+    let after = market.markets[0].engine.asset.try_to_runtime().unwrap();
+    assert_eq!(
+        (
+            after.oi_eff_long_q,
+            leg_effective_q(market.markets, long_b.header)
+        ),
+        (83_333, 83_333),
+        "(oi_eff_long, long_b effective_q) after long_a closed"
+    );
     assert_eq!(
         crank_at_current_slot(&mut market, &mut long_b),
-        Ok(AutoCrankOutcomeV16::ResolvedClose(
-            ResolvedCloseOutcomeV16::ProgressOnly
-        )),
-        "long_b first call"
+        resolved_closed(RESIDUE_HOLDER_CAPITAL),
+        "long_b close"
     );
+    assert_side_reset_and_empty(&market, SideV16::Long);
     assert_eq!(
         crank_at_current_slot(&mut market, &mut short),
         resolved_closed(RESIDUE_HOLDER_CAPITAL),
         "short close"
     );
-    assert_eq!(
-        crank_at_current_slot(&mut market, &mut long_b),
-        resolved_closed(RESIDUE_HOLDER_CAPITAL),
-        "long_b second call"
-    );
-    assert_side_reset_and_empty(&market, SideV16::Long);
     assert_finalizes_and_retires(&mut market, SideV16::Long);
     market.validate_shape().unwrap();
     long_a.validate_with_market(&market.as_view()).unwrap();
@@ -17232,7 +18514,8 @@ fn v16_legless_asset_after_two_sided_trade_out_resets_and_trades_again() {
             -signed_q(RESIDUE_OPEN_Q),
             1,
         );
-        // Rebalances from both owners leave one unowned atom on each side.
+        // Rebalances from both owners. Before #449 they left one unowned atom
+        // on each side; now each side's only leg carries its whole OI.
         owner_rebalance(&mut market, &mut short, 1_060_806);
         owner_rebalance(&mut market, &mut long, 1_467_457);
         owner_rebalance(&mut market, &mut short, 1_891_202);
@@ -17250,39 +18533,21 @@ fn v16_legless_asset_after_two_sided_trade_out_resets_and_trades_again() {
         (
             49_999_994_660_366,
             49_999_994_660_366,
-            49_999_994_660_365,
-            49_999_994_660_365
+            49_999_994_660_366,
+            49_999_994_660_366
         ),
         "(oi_eff_long, oi_eff_short, long effective_q, short effective_q)"
     );
 
     {
-        // The short buys the long's whole effective size, so both legs clear
-        // and the asset is left with no leg. The trade's own audit scan runs
-        // before the side resets, so under audit-scan it refuses the transient
-        // atoms (spec.md:953) as before, and the test stops there.
+        // The short buys the long's whole effective size, which is the whole
+        // OI of both sides: both legs clear, the asset is left with no leg and
+        // no OI, and both haircut sides reset. (Before #449 the trade left the
+        // unowned atoms behind for a moment, and the audit scan refused it.)
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut short = PortfolioV16ViewMut::new(&mut short_header);
         let mut long = PortfolioV16ViewMut::new(&mut long_header);
-        let trade_out = market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
-            &mut short,
-            &mut long,
-            TradeRequestV16 {
-                asset_index: 0,
-                size_q: signed_q(effective_q),
-                exec_price: 1,
-                fee_bps: 0,
-            }, true
-        );
-        if cfg!(feature = "audit-scan") {
-            assert_eq!(
-                trade_out.map(|_| ()),
-                Err(V16Error::InvalidConfig),
-                "audit-scan trade_out"
-            );
-            return;
-        }
-        trade_out.unwrap();
+        trade_at(&mut market, &mut short, &mut long, signed_q(effective_q), 1);
         assert_side_reset_and_empty(&market, SideV16::Long);
         assert_side_reset_and_empty(&market, SideV16::Short);
         assert_eq!(
@@ -17352,58 +18617,33 @@ fn v16_legless_asset_after_unequal_residues_resets_on_last_rebalance() {
     let asset = markets[0].engine.asset.try_to_runtime().unwrap();
     let long_effective_q = leg_effective_q(&markets, &long_header);
     let short_effective_q = leg_effective_q(&markets, &short_header);
+    // Before #449 these six rebalances left one unowned atom on the long side
+    // and two on the short side, so the two legs differed by one atom and a
+    // trade-out of the short's whole size left the long one unit that only its
+    // owner's rebalance could remove. Now both legs carry the same quantity,
+    // the whole OI of their sides.
     assert_eq!(
-        (
-            asset.oi_eff_long_q - long_effective_q,
-            asset.oi_eff_short_q - short_effective_q,
-            long_effective_q - short_effective_q
-        ),
-        (1, 2, 1),
-        "(long residue, short residue, long minus short effective_q)"
+        (long_effective_q, short_effective_q),
+        (asset.oi_eff_long_q, asset.oi_eff_short_q),
+        "(long effective_q, short effective_q) against (oi_eff_long, oi_eff_short)"
+    );
+    assert_eq!(
+        asset.oi_eff_long_q, asset.oi_eff_short_q,
+        "matched effective OI"
     );
 
-    // The short buys back its whole effective size: its side is left legless
-    // with two unowned atoms while the long keeps one unit. The audit scan
-    // refuses that one-sided state (spec.md:953) as before, so under
-    // audit-scan the test stops there.
+    // The short buys back its whole effective size. Both legs clear in that
+    // one trade, the asset is legless and both sides reset together.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let mut long = PortfolioV16ViewMut::new(&mut long_header);
-    let trade_out = market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+    trade_at(
+        &mut market,
         &mut short,
         &mut long,
-        TradeRequestV16 {
-            asset_index: 0,
-            size_q: signed_q(short_effective_q),
-            exec_price: 1,
-            fee_bps: 0,
-        }, true
+        signed_q(short_effective_q),
+        1,
     );
-    if cfg!(feature = "audit-scan") {
-        assert_eq!(
-            trade_out.map(|_| ()),
-            Err(V16Error::InvalidConfig),
-            "audit-scan trade_out"
-        );
-        return;
-    }
-    trade_out.unwrap();
-    let after = market.markets[0].engine.asset.try_to_runtime().unwrap();
-    assert_eq!(
-        (
-            after.oi_eff_short_q,
-            after.loss_weight_sum_short,
-            after.stored_pos_count_short,
-            after.oi_eff_long_q,
-            after.stored_pos_count_long
-        ),
-        (2, 0, 0, 2, 1),
-        "after trade-out (oi_eff_short, loss_weight_sum_short, stored_short, oi_eff_long, stored_long)"
-    );
-
-    // The long's last unit leaves through its owner's rebalance; the asset is
-    // then legless and both sides reset together.
-    owner_rebalance(&mut market, &mut long, 1);
     assert_side_reset_and_empty(&market, SideV16::Long);
     assert_side_reset_and_empty(&market, SideV16::Short);
     assert_eq!(
@@ -17495,8 +18735,8 @@ fn v16_legless_asset_after_recovery_forfeits_without_residue_retires() {
         Ok(true),
         "long release"
     );
-    // No residue, but the long side's A index was floored, so it still needs
-    // the reset that the last forfeit now starts.
+    // The long side's A index is below one, so it still needs the reset that
+    // the last forfeit starts.
     assert_side_reset_and_empty(&market, SideV16::Long);
     assert_finalizes_and_retires(&mut market, SideV16::Long);
     market.validate_shape().unwrap();
@@ -17506,35 +18746,28 @@ fn v16_legless_asset_after_recovery_forfeits_without_residue_retires() {
 
 #[test]
 fn v16_legless_asset_after_recovery_pair_close_retires() {
-    for (reduces, residue) in [(&[750_000u128][..], false), (&[750_000, 500_000][..], true)] {
+    // The second history left one unowned atom on the long side before #449:
+    // the pair close then left the short one unit against it, which only the
+    // short's forfeit could remove (and the audit scan refused the pair
+    // close). Both histories now pair off completely.
+    for reduces in [&[750_000u128][..], &[750_000, 500_000][..]] {
         let (mut header, mut markets, mut short_header, mut long_header) =
             rebalanced_pair_fixture(SideV16::Short, reduces, (150, 151));
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         market.force_asset_recovery_not_atomic(0, 1).unwrap();
         let mut short = PortfolioV16ViewMut::new(&mut short_header);
         let mut long = PortfolioV16ViewMut::new(&mut long_header);
-        let closed =
-            market.force_close_recovery_pair_not_atomic(&mut long, &mut short, 0, u128::MAX);
-        if residue && cfg!(feature = "audit-scan") {
-            // The pair close leaves the long side's atom with no loss weight,
-            // which the trade's audit scan refuses (spec.md:953) as before.
-            assert_eq!(
-                closed,
-                Err(V16Error::InvalidConfig),
-                "audit-scan pair close"
-            );
-            continue;
-        }
-        closed.unwrap();
-        if residue {
-            // The short keeps one unit against the long side's unowned atom;
-            // its forfeit leaves the asset legless and starts the resets.
-            assert_eq!(
-                forfeit_leg(&mut market, &mut short),
-                Ok(true),
-                "short forfeit"
-            );
-        }
+        market
+            .force_close_recovery_pair_not_atomic(&mut long, &mut short, 0, u128::MAX)
+            .unwrap();
+        assert_eq!(
+            (
+                long.header.active_bitmap[0].get(),
+                short.header.active_bitmap[0].get()
+            ),
+            (0, 0),
+            "reduces={reduces:?}: both legs are gone after the pair close"
+        );
         assert_side_reset_and_empty(&market, SideV16::Long);
         assert_finalizes_and_retires(&mut market, SideV16::Long);
         market.validate_shape().unwrap();
@@ -17702,36 +18935,44 @@ fn v16_legless_asset_with_one_barrier_side_keeps_live_oi_until_barrier_clears() 
         }
         let short_effective_q = leg_effective_q(&markets, &short_header);
         {
-            // The short buys back its whole effective size, leaving its side
-            // legless with two unowned atoms. The audit scan refuses that
-            // one-sided state (spec.md:953) as before, so under audit-scan the
-            // test stops there.
+            // The short buys back its whole effective size. Before #449 that
+            // left its side legless with two unowned atoms and the long with
+            // one unit; now both legs clear and both haircut sides reset.
             let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
             let mut short = PortfolioV16ViewMut::new(&mut short_header);
             let mut long = PortfolioV16ViewMut::new(&mut long_header);
-            let trade_out = market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+            trade_at(
+                &mut market,
                 &mut short,
                 &mut long,
-                TradeRequestV16 {
-                    asset_index: 0,
-                    size_q: signed_q(short_effective_q),
-                    exec_price: 1,
-                    fee_bps: 0,
-                }, true
+                signed_q(short_effective_q),
+                1,
             );
-            if cfg!(feature = "audit-scan") {
-                assert_eq!(
-                    trade_out.map(|_| ()),
-                    Err(V16Error::InvalidConfig),
-                    "audit-scan trade_out"
-                );
-                return;
-            }
-            trade_out.unwrap();
+            assert_side_reset_and_empty(&market, SideV16::Long);
+            assert_side_reset_and_empty(&market, SideV16::Short);
+            market.validate_shape().unwrap();
         }
-        // A bankrupt close of 10 is pending against the legless short side:
-        // its barrier, and the flat closer's deficit and close ledger, are
-        // written directly.
+        if cfg!(feature = "audit-scan") {
+            // The rest writes OI that no leg owns, which the full scan refuses
+            // (spec §5: effective OI needs loss weight).
+            return;
+        }
+        // The engine keeps its rule for a legless asset that still shows OI
+        // behind a pending loss barrier: neither side drops its OI until the
+        // barrier clears, so Live OI stays equal, and clearing the barrier
+        // starts the resets. No public history leaves OI unowned any more, so
+        // the state is written directly: one unowned atom on each side of the
+        // legless asset, both sides back in Normal mode at a haircut index,
+        // and a bankrupt close of 10 pending against the short side (its
+        // barrier, and the flat closer's deficit and close ledger).
+        let mut asset = markets[0].engine.asset.try_to_runtime().unwrap();
+        asset.oi_eff_long_q = 1;
+        asset.oi_eff_short_q = 1;
+        asset.a_long = ADL_ONE - 1;
+        asset.a_short = ADL_ONE - 1;
+        asset.mode_long = SideModeV16::Normal;
+        asset.mode_short = SideModeV16::Normal;
+        markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
         let market_id = markets[0].engine.asset.try_to_runtime().unwrap().market_id;
         let current_slot = header.current_slot.get();
         markets[0].engine.pending_domain_loss_barrier_short = V16PodU64::new(1);
@@ -17762,13 +19003,10 @@ fn v16_legless_asset_with_one_barrier_side_keeps_live_oi_until_barrier_clears() 
                 residual_remaining: 10,
             });
 
-        // The long's last unit leaves; the asset is legless, but with a barrier
-        // on one side neither side drops its atom, so Live OI stays equal.
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let short = PortfolioV16ViewMut::new(&mut short_header);
-        let mut long = PortfolioV16ViewMut::new(&mut long_header);
+        let long = PortfolioV16ViewMut::new(&mut long_header);
         let mut closer = PortfolioV16ViewMut::new(&mut closer_header);
-        owner_rebalance(&mut market, &mut long, 1);
         let asset = market.markets[0].engine.asset.try_to_runtime().unwrap();
         assert_eq!(
             (
@@ -17843,8 +19081,8 @@ fn v16_legless_asset_after_bankrupt_liquidation_of_last_leg_resets() {
             -signed_q(RESIDUE_OPEN_Q),
             1,
         );
-        // The unequal residues with the sides swapped: the short side keeps
-        // one unowned atom, the long side two.
+        // Rebalances from both owners. Before #449 they left one unowned atom
+        // on the short side and two on the long side.
         owner_rebalance(&mut market, &mut short, 1_710_514);
         owner_rebalance(&mut market, &mut long, 788_597);
         owner_rebalance(&mut market, &mut short, 1_479_425);
@@ -17869,42 +19107,53 @@ fn v16_legless_asset_after_bankrupt_liquidation_of_last_leg_resets() {
     let long_effective_q = leg_effective_q(&markets, &long_header);
     let short_effective_q = leg_effective_q(&markets, &short_header);
     assert_eq!(
-        (
-            asset.oi_eff_long_q - long_effective_q,
-            asset.oi_eff_short_q - short_effective_q,
-            short_effective_q - long_effective_q
-        ),
-        (2, 1, 1),
-        "(long residue, short residue, short minus long effective_q)"
+        (long_effective_q, short_effective_q),
+        (asset.oi_eff_long_q, asset.oi_eff_short_q),
+        "each side's only leg carries its side's whole OI"
+    );
+    assert_eq!(
+        asset.oi_eff_long_q, asset.oi_eff_short_q,
+        "matched effective OI"
     );
 
     {
-        // The long sells its whole effective size back to the short, leaving
-        // the long side legless with two unowned atoms and the short with one
-        // unit. The audit scan refuses that one-sided state (spec.md:953) as
-        // before, so under audit-scan the test stops there.
+        // The long sells all but one unit back to the short. (Before #449 the
+        // long sold its whole size and the short still kept one unit, against
+        // the long side's unowned atoms.)
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut short = PortfolioV16ViewMut::new(&mut short_header);
         let mut long = PortfolioV16ViewMut::new(&mut long_header);
-        let trade_out = market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+        trade_at(
+            &mut market,
             &mut short,
             &mut long,
-            TradeRequestV16 {
-                asset_index: 0,
-                size_q: signed_q(long_effective_q),
-                exec_price: 4,
-                fee_bps: 0,
-            }, true
+            signed_q(long_effective_q - 1),
+            4,
         );
-        if cfg!(feature = "audit-scan") {
-            assert_eq!(
-                trade_out.map(|_| ()),
-                Err(V16Error::InvalidConfig),
-                "audit-scan trade_out"
-            );
-            return;
-        }
-        trade_out.unwrap();
+        let asset = market.markets[0].engine.asset.try_to_runtime().unwrap();
+        assert_eq!(
+            (
+                asset.oi_eff_long_q,
+                leg_effective_q(market.markets, long.header),
+                asset.oi_eff_short_q,
+                leg_effective_q(market.markets, short.header)
+            ),
+            (1, 1, 1, 1),
+            "(oi_eff_long, long effective_q, oi_eff_short, short effective_q)"
+        );
+        // One unit of OI on one unit of raw basis: both sides are back at
+        // unit A.
+        assert_eq!(
+            (
+                asset.raw_basis_sum_long_q,
+                asset.a_long,
+                asset.raw_basis_sum_short_q,
+                asset.a_short
+            ),
+            (1, ADL_ONE, 1, ADL_ONE),
+            "(long raw basis, a_long, short raw basis, a_short)"
+        );
+        market.validate_shape().unwrap();
     }
     assert!(
         short_header.pnl.get() < 0 && short_header.capital.get() == 0,
@@ -17914,13 +19163,17 @@ fn v16_legless_asset_after_bankrupt_liquidation_of_last_leg_resets() {
     );
     let deficit = short_header.pnl.get().unsigned_abs();
 
-    // Liquidating the short's last unit opens its close against the legless
-    // long side, where the barrier goes; the long domain's insurance covers
-    // the deficit within the call, which clears the barrier before the leg
-    // leaves, so the asset ends legless with no barrier and both sides reset.
+    // Liquidating the short's last unit opens its close against the long
+    // side, where the barrier goes; the long domain's insurance covers the
+    // deficit within the call, which clears the barrier before the leg leaves.
+    // The liquidation takes the last effective unit from both sides. The
+    // short side empties at unit A and has nothing to reset. The long side
+    // loses its whole OI to the haircut while its leg is still attached, so it
+    // resets and the leg stays behind as a prior-reset obligation that owns
+    // nothing.
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
-    let long = PortfolioV16ViewMut::new(&mut long_header);
+    let mut long = PortfolioV16ViewMut::new(&mut long_header);
     let outcome = market
         .liquidate_account_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 0 })
         .unwrap();
@@ -17952,13 +19205,25 @@ fn v16_legless_asset_after_bankrupt_liquidation_of_last_leg_resets() {
         0,
         "barrier_long"
     );
-    assert_side_reset_and_empty(&market, SideV16::Long);
-    assert_side_reset_and_empty(&market, SideV16::Short);
+    assert_side_empty_at_unit_a(&market, SideV16::Short);
+    let asset = market.markets[0].engine.asset.try_to_runtime().unwrap();
     assert_eq!(
-        market.finalize_side_reset_not_atomic(0, SideV16::Short),
-        Ok(()),
-        "finalize Short"
+        (
+            asset.oi_eff_long_q,
+            asset.raw_basis_sum_long_q,
+            asset.loss_weight_sum_long,
+            asset.stored_pos_count_long,
+            asset.mode_long
+        ),
+        (0, 0, 0, 1, SideModeV16::ResetPending),
+        "long side after the liquidation (oi_eff, raw basis, loss_weight_sum, stored, mode)"
     );
+
+    // The long's refresh detaches its prior-reset leg, and the asset is
+    // legless with both sides reset.
+    market.full_account_refresh_not_atomic(&mut long).unwrap();
+    assert_eq!(long.header.active_bitmap[0].get(), 0, "long leg detached");
+    assert_side_reset_and_empty(&market, SideV16::Long);
     assert_finalizes_to_empty_sides(&mut market, SideV16::Long);
     market.validate_shape().unwrap();
     long.validate_with_market(&market.as_view()).unwrap();
@@ -18304,7 +19569,9 @@ fn v16_auto_crank_refresh_leaves_a_current_certificate_in_a_moving_market() {
     asset.oi_eff_long_q = 2 * POS_SCALE;
     asset.oi_eff_short_q = 2 * POS_SCALE;
     asset.loss_weight_sum_long = 2 * POS_SCALE;
+    asset.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset.loss_weight_sum_short = 2 * POS_SCALE;
+    asset.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset.stored_pos_count_long = 2;
     asset.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset);
@@ -18419,7 +19686,9 @@ fn v16_auto_crank_converges_in_a_moving_market() {
     asset0.oi_eff_long_q = 2 * POS_SCALE;
     asset0.oi_eff_short_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_long = 2 * POS_SCALE;
+    asset0.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_short = 2 * POS_SCALE;
+    asset0.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset0.stored_pos_count_long = 2;
     asset0.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -18428,7 +19697,9 @@ fn v16_auto_crank_converges_in_a_moving_market() {
     asset1.oi_eff_long_q = POS_SCALE;
     asset1.oi_eff_short_q = POS_SCALE;
     asset1.loss_weight_sum_long = POS_SCALE;
+    asset1.raw_basis_sum_long_q = POS_SCALE;
     asset1.loss_weight_sum_short = POS_SCALE;
+    asset1.raw_basis_sum_short_q = POS_SCALE;
     asset1.stored_pos_count_long = 1;
     asset1.stored_pos_count_short = 1;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);
@@ -18554,7 +19825,9 @@ fn v16_auto_crank_reaches_liquidation_in_a_persistently_moving_market() {
     asset0.oi_eff_long_q = 2 * POS_SCALE;
     asset0.oi_eff_short_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_long = 2 * POS_SCALE;
+    asset0.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_short = 2 * POS_SCALE;
+    asset0.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset0.stored_pos_count_long = 2;
     asset0.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -18563,7 +19836,9 @@ fn v16_auto_crank_reaches_liquidation_in_a_persistently_moving_market() {
     asset1.oi_eff_long_q = POS_SCALE;
     asset1.oi_eff_short_q = POS_SCALE;
     asset1.loss_weight_sum_long = POS_SCALE;
+    asset1.raw_basis_sum_long_q = POS_SCALE;
     asset1.loss_weight_sum_short = POS_SCALE;
+    asset1.raw_basis_sum_short_q = POS_SCALE;
     asset1.stored_pos_count_long = 1;
     asset1.stored_pos_count_short = 1;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);
@@ -18681,7 +19956,9 @@ fn v16_owner_can_still_exit_while_the_crank_is_stuck_in_a_moving_market() {
     asset0.oi_eff_long_q = 2 * POS_SCALE;
     asset0.oi_eff_short_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_long = 2 * POS_SCALE;
+    asset0.raw_basis_sum_long_q = 2 * POS_SCALE;
     asset0.loss_weight_sum_short = 2 * POS_SCALE;
+    asset0.raw_basis_sum_short_q = 2 * POS_SCALE;
     asset0.stored_pos_count_long = 2;
     asset0.stored_pos_count_short = 2;
     markets[0].engine.asset = AssetStateV16Account::from_runtime(&asset0);
@@ -18690,7 +19967,9 @@ fn v16_owner_can_still_exit_while_the_crank_is_stuck_in_a_moving_market() {
     asset1.oi_eff_long_q = POS_SCALE;
     asset1.oi_eff_short_q = POS_SCALE;
     asset1.loss_weight_sum_long = POS_SCALE;
+    asset1.raw_basis_sum_long_q = POS_SCALE;
     asset1.loss_weight_sum_short = POS_SCALE;
+    asset1.raw_basis_sum_short_q = POS_SCALE;
     asset1.stored_pos_count_long = 1;
     asset1.stored_pos_count_short = 1;
     markets[1].engine.asset = AssetStateV16Account::from_runtime(&asset1);

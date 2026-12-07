@@ -14,7 +14,7 @@ use crate::{
     ADL_ONE, BOUND_SCALE, CREDIT_RATE_SCALE, FUNDING_DEN, MAX_ACCOUNT_NOTIONAL, MAX_MARGIN_BPS,
     MAX_ORACLE_PRICE, MAX_POSITION_ABS_Q, MAX_PROTOCOL_FEE_ABS,
     MAX_RECOVERY_FALLBACK_DEVIATION_BPS, MAX_TRADE_SIZE_Q, MAX_VAULT_TVL, MIN_A_SIDE, POS_SCALE,
-    SOCIAL_LOSS_DEN, SOCIAL_WEIGHT_SCALE,
+    PUBLIC_B_CHUNK_ATOMS, SOCIAL_LOSS_DEN, SOCIAL_WEIGHT_SCALE,
 };
 
 pub const V16_MAX_PORTFOLIO_ASSETS_N: usize = 16;
@@ -57,6 +57,52 @@ pub struct BackingDomainFeeSplitV16 {
     pub insurance_fee: u128,
 }
 
+/// `value % BOUND_SCALE == 0`, without the u128 software modulo (`__umodti3`, ~150 CU on SBF)
+/// for values below 2^88. With value = hi * 2^64 + lo and hi < 2^24, the residue is
+/// (hi * C + lo mod BOUND_SCALE) mod BOUND_SCALE with C = 2^64 mod BOUND_SCALE = 73_709_551_616,
+/// all in u64 (C < 2^37, so hi * C < 2^61 and the sum < 2^62). Larger values keep the u128 `%`.
+/// Same answer for every value; pinned by tests/bound_num_atom_aligned.rs (`--features fuzz`).
+/// Kani keeps the plain u128 `%` (same dual-mode pattern as `loss_weight_for_basis`), so existing
+/// proofs see the arithmetic they were written against.
+#[inline(always)]
+fn bound_num_is_atom_aligned(value: u128) -> bool {
+    #[cfg(not(kani))]
+    {
+        const M: u64 = BOUND_SCALE as u64;
+        const C: u64 = ((1u128 << 64) % BOUND_SCALE) as u64;
+        if value >> 88 == 0 {
+            let hi = (value >> 64) as u64;
+            let lo = value as u64;
+            return (hi * C + lo % M) % M == 0;
+        }
+    }
+    value % BOUND_SCALE == 0
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn bound_num_is_atom_aligned_for_test(value: u128) -> bool {
+    bound_num_is_atom_aligned(value)
+}
+
+/// `a * b / denominator` when one factor equals the (non-zero) denominator: the other factor,
+/// exactly, for floor and ceil alike, and it always fits u128. `None` otherwise. Used by the u128
+/// mul-div helpers before any multiply or divide.
+#[inline(always)]
+fn mul_div_cancelled_factor(a: u128, b: u128, denominator: u128) -> Option<u128> {
+    if b == denominator {
+        Some(a)
+    } else if a == denominator {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn mul_div_cancelled_factor_for_test(a: u128, b: u128, denominator: u128) -> Option<u128> {
+    mul_div_cancelled_factor(a, b, denominator)
+}
+
 pub fn backing_domain_fee_split_for_lien_delta_num(
     lien_delta_num: u128,
     fee_bps: u16,
@@ -65,7 +111,7 @@ pub fn backing_domain_fee_split_for_lien_delta_num(
     if fee_bps as u64 > MAX_MARGIN_BPS || insurance_share_bps as u64 > MAX_MARGIN_BPS {
         return Err(V16Error::InvalidConfig);
     }
-    if lien_delta_num % BOUND_SCALE != 0 {
+    if !bound_num_is_atom_aligned(lien_delta_num) {
         return Err(V16Error::InvalidConfig);
     }
     let lien_delta_atoms = lien_delta_num / BOUND_SCALE;
@@ -145,12 +191,10 @@ fn health_cert_after_capital_debit(cert: HealthCertV16, amount: u128) -> V16Resu
     }
     Ok(HealthCertV16 {
         certified_equity: next_equity,
-        certified_liq_deficit: if next_equity < 0 {
-            next_equity.unsigned_abs()
-        } else {
-            cert.certified_maintenance_req
-                .saturating_sub(next_equity as u128)
-        },
+        certified_liq_deficit: V16Core::kernel_certified_liq_deficit(
+            next_equity,
+            cert.certified_maintenance_req,
+        ),
         ..cert
     })
 }
@@ -706,6 +750,12 @@ fn liquidation_leg_maintenance_requirement(
         .ok_or(V16Error::ArithmeticOverflow)
 }
 
+/// How far an account would still be from maintenance after a liquidation step:
+/// the certificate's maintenance requirement with the leg's old contribution
+/// replaced by its new one, against the certified equity less the fee the step
+/// charges. With negative post-step equity the distance is the whole maintenance
+/// requirement plus the shortfall below zero; otherwise what the requirement
+/// exceeds the equity by. The liquidation sizes its close with it.
 fn liquidation_projected_health_deficit_from_parts(
     certified_equity: i128,
     certified_maintenance_req: u128,
@@ -1023,6 +1073,11 @@ pub fn kani_liquidation_partial_search_hi(
     liquidation_partial_search_hi(config, old_abs_q, effective_price)
 }
 
+/// A new position of `abs_q` on `side` adds itself to that side's totals: the
+/// effective open interest and the raw basis sum rise by `abs_q`, the stored
+/// position count by one and the loss-weight sum by `loss_weight`. The other side
+/// and every other field of the asset are untouched. (The side cap is checked on
+/// the net result of both legs of a trade, by `kernel_trade_side_oi_cap_gate`.)
 fn add_open_interest_for_new_position(
     asset: &mut AssetStateV16,
     side: SideV16,
@@ -1039,6 +1094,10 @@ fn add_open_interest_for_new_position(
                 .oi_eff_long_q
                 .checked_add(abs_q)
                 .ok_or(V16Error::ArithmeticOverflow)?;
+            asset.raw_basis_sum_long_q = asset
+                .raw_basis_sum_long_q
+                .checked_add(abs_q)
+                .ok_or(V16Error::ArithmeticOverflow)?;
             asset.loss_weight_sum_long = asset
                 .loss_weight_sum_long
                 .checked_add(loss_weight)
@@ -1051,6 +1110,10 @@ fn add_open_interest_for_new_position(
                 .ok_or(V16Error::CounterOverflow)?;
             asset.oi_eff_short_q = asset
                 .oi_eff_short_q
+                .checked_add(abs_q)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            asset.raw_basis_sum_short_q = asset
+                .raw_basis_sum_short_q
                 .checked_add(abs_q)
                 .ok_or(V16Error::ArithmeticOverflow)?;
             asset.loss_weight_sum_short = asset
@@ -1093,10 +1156,16 @@ impl V16Core {
         if denominator == 0 {
             return Err(V16Error::InvalidConfig);
         }
+        // The common case is an unscaled ADL index (current_a == a_basis): no software divide.
+        if let Some(value) = mul_div_cancelled_factor(a, b, denominator) {
+            return Ok(value);
+        }
         if let Some(product) = a.checked_mul(b) {
             let quotient = product / denominator;
+            // quotient * denominator <= product, so the multiply is exact; comparing it with the
+            // product is the remainder test without a second software divide (`__umodti3`).
             return quotient
-                .checked_add(u128::from(product % denominator != 0))
+                .checked_add(u128::from(quotient.wrapping_mul(denominator) != product))
                 .ok_or(V16Error::ArithmeticOverflow);
         }
         checked_mul_div_ceil_u256(
@@ -1398,10 +1467,14 @@ impl V16Core {
     ) -> V16Result<(PortfolioLegV16, AssetStateV16)> {
         let mut leg = leg;
         let mut asset = asset;
+        let old_raw_abs = leg.basis_pos_q.unsigned_abs();
+        let new_raw_abs = new_signed.unsigned_abs();
         match leg.side {
             SideV16::Long => {
                 asset.oi_eff_long_q =
                     adjust_u128(asset.oi_eff_long_q, old_effective_abs, new_effective_abs)?;
+                asset.raw_basis_sum_long_q =
+                    adjust_u128(asset.raw_basis_sum_long_q, old_raw_abs, new_raw_abs)?;
                 if !preserve_pending_obligation_weight {
                     asset.loss_weight_sum_long =
                         adjust_u128(asset.loss_weight_sum_long, leg.loss_weight, new_weight)?;
@@ -1410,6 +1483,8 @@ impl V16Core {
             SideV16::Short => {
                 asset.oi_eff_short_q =
                     adjust_u128(asset.oi_eff_short_q, old_effective_abs, new_effective_abs)?;
+                asset.raw_basis_sum_short_q =
+                    adjust_u128(asset.raw_basis_sum_short_q, old_raw_abs, new_raw_abs)?;
                 if !preserve_pending_obligation_weight {
                     asset.loss_weight_sum_short =
                         adjust_u128(asset.loss_weight_sum_short, leg.loss_weight, new_weight)?;
@@ -1706,8 +1781,8 @@ impl V16Core {
     }
 
     /// PRODUCTION KERNEL: the attach-leg core — snapshot the side's basis
-    /// anchors, gate the a-basis range, add open interest, and construct the
-    /// new leg. Pure on (AssetStateV16, scalars); the attach glue calls
+    /// anchors, require unit A, add open interest and raw basis, and construct
+    /// the new leg. Pure on (AssetStateV16, scalars); the attach glue calls
     /// exactly this. loss_weight is caller-supplied (division-bearing).
     pub(crate) fn kernel_attach_leg(
         mut asset: AssetStateV16,
@@ -1736,7 +1811,10 @@ impl V16Core {
                 asset.epoch_short,
             ),
         };
-        if !(MIN_A_SIDE..=ADL_ONE).contains(&a_basis) {
+        // A position opens only at unit A. `raw_basis_sum` and the A index
+        // derived from it rest on every current-epoch leg sharing this basis
+        // (upstream c030aa40, percolator-prog#449).
+        if a_basis != ADL_ONE {
             return Err(V16Error::InvalidLeg);
         }
         if loss_weight == 0 {
@@ -1983,11 +2061,18 @@ impl V16Core {
         {
             return Err(V16Error::InvalidLeg);
         }
+        // The leg's raw basis leaves the side's raw basis sum (#449); the
+        // caller re-derives the side A index afterwards.
+        let raw_abs_q = leg.basis_pos_q.unsigned_abs();
         match leg.side {
             SideV16::Long => {
                 asset.oi_eff_long_q = asset
                     .oi_eff_long_q
                     .checked_sub(retained_effective_oi_q)
+                    .ok_or(V16Error::CounterUnderflow)?;
+                asset.raw_basis_sum_long_q = asset
+                    .raw_basis_sum_long_q
+                    .checked_sub(raw_abs_q)
                     .ok_or(V16Error::CounterUnderflow)?;
                 asset.pending_obligation_count_long = asset
                     .pending_obligation_count_long
@@ -1998,6 +2083,10 @@ impl V16Core {
                 asset.oi_eff_short_q = asset
                     .oi_eff_short_q
                     .checked_sub(retained_effective_oi_q)
+                    .ok_or(V16Error::CounterUnderflow)?;
+                asset.raw_basis_sum_short_q = asset
+                    .raw_basis_sum_short_q
+                    .checked_sub(raw_abs_q)
                     .ok_or(V16Error::CounterUnderflow)?;
                 asset.pending_obligation_count_short = asset
                     .pending_obligation_count_short
@@ -2065,6 +2154,700 @@ impl V16Core {
         Ok((paid, new_capital, new_c_tot, new_pnl))
     }
 
+    /// PRODUCTION KERNEL (value safety, fee charge): what a fee charge takes and
+    /// where it goes. An account whose PnL is negative pays no fee (its loss is
+    /// senior to the fee); otherwise it pays `charged = min(requested_fee,
+    /// capital)` out of capital. Capital and the group capital total `c_tot` drop
+    /// by exactly `charged` and insurance rises by exactly `charged`: the three
+    /// move together and no token value moves. Nothing changes when nothing is
+    /// charged. Pure scalar; `charge_account_fee_current_not_atomic` calls exactly
+    /// this for the arithmetic and writes the three results.
+    #[inline(always)]
+    pub(crate) fn kernel_charge_account_fee(
+        requested_fee: u128,
+        pnl: i128,
+        capital: u128,
+        c_tot: u128,
+        insurance: u128,
+    ) -> V16Result<(u128, u128, u128, u128)> {
+        if requested_fee == 0 || pnl < 0 {
+            return Ok((0, capital, c_tot, insurance));
+        }
+        let charged = requested_fee.min(capital);
+        if charged == 0 {
+            return Ok((0, capital, c_tot, insurance));
+        }
+        let new_capital = capital
+            .checked_sub(charged)
+            .ok_or(V16Error::CounterUnderflow)?;
+        let new_c_tot = c_tot
+            .checked_sub(charged)
+            .ok_or(V16Error::CounterUnderflow)?;
+        let new_insurance = insurance
+            .checked_add(charged)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((charged, new_capital, new_c_tot, new_insurance))
+    }
+
+    /// PRODUCTION KERNEL (margin, initial-margin lien need): how much source credit
+    /// an account still has to reserve to meet its initial requirement. What
+    /// already covers the requirement is the account's equity without positive
+    /// PnL (`no_positive_equity`: capital less negative PnL and fee debt, which
+    /// can be negative) plus the credit its valid liens already reserve. The
+    /// result is the shortfall, and it is zero exactly when
+    /// `no_positive_equity + existing_lien >= certified_initial_req` in the
+    /// integers: that is the statement the margin rule of a risk-increasing trade
+    /// rests on. Pure scalar; `incremental_initial_margin_source_credit_needed`
+    /// calls exactly this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_initial_margin_source_credit_needed(
+        certified_initial_req: u128,
+        no_positive_equity: i128,
+        existing_lien: u128,
+    ) -> V16Result<u128> {
+        if no_positive_equity >= 0 {
+            let covered = (no_positive_equity as u128)
+                .checked_add(existing_lien)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            return Ok(certified_initial_req.saturating_sub(covered));
+        }
+        let need_before_lien = certified_initial_req
+            .checked_add(no_positive_equity.unsigned_abs())
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok(need_before_lien.saturating_sub(existing_lien))
+    }
+
+    /// PRODUCTION KERNEL (margin, liquidation deficit): how far a certified
+    /// account is from maintenance. With negative equity the deficit is the whole
+    /// shortfall below zero; otherwise it is what the maintenance requirement
+    /// exceeds the equity by. It is zero exactly when the equity is non-negative
+    /// and covers the maintenance requirement, which is the test every
+    /// liquidation starts with. Pure scalar and total; every place that writes a
+    /// certificate calls exactly this.
+    #[inline(always)]
+    pub(crate) fn kernel_certified_liq_deficit(equity: i128, maintenance_req: u128) -> u128 {
+        if equity < 0 {
+            equity.unsigned_abs()
+        } else {
+            maintenance_req.saturating_sub(equity as u128)
+        }
+    }
+
+    /// PRODUCTION KERNEL (margin, certificate after a capital charge): the equity
+    /// and the liquidation deficit of a certificate whose account's capital fell by
+    /// `charged` and nothing else changed, as a maintenance-fee charge leaves it.
+    /// Equity is linear in capital (`kernel_haircut_equity`), so it falls by exactly
+    /// `charged`; the deficit is recomputed by `kernel_certified_liq_deficit`. Pure
+    /// scalar; `sync_account_fee_to_slot_not_atomic` calls exactly this when it keeps
+    /// a current certificate, and keeps the certificate's other fields. Fork: it calls
+    /// it twice, for the certified equity and for the liquidation equity the deficit
+    /// is read from (haircut-order fix B).
+    pub(crate) fn kernel_cert_equity_after_capital_charge(
+        certified_equity: i128,
+        maintenance_req: u128,
+        charged: u128,
+    ) -> V16Result<(i128, u128)> {
+        let charged_signed = i128::try_from(charged).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let equity = certified_equity
+            .checked_sub(charged_signed)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((
+            equity,
+            Self::kernel_certified_liq_deficit(equity, maintenance_req),
+        ))
+    }
+
+    /// PRODUCTION KERNEL (margin, incremental certificate): the requirements of a
+    /// certificate after one leg changes size. Each total is the old total less
+    /// the leg's old contribution plus its new one: the initial requirement, the
+    /// maintenance requirement and the worst-case loss (the notional). A leg
+    /// whose old contribution exceeds the total it is part of, or a total that
+    /// would not fit, is an error. Pure scalar;
+    /// `recertify_account_after_trade_delta` calls exactly this for the
+    /// arithmetic.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kernel_cert_requirements_after_leg_delta(
+        certified_initial_req: u128,
+        certified_maintenance_req: u128,
+        certified_worst_case_loss: u128,
+        old_initial: u128,
+        new_initial: u128,
+        old_maintenance: u128,
+        new_maintenance: u128,
+        old_notional: u128,
+        new_notional: u128,
+    ) -> V16Result<(u128, u128, u128)> {
+        let initial_req = certified_initial_req
+            .checked_sub(old_initial)
+            .and_then(|v| v.checked_add(new_initial))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let maintenance_req = certified_maintenance_req
+            .checked_sub(old_maintenance)
+            .and_then(|v| v.checked_add(new_maintenance))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let worst_case_loss = certified_worst_case_loss
+            .checked_sub(old_notional)
+            .and_then(|v| v.checked_add(new_notional))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((initial_req, maintenance_req, worst_case_loss))
+    }
+
+    /// PRODUCTION KERNEL (anti-wash, residual reward credit): how much
+    /// residual-reward credit a fill moves from the trader's allowance to the
+    /// counterparty. The trader can spend only what it has crystallized and not
+    /// yet spent, and at most the initial-margin principal the fill adds:
+    /// `credit = min(crystallized - spent, principal_atoms)`. The trader's spent
+    /// total and the counterparty's received total both rise by exactly `credit`,
+    /// so spent never exceeds crystallized. Nothing changes when the credit is
+    /// zero. Pure scalar; `transfer_account_residual_reward_credit` calls exactly
+    /// this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_residual_reward_credit(
+        crystallized: u128,
+        spent: u128,
+        received: u128,
+        principal_atoms: u128,
+    ) -> V16Result<(u128, u128, u128)> {
+        if principal_atoms == 0 {
+            return Ok((0, spent, received));
+        }
+        let available = crystallized
+            .checked_sub(spent)
+            .ok_or(V16Error::CounterUnderflow)?;
+        let credit = available.min(principal_atoms);
+        if credit == 0 {
+            return Ok((0, spent, received));
+        }
+        let new_spent = spent.checked_add(credit).ok_or(V16Error::CounterOverflow)?;
+        let new_received = received
+            .checked_add(credit)
+            .ok_or(V16Error::CounterOverflow)?;
+        Ok((credit, new_spent, new_received))
+    }
+
+    /// PRODUCTION KERNEL (PnL totals, increase): the group totals of positive PnL
+    /// after one account's positive PnL rises by `increase`. The exact total rises
+    /// by `increase` and the bound total (in `BOUND_SCALE` units) by
+    /// `increase_num`, which the caller forms as `increase * BOUND_SCALE`; so a
+    /// bound that covered the exact total before still covers it. Pure scalar;
+    /// `set_account_pnl_inner` calls exactly this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_pnl_totals_after_increase(
+        pnl_pos_tot: u128,
+        pnl_pos_bound_tot_num: u128,
+        increase: u128,
+        increase_num: u128,
+    ) -> V16Result<(u128, u128)> {
+        let new_pnl_pos_tot = pnl_pos_tot
+            .checked_add(increase)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let new_bound_num = pnl_pos_bound_tot_num
+            .checked_add(increase_num)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((new_pnl_pos_tot, new_bound_num))
+    }
+
+    /// PRODUCTION KERNEL (PnL totals, decrease): the bound total and the matured
+    /// total after the exact total of positive PnL has fallen to
+    /// `new_pnl_pos_tot`. The bound falls by `decrease_num` but never below
+    /// `exact_min_num`, the new exact total in `BOUND_SCALE` units (formed by the
+    /// caller), so it still covers the exact total; the matured total is capped
+    /// by the new exact total. Pure scalar and total; `set_account_pnl_inner`
+    /// calls exactly this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_pnl_bounds_after_decrease(
+        pnl_pos_bound_tot_num: u128,
+        decrease_num: u128,
+        exact_min_num: u128,
+        pnl_matured_pos_tot: u128,
+        new_pnl_pos_tot: u128,
+    ) -> (u128, u128) {
+        let next_bound_num = pnl_pos_bound_tot_num.saturating_sub(decrease_num);
+        (
+            next_bound_num.max(exact_min_num),
+            pnl_matured_pos_tot.min(new_pnl_pos_tot),
+        )
+    }
+
+    /// PRODUCTION KERNEL (PnL totals, sign count): the number of accounts with
+    /// negative PnL after one account's PnL goes from `old_pnl` to `new_pnl`: one
+    /// more when it turns negative, one fewer when it stops being negative, the
+    /// same otherwise. Pure scalar; `set_account_pnl_inner` calls exactly this.
+    #[inline(always)]
+    pub(crate) fn kernel_negative_pnl_account_count(
+        count: u64,
+        old_pnl: i128,
+        new_pnl: i128,
+    ) -> V16Result<u64> {
+        match (old_pnl < 0, new_pnl < 0) {
+            (false, true) => count.checked_add(1).ok_or(V16Error::CounterOverflow),
+            (true, false) => count.checked_sub(1).ok_or(V16Error::CounterUnderflow),
+            _ => Ok(count),
+        }
+    }
+
+    /// PRODUCTION KERNEL (bankrupt close, ledger start): the close ledger that
+    /// opens when an account's uncovered loss `gross_loss` starts to be resolved
+    /// against one loss domain. The whole loss is still to be resolved
+    /// (`residual_remaining == gross_loss`), nothing is consumed, spent or booked
+    /// yet, the ledger is active and not finalized, its id is the previous id plus
+    /// one (never zero), it is bound to the asset, its market id and the domain
+    /// side, and it must finish within the configured lifetime from the current
+    /// slot. Pure; `begin_close_progress_ledger` calls exactly this.
+    #[inline(always)]
+    pub(crate) fn kernel_begin_close_ledger(
+        previous_close_id: u64,
+        asset_index: usize,
+        market_id: u64,
+        domain_side: SideV16,
+        gross_loss: u128,
+        current_slot: u64,
+        max_close_lifetime_slots: u64,
+    ) -> V16Result<CloseProgressLedgerV16> {
+        let close_id = previous_close_id.saturating_add(1).max(1);
+        Ok(CloseProgressLedgerV16 {
+            active: true,
+            finalized: false,
+            close_id,
+            asset_index: u32::try_from(asset_index).map_err(|_| V16Error::InvalidLeg)?,
+            market_id,
+            domain_side,
+            gross_loss_at_close_start: gross_loss,
+            drift_reference_slot: current_slot,
+            max_close_slot: current_slot
+                .checked_add(max_close_lifetime_slots)
+                .ok_or(V16Error::ArithmeticOverflow)?,
+            residual_remaining: gross_loss,
+            ..CloseProgressLedgerV16::EMPTY
+        })
+    }
+
+    /// PRODUCTION KERNEL (value, junior payout pool): what the vault holds beyond
+    /// every senior claim. The senior claims are the capital total `c_tot`,
+    /// insurance, the backing providers' earnings and the recoverable
+    /// counterparty backing principal (whole atoms); the residual is the vault
+    /// less their sum, and zero when they reach the vault. A sum that does not fit
+    /// in 128 bits counts as covering the vault. Pure scalar and total; `residual`
+    /// calls exactly this, and the junior claims are paid out of its result.
+    #[inline(always)]
+    pub(crate) fn kernel_residual(
+        vault: u128,
+        c_tot: u128,
+        insurance: u128,
+        provider_earnings: u128,
+        fresh_backing_atoms: u128,
+    ) -> u128 {
+        vault.saturating_sub(
+            c_tot
+                .saturating_add(insurance)
+                .saturating_add(provider_earnings)
+                .saturating_add(fresh_backing_atoms),
+        )
+    }
+
+    /// PRODUCTION KERNEL (margin, equity without positive credit): an account's
+    /// equity counting nothing for positive PnL: capital, less negative PnL, less
+    /// the fee debt. It can be negative. `pnl` and `fee_credits` are validated as
+    /// everywhere else: neither may be `i128::MIN`, and fee credits are never
+    /// positive (they hold a debt). Pure scalar; `account_no_positive_credit_equity`
+    /// calls exactly this. The initial-margin lien rule
+    /// (`kernel_initial_margin_source_credit_needed`) and the locked-lane margin
+    /// gate measure an account against this equity.
+    #[inline(always)]
+    pub(crate) fn kernel_no_positive_credit_equity(
+        capital: u128,
+        pnl: i128,
+        fee_credits: i128,
+    ) -> V16Result<i128> {
+        validate_non_min_i128(pnl)?;
+        validate_fee_credits(fee_credits)?;
+        let capital = i128::try_from(capital).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let fee_debt =
+            i128::try_from(fee_credits.unsigned_abs()).map_err(|_| V16Error::ArithmeticOverflow)?;
+        capital
+            .checked_add(pnl.min(0))
+            .and_then(|v| v.checked_sub(fee_debt))
+            .ok_or(V16Error::ArithmeticOverflow)
+    }
+
+    /// PRODUCTION KERNEL (margin, haircut equity): an account's equity for its
+    /// health certificate. With PnL at or below zero it is the equity without
+    /// positive credit (capital, less the loss, less the fee debt). With positive
+    /// PnL the PnL itself does not count: only `positive_support`, the part of it
+    /// that its source domains can actually pay now (the caller computes it, zero
+    /// when the account has no source claims), is added to capital. The fee debt
+    /// is subtracted in both cases. Pure scalar; `account_haircut_equity` calls
+    /// exactly this after it has validated `pnl` and `fee_credits`.
+    #[inline(always)]
+    pub(crate) fn kernel_haircut_equity(
+        capital: u128,
+        pnl: i128,
+        fee_credits: i128,
+        positive_support: u128,
+    ) -> V16Result<i128> {
+        let capital = i128::try_from(capital).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let fee_debt =
+            i128::try_from(fee_credits.unsigned_abs()).map_err(|_| V16Error::ArithmeticOverflow)?;
+        if pnl <= 0 {
+            return capital
+                .checked_add(pnl)
+                .and_then(|v| v.checked_sub(fee_debt))
+                .ok_or(V16Error::ArithmeticOverflow);
+        }
+        let positive_support_i128 =
+            i128::try_from(positive_support).map_err(|_| V16Error::ArithmeticOverflow)?;
+        capital
+            .checked_add(positive_support_i128)
+            .and_then(|v| v.checked_sub(fee_debt))
+            .ok_or(V16Error::ArithmeticOverflow)
+    }
+
+    /// PRODUCTION KERNEL (K/F settlement, a gain against an outstanding loss): how
+    /// much of a new gain's face is kept and what the account's PnL becomes, once
+    /// the support the gain could draw has been applied to the old loss
+    /// (`support_consumed <= old_loss`, `remaining_loss = old_loss -
+    /// support_consumed`). The face burned is `burn_candidate`, or, when
+    /// `burn_all` (a Live gain without a source domain) or any loss still
+    /// remains, only the part of the new face above `old_loss` (fork rule: the
+    /// part that nets against the loss is the counterparty's loss realized
+    /// against a debt already owed and needs no source backing; upstream burns
+    /// the whole face here). A burn above the new face is an error. The PnL
+    /// becomes the kept face less the remaining loss. Pure scalar;
+    /// `apply_signed_kf_delta_to_pnl` calls exactly this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_gain_against_loss_after_support(
+        new_face_support: u128,
+        burn_candidate: u128,
+        burn_all: bool,
+        old_loss: u128,
+        remaining_loss: u128,
+    ) -> V16Result<(u128, i128)> {
+        let mut junior_face_burned = burn_candidate;
+        if burn_all || remaining_loss != 0 {
+            junior_face_burned = new_face_support.saturating_sub(old_loss);
+        }
+        if junior_face_burned > new_face_support {
+            return Err(V16Error::ArithmeticOverflow);
+        }
+        let retained_face = new_face_support
+            .checked_sub(junior_face_burned)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let retained_i128 =
+            i128::try_from(retained_face).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let remaining_i128 =
+            i128::try_from(remaining_loss).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let new_pnl = retained_i128
+            .checked_sub(remaining_i128)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((junior_face_burned, new_pnl))
+    }
+
+    /// PRODUCTION KERNEL (K/F settlement, a newly realized loss backed by
+    /// capital): when an account's negative PnL grows from `negative_before` to
+    /// `negative_after`, the new loss is paid out of capital that earlier losses
+    /// have not already encumbered (`capital - negative_before`), up to the new
+    /// loss. The amount paid (`backing`) leaves capital and the capital total and
+    /// is added back to PnL (the loss is realized), so it can be booked as backing
+    /// for the domain the loss is owed to. Nothing changes when nothing is paid.
+    /// Pure scalar; `reserve_new_capital_backed_loss_for_source_domain_not_atomic`
+    /// calls exactly this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_capital_backed_loss_reservation(
+        negative_before: u128,
+        negative_after: u128,
+        capital: u128,
+        c_tot: u128,
+        pnl: i128,
+    ) -> V16Result<(u128, u128, u128, i128)> {
+        let new_negative_loss = negative_after.saturating_sub(negative_before);
+        if new_negative_loss == 0 {
+            return Ok((0, capital, c_tot, pnl));
+        }
+        let capital_not_already_encumbered = capital.saturating_sub(negative_before);
+        let backing = new_negative_loss.min(capital_not_already_encumbered);
+        if backing == 0 {
+            return Ok((0, capital, c_tot, pnl));
+        }
+        let new_capital = capital
+            .checked_sub(backing)
+            .ok_or(V16Error::CounterUnderflow)?;
+        let new_c_tot = c_tot
+            .checked_sub(backing)
+            .ok_or(V16Error::CounterUnderflow)?;
+        let backing_i128 = i128::try_from(backing).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let new_pnl = pnl
+            .checked_add(backing_i128)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((backing, new_capital, new_c_tot, new_pnl))
+    }
+
+    /// PRODUCTION KERNEL (Resolved mode, how much of a late loss a domain's backing
+    /// takes): the support gap is what the domain's positive claims exceed its
+    /// available backing by. After the payout snapshot the domain takes only that
+    /// gap. Before it, a domain with live funded backing (`live_funded_bucket`: a
+    /// Fresh, unlapsed bucket holding unliened or liened principal or a provider
+    /// receivable) takes the loss in full, because that backing pays the claims;
+    /// otherwise it takes the gap plus what the provider is owed. Everything above
+    /// the result goes to the junior pool. Pure scalar;
+    /// `resolved_loss_backing_capacity_num` calls exactly this for the arithmetic.
+    #[inline(always)]
+    pub(crate) fn kernel_resolved_loss_backing_capacity(
+        positive_claim_bound_num: u128,
+        available_backing_num: u128,
+        snapshot_captured: bool,
+        live_funded_bucket: bool,
+        provider_receivable_num: u128,
+    ) -> V16Result<u128> {
+        let support_gap_num = positive_claim_bound_num.saturating_sub(available_backing_num);
+        if snapshot_captured {
+            return Ok(support_gap_num);
+        }
+        if live_funded_bucket {
+            return Ok(u128::MAX);
+        }
+        support_gap_num
+            .checked_add(provider_receivable_num)
+            .ok_or(V16Error::ArithmeticOverflow)
+    }
+
+    /// PRODUCTION KERNEL (Resolved mode, a late loss in a domain with no claim and no
+    /// creditor left): the loss refills only what the provider fronted and was not
+    /// repaid: at most the provider receivable, and at most the provider's
+    /// principal less the backing still reserved for it. Pure scalar and total;
+    /// `book_realized_kf_loss_for_source_domain_not_atomic` calls exactly this.
+    #[inline(always)]
+    pub(crate) fn kernel_terminal_provider_refill_capacity(
+        provider_receivable_num: u128,
+        provider_principal_num: u128,
+        fresh_reserved_backing_num: u128,
+    ) -> u128 {
+        provider_receivable_num
+            .min(provider_principal_num.saturating_sub(fresh_reserved_backing_num))
+    }
+
+    /// PRODUCTION KERNEL (source claims, mirror): burning `burn_num` of an
+    /// account's claim on a source domain lowers the account's claim and the
+    /// domain's bound total by the same amount, and the domain's exact total by
+    /// as much of it as it holds. No other field of the domain's record changes.
+    /// The account's claim is checked first. Pure; the claim-burn paths that
+    /// write both sides call exactly this.
+    #[inline(always)]
+    pub(crate) fn kernel_burn_account_source_claim(
+        account_claim_bound_num: u128,
+        source: SourceCreditStateV16,
+        burn_num: u128,
+    ) -> V16Result<(u128, SourceCreditStateV16)> {
+        let account_claim_bound_num = account_claim_bound_num
+            .checked_sub(burn_num)
+            .ok_or(V16Error::CounterUnderflow)?;
+        // The same arithmetic as prepare_source_positive_claim_burn_delta, which is not
+        // called here: its contract requires a burn the domain can cover, and this
+        // kernel also states the error when it cannot.
+        let mut source = source;
+        source.positive_claim_bound_num = source
+            .positive_claim_bound_num
+            .checked_sub(burn_num)
+            .ok_or(V16Error::CounterUnderflow)?;
+        source.exact_positive_claim_num = source
+            .exact_positive_claim_num
+            .checked_sub(burn_num.min(source.exact_positive_claim_num))
+            .ok_or(V16Error::CounterUnderflow)?;
+        Ok((account_claim_bound_num, source))
+    }
+
+    /// PRODUCTION KERNEL (bankruptcy residual, the size of one booking step): how many
+    /// atoms of a bankruptcy residual one step may book onto the opposite side's B
+    /// index. The step is at most the residual and at most the configured chunk. It
+    /// takes that whole chunk when booking it moves the index (`delta_b >= 1`) without
+    /// overflowing it; otherwise it takes the largest chunk the index can still absorb
+    /// (`(b_headroom + 1) * weight_sum - 1 - remainder`, in units of `1 /
+    /// SOCIAL_LOSS_DEN`), which can be zero. A side with no loss weight takes nothing.
+    /// Pure scalar; `bankruptcy_residual_single_step_capacity` calls exactly this
+    /// after reading the side's B index, weight sum and remainder.
+    #[inline(always)]
+    pub(crate) fn kernel_bankruptcy_residual_step_capacity(
+        b_now: u128,
+        weight_sum: u128,
+        rem: u128,
+        residual_remaining: u128,
+        chunk_atoms: u128,
+    ) -> V16Result<u128> {
+        if residual_remaining == 0 || weight_sum == 0 {
+            return Ok(0);
+        }
+        // the chunk is capped by the residual AND the per-call public cap
+        let candidate = residual_remaining.min(chunk_atoms);
+        if candidate != 0 {
+            if let Some(delta_b) = candidate
+                .checked_mul(SOCIAL_LOSS_DEN)
+                .and_then(|v| v.checked_add(rem))
+                .map(|v| v / weight_sum)
+            {
+                if delta_b != 0 && b_now.checked_add(delta_b).is_some() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        let headroom_plus_one = U256::from_u128(u128::MAX - b_now)
+            .checked_add(U256::ONE)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let max_scaled = headroom_plus_one
+            .checked_mul(U256::from_u128(weight_sum))
+            .and_then(|v| v.checked_sub(U256::ONE))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        if U256::from_u128(rem) > max_scaled {
+            return Ok(0);
+        }
+        let max_chunk_by_b_wide = max_scaled
+            .checked_sub(U256::from_u128(rem))
+            .and_then(|v| v.checked_div(U256::from_u128(SOCIAL_LOSS_DEN)))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let max_chunk_by_b = max_chunk_by_b_wide
+            .try_into_u128()
+            .unwrap_or(residual_remaining);
+        Ok(residual_remaining.min(max_chunk_by_b).min(chunk_atoms))
+    }
+
+    /// PRODUCTION KERNEL (B settlement, one bounded step of a leg's share of a
+    /// bankruptcy residual): the side's B index has moved from the leg's snapshot
+    /// `b_snap` to `target`; the leg owes `loss_weight` times the move, in units of
+    /// `1 / SOCIAL_LOSS_DEN` of an atom, plus its carried remainder `b_rem`. One step
+    /// settles at most `limit = min(chunk_atoms, endpoint_loss_atom_budget)` whole
+    /// atoms: it takes the largest move `delta_b` whose loss stays within `limit`,
+    /// charges `loss = (loss_weight * delta_b + b_rem) / SOCIAL_LOSS_DEN` and
+    /// carries the remainder. A step that cannot settle anything (no weight, no
+    /// budget, a remainder already above the limit, or no whole move within it)
+    /// asks for Recovery instead of looping. A target behind the snapshot is also
+    /// a Recovery case. Pure scalar; `account_b_settlement_chunk_from_leg` calls
+    /// exactly this. The divisions put a full-width check beyond Kani; the
+    /// contract is asserted wherever a Kani proof reaches this kernel, and it is a
+    /// target for the arithmetic prover.
+    #[inline(always)]
+    pub(crate) fn kernel_b_settlement_chunk(
+        b_snap: u128,
+        b_rem: u128,
+        loss_weight: u128,
+        target: u128,
+        chunk_atoms: u128,
+        endpoint_loss_atom_budget: u128,
+    ) -> V16Result<AccountBSettlementChunkV16> {
+        if target < b_snap {
+            return Err(V16Error::RecoveryRequired);
+        }
+        let b_remaining = target - b_snap;
+        if b_remaining == 0 {
+            return Ok(AccountBSettlementChunkV16 {
+                delta_b: 0,
+                loss: 0,
+                new_remainder: b_rem,
+                remaining_after: 0,
+            });
+        }
+        if loss_weight == 0 || endpoint_loss_atom_budget == 0 {
+            return Err(V16Error::RecoveryRequired);
+        }
+        // Both limits are collateral atoms. Convert that atom budget to the
+        // corresponding B-index delta exactly once through loss_weight below.
+        let limit = chunk_atoms.min(endpoint_loss_atom_budget);
+        let max_num = limit
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(SOCIAL_LOSS_DEN))
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        if b_rem > max_num {
+            return Err(V16Error::RecoveryRequired);
+        }
+        let max_delta_by_loss = (max_num - b_rem) / loss_weight;
+        let delta_b = b_remaining.min(max_delta_by_loss);
+        if delta_b == 0 {
+            return Err(V16Error::RecoveryRequired);
+        }
+        let num = loss_weight
+            .checked_mul(delta_b)
+            .and_then(|v| v.checked_add(b_rem))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let loss = num / SOCIAL_LOSS_DEN;
+        let new_remainder = num % SOCIAL_LOSS_DEN;
+        Ok(AccountBSettlementChunkV16 {
+            delta_b,
+            loss,
+            new_remainder,
+            remaining_after: b_remaining - delta_b,
+        })
+    }
+
+    /// PRODUCTION KERNEL (source liens, the account's side of a new lien): a lien of
+    /// `required_face_num` face backed by `required_backing_num` from one backing
+    /// source raises the account's liened face and its reserved effective credit,
+    /// and the liened face and backing of that source, by exactly those amounts.
+    /// The first counterparty backing of a slot starts its utilization-fee clock
+    /// at `current_slot`. Nothing else in the record changes. Pure; `create`
+    /// paths of source-credit liens call exactly this for the account record.
+    #[inline(always)]
+    pub(crate) fn kernel_account_source_lien_delta(
+        mut source: PortfolioSourceDomainV16Account,
+        backing_source: SourceCreditBackingSourceV16,
+        required_face_num: u128,
+        required_backing_num: u128,
+        effective_credit: u128,
+        current_slot: u64,
+    ) -> V16Result<PortfolioSourceDomainV16Account> {
+        let prior_counterparty_backing = source.source_lien_counterparty_backing_num.get();
+        source.source_claim_liened_num = V16PodU128::new(
+            source
+                .source_claim_liened_num
+                .get()
+                .checked_add(required_face_num)
+                .ok_or(V16Error::ArithmeticOverflow)?,
+        );
+        source.source_lien_effective_reserved = V16PodU128::new(
+            source
+                .source_lien_effective_reserved
+                .get()
+                .checked_add(effective_credit)
+                .ok_or(V16Error::ArithmeticOverflow)?,
+        );
+        match backing_source {
+            SourceCreditBackingSourceV16::Counterparty => {
+                source.source_claim_counterparty_liened_num = V16PodU128::new(
+                    source
+                        .source_claim_counterparty_liened_num
+                        .get()
+                        .checked_add(required_face_num)
+                        .ok_or(V16Error::ArithmeticOverflow)?,
+                );
+                source.source_lien_counterparty_backing_num = V16PodU128::new(
+                    source
+                        .source_lien_counterparty_backing_num
+                        .get()
+                        .checked_add(required_backing_num)
+                        .ok_or(V16Error::ArithmeticOverflow)?,
+                );
+                if prior_counterparty_backing == 0 {
+                    source.source_lien_fee_last_slot = V16PodU64::new(current_slot);
+                }
+            }
+            SourceCreditBackingSourceV16::Insurance => {
+                source.source_claim_insurance_liened_num = V16PodU128::new(
+                    source
+                        .source_claim_insurance_liened_num
+                        .get()
+                        .checked_add(required_face_num)
+                        .ok_or(V16Error::ArithmeticOverflow)?,
+                );
+                source.source_lien_insurance_backing_num = V16PodU128::new(
+                    source
+                        .source_lien_insurance_backing_num
+                        .get()
+                        .checked_add(required_backing_num)
+                        .ok_or(V16Error::ArithmeticOverflow)?,
+                );
+            }
+        }
+        Ok(source)
+    }
+
     /// PRODUCTION KERNEL (liveness rank): the B-settlement leg advance.
     /// b_snap moves FORWARD by exactly delta_b — the well-founded rank
     /// component for the B-settlement progress theorem: each successful
@@ -2093,8 +2876,10 @@ impl V16Core {
     /// PRODUCTION KERNEL: the clear-leg asset transform — decrement the
     /// side's stored-position count (and pending-obligation count for a
     /// zero-basis obligation leg), and unless the leg predates a side reset,
-    /// fold its social-loss dust and remove its OI and loss weight. Pure on
-    /// (PortfolioLegV16, AssetStateV16); the clear-leg glue calls exactly this.
+    /// fold its social-loss dust and remove its OI, raw basis and loss weight.
+    /// Pure on (PortfolioLegV16, AssetStateV16); the clear-leg glue calls
+    /// exactly this and re-derives the side A index afterwards
+    /// (`kernel_sync_side_adl_index`, #449).
     pub(crate) fn kernel_clear_leg(
         leg: PortfolioLegV16,
         mut asset: AssetStateV16,
@@ -2161,6 +2946,10 @@ impl V16Core {
                         .oi_eff_long_q
                         .checked_sub(clear_effective_oi_q)
                         .ok_or(V16Error::CounterUnderflow)?;
+                    asset.raw_basis_sum_long_q = asset
+                        .raw_basis_sum_long_q
+                        .checked_sub(raw_abs_q)
+                        .ok_or(V16Error::CounterUnderflow)?;
                     asset.loss_weight_sum_long = asset
                         .loss_weight_sum_long
                         .checked_sub(leg.loss_weight)
@@ -2186,6 +2975,10 @@ impl V16Core {
                     asset.oi_eff_short_q = asset
                         .oi_eff_short_q
                         .checked_sub(clear_effective_oi_q)
+                        .ok_or(V16Error::CounterUnderflow)?;
+                    asset.raw_basis_sum_short_q = asset
+                        .raw_basis_sum_short_q
+                        .checked_sub(raw_abs_q)
                         .ok_or(V16Error::CounterUnderflow)?;
                     asset.loss_weight_sum_short = asset
                         .loss_weight_sum_short
@@ -2254,6 +3047,7 @@ impl V16Core {
                 asset.f_long_num = 0;
                 asset.b_long_num = 0;
                 asset.loss_weight_sum_long = 0;
+                asset.raw_basis_sum_long_q = 0;
                 asset.a_long = ADL_ONE;
                 asset.epoch_long = asset
                     .epoch_long
@@ -2283,6 +3077,7 @@ impl V16Core {
                 asset.f_short_num = 0;
                 asset.b_short_num = 0;
                 asset.loss_weight_sum_short = 0;
+                asset.raw_basis_sum_short_q = 0;
                 asset.a_short = ADL_ONE;
                 asset.epoch_short = asset
                     .epoch_short
@@ -2426,6 +3221,9 @@ impl V16Core {
         if denominator == 0 {
             return Err(V16Error::InvalidConfig);
         }
+        if let Some(value) = mul_div_cancelled_factor(a, b, denominator) {
+            return Ok(value);
+        }
         if let Some(product) = a.checked_mul(b) {
             return Ok(product / denominator);
         }
@@ -2513,9 +3311,10 @@ impl V16Core {
     }
 
     /// Choose the largest retained raw basis whose conservative effective
-    /// quantity is `effective_abs_q`. This is the inverse used after a partial
-    /// reduction: `ceil(raw * current_a / a_basis) == effective` while the
-    /// account remains on the same side.
+    /// quantity is `effective_abs_q`: `ceil(raw * current_a / a_basis) ==
+    /// effective`. The position-delta plan uses it for same-side growth, which
+    /// is admitted only at unit A, where it returns `effective_abs_q` itself.
+    /// A same-side reduction uses `kernel_raw_basis_after_adl_reduction`.
     pub(crate) fn kernel_raw_basis_for_adl_effective_quantity(
         effective_abs_q: u128,
         a_basis: u128,
@@ -2532,6 +3331,170 @@ impl V16Core {
             return Err(V16Error::InvalidLeg);
         }
         Ok(raw_abs_q)
+    }
+
+    /// PRODUCTION KERNEL: the side A index implied by the side's two totals,
+    /// `floor(ADL_ONE * oi_eff / raw_basis_sum)`. Every current-epoch leg has
+    /// `a_basis == ADL_ONE`, so `raw_basis_sum * A / ADL_ONE` is the side's
+    /// exact exposure. Deriving A from the totals after every change, instead
+    /// of scaling the previous A, keeps that exposure within
+    /// `raw_basis_sum / ADL_ONE` of `oi_eff` (under a tenth of a raw unit at
+    /// `MAX_OI_SIDE_Q`) whatever the history of reductions (percolator-prog
+    /// #449; ported from upstream c030aa40).
+    ///
+    /// Upstream bounds a side's raw basis through its trade side-OI cap; this
+    /// fork checks `MAX_OI_SIDE_Q` only in the audit scan. A side whose raw
+    /// basis exceeds `ADL_ONE * oi_eff` (more than ten maximum-size legs at a
+    /// near-total haircut) is held at index 1, where its exact exposure
+    /// `raw_basis_sum / ADL_ONE` is above `oi_eff`. Porting the cap is a
+    /// follow-up.
+    ///
+    /// - No current-epoch basis: the index is unused and keeps its value, so a
+    ///   haircut side still shows `A != ADL_ONE` until it resets.
+    /// - `oi_eff == raw_basis_sum`: unit A, without a division.
+    /// - `oi_eff == 0` with basis left: the smallest valid index, 1. The side
+    ///   is exhausted and its legs own nothing.
+    ///
+    /// More effective OI than raw basis has no index (`A <= ADL_ONE`).
+    #[inline]
+    pub(crate) fn kernel_side_adl_index(
+        oi_eff_q: u128,
+        raw_basis_sum_q: u128,
+        current_a: u128,
+    ) -> V16Result<u128> {
+        if raw_basis_sum_q == 0 {
+            return Ok(current_a);
+        }
+        if oi_eff_q > raw_basis_sum_q {
+            return Err(V16Error::InvalidLeg);
+        }
+        if oi_eff_q == raw_basis_sum_q {
+            return Ok(ADL_ONE);
+        }
+        // `oi_eff < raw_basis_sum`; a checked product (an overflow needs an
+        // effective OI above 3e23 and fails closed).
+        let derived = ADL_ONE
+            .checked_mul(oi_eff_q)
+            .ok_or(V16Error::ArithmeticOverflow)?
+            / raw_basis_sum_q;
+        Ok(derived.max(1))
+    }
+
+    /// PRODUCTION KERNEL: bring one side's A index in line with its totals
+    /// after its effective OI or raw basis changed. A side that keeps
+    /// effective OI at an index below `MIN_A_SIDE` becomes DrainOnly, as after
+    /// any deep haircut. Nothing else in the asset changes.
+    pub(crate) fn kernel_sync_side_adl_index(
+        mut asset: AssetStateV16,
+        side: SideV16,
+    ) -> V16Result<AssetStateV16> {
+        match side {
+            SideV16::Long => {
+                asset.a_long = Self::kernel_side_adl_index(
+                    asset.oi_eff_long_q,
+                    asset.raw_basis_sum_long_q,
+                    asset.a_long,
+                )?;
+                if asset.oi_eff_long_q != 0
+                    && asset.a_long < MIN_A_SIDE
+                    && asset.mode_long == SideModeV16::Normal
+                {
+                    asset.mode_long = SideModeV16::DrainOnly;
+                }
+            }
+            SideV16::Short => {
+                asset.a_short = Self::kernel_side_adl_index(
+                    asset.oi_eff_short_q,
+                    asset.raw_basis_sum_short_q,
+                    asset.a_short,
+                )?;
+                if asset.oi_eff_short_q != 0
+                    && asset.a_short < MIN_A_SIDE
+                    && asset.mode_short == SideModeV16::Normal
+                {
+                    asset.mode_short = SideModeV16::DrainOnly;
+                }
+            }
+        }
+        Ok(asset)
+    }
+
+    /// PRODUCTION KERNEL: the raw basis a leg keeps after a same-side
+    /// reduction of its effective quantity from `effective_abs_q` to
+    /// `next_effective_abs_q`, on a side with `oi_eff_q` effective OI and
+    /// `raw_basis_sum_q` raw basis (this leg's `raw_abs_q` included).
+    ///
+    /// The reduction takes `d = effective - next_effective` out of the side's
+    /// effective OI and the A index is then re-derived from the new totals
+    /// (`kernel_side_adl_index`), so the raw basis chosen here decides how the
+    /// rounding is shared with the side's other legs. Writing a leg's share
+    /// of the side as `raw * oi_eff / raw_basis_sum`, the result is the
+    /// largest raw basis for which
+    ///
+    /// - the leg's share falls by at least `d`, so the rounding is taken from
+    ///   the reducing leg and no other leg's share falls, and
+    /// - the leg's new share is at most `next_effective`, so its effective
+    ///   quantity does not end above the quantity it asked for,
+    ///
+    /// but never less than one unit (the leg stays open) and never less than
+    /// the side needs to carry its remaining effective OI (`A <= ADL_ONE`).
+    /// At unit A all of these coincide with `next_effective`.
+    ///
+    /// The earlier rule kept the largest raw basis whose own ceiling equalled
+    /// the target at the unchanged A. A leg could then give up less exposure
+    /// than the effective OI it removed, and the difference compounded across
+    /// reductions (percolator-prog #449).
+    pub(crate) fn kernel_raw_basis_after_adl_reduction(
+        raw_abs_q: u128,
+        effective_abs_q: u128,
+        next_effective_abs_q: u128,
+        oi_eff_q: u128,
+        raw_basis_sum_q: u128,
+    ) -> V16Result<u128> {
+        if next_effective_abs_q == 0
+            || next_effective_abs_q >= effective_abs_q
+            || effective_abs_q > oi_eff_q
+            || effective_abs_q > raw_abs_q
+            || oi_eff_q > raw_basis_sum_q
+            || raw_abs_q > raw_basis_sum_q
+        {
+            return Err(V16Error::InvalidLeg);
+        }
+        if oi_eff_q == raw_basis_sum_q {
+            // Unit A: every leg's raw basis is its effective quantity.
+            if effective_abs_q != raw_abs_q {
+                return Err(V16Error::InvalidLeg);
+            }
+            return Ok(next_effective_abs_q);
+        }
+        let reduce_q = effective_abs_q - next_effective_abs_q;
+        let oi_after = oi_eff_q - reduce_q;
+        let other_raw = raw_basis_sum_q - raw_abs_q;
+        // Every operand is at most `raw_basis_sum`; the products are checked
+        // and fail closed on overflow.
+        //
+        // Share falls by at least `reduce_q`: give up ceil(reduce * R / OI).
+        let given_up_num = reduce_q
+            .checked_mul(raw_basis_sum_q)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let raw_given_up = given_up_num / oi_eff_q + u128::from(given_up_num % oi_eff_q != 0);
+        let by_share = raw_abs_q.saturating_sub(raw_given_up);
+        // New share at most `next_effective`:
+        // raw * oi_after <= next_effective * (other_raw + raw).
+        let by_target = if oi_after > next_effective_abs_q {
+            next_effective_abs_q
+                .checked_mul(other_raw)
+                .ok_or(V16Error::ArithmeticOverflow)?
+                / (oi_after - next_effective_abs_q)
+        } else {
+            raw_abs_q
+        };
+        let side_floor = oi_after.saturating_sub(other_raw);
+        let next_raw = by_share.min(by_target).max(side_floor).max(1);
+        if next_raw >= raw_abs_q {
+            return Err(V16Error::InvalidLeg);
+        }
+        Ok(next_raw)
     }
 
     /// Applies the uncovered tail of a loss after source support has already
@@ -2798,7 +3761,7 @@ impl V16Core {
                 && bucket_valid_liened_num >= counterparty_backing_num
                 && source_valid_liened_backing_num >= counterparty_backing_num);
         let insurance_releasable = insurance_backing_num == 0
-            || (insurance_backing_num % BOUND_SCALE == 0
+            || (bound_num_is_atom_aligned(insurance_backing_num)
                 && reservation_valid_liened_insurance_num >= insurance_backing_num
                 && source_valid_liened_insurance_num >= insurance_backing_num);
         if counterparty_releasable && insurance_releasable {
@@ -3217,7 +4180,7 @@ impl V16Core {
         if face == 0 && backing_num == 0 {
             return Ok((source, 0));
         }
-        if face == 0 || backing_num == 0 || backing_num % BOUND_SCALE != 0 {
+        if face == 0 || backing_num == 0 || !bound_num_is_atom_aligned(backing_num) {
             return Err(V16Error::InvalidLeg);
         }
         let effective = backing_num / BOUND_SCALE;
@@ -3264,7 +4227,7 @@ impl V16Core {
         backing_reserved_num: u128,
         face_burn_num: u128,
     ) -> V16Result<u128> {
-        if face_burn_num > face_locked_num || backing_reserved_num % BOUND_SCALE != 0 {
+        if face_burn_num > face_locked_num || !bound_num_is_atom_aligned(backing_reserved_num) {
             return Err(V16Error::InvalidLeg);
         }
         let effective_reserved = backing_reserved_num / BOUND_SCALE;
@@ -3379,7 +4342,7 @@ impl V16Core {
         if bound_num == 0 {
             return Ok(());
         }
-        if bound_num % BOUND_SCALE != 0 {
+        if !bound_num_is_atom_aligned(bound_num) {
             return Err(V16Error::InvalidConfig);
         }
         Ok(())
@@ -3421,6 +4384,55 @@ impl V16Core {
         }
     }
 
+    /// PRODUCTION KERNEL (accrual, the oracle bound of one segment): an equity-active
+    /// accrual segment of `segment_dt` slots may move the effective price from
+    /// `old_price` to `new_price` only if `|new_price - old_price| * MAX_MARGIN_BPS <=
+    /// max_price_move_bps_per_slot * segment_dt * old_price`; a larger move requires
+    /// Recovery, whatever price the oracle reports. Pure; the single-segment accrual
+    /// (`accrue_asset_to_not_atomic`) calls exactly this.
+    #[inline(always)]
+    pub(crate) fn kernel_accrual_price_move_within_cap(
+        old_price: u64,
+        new_price: u64,
+        max_price_move_bps_per_slot: u64,
+        segment_dt: u64,
+    ) -> V16Result<()> {
+        let price_diff = new_price.abs_diff(old_price) as u128;
+        let lhs = price_diff
+            .checked_mul(MAX_MARGIN_BPS as u128)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        let rhs = (max_price_move_bps_per_slot as u128)
+            .checked_mul(segment_dt as u128)
+            .and_then(|v| v.checked_mul(old_price as u128))
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        if lhs > rhs {
+            return Err(V16Error::RecoveryRequired);
+        }
+        Ok(())
+    }
+
+    /// PRODUCTION KERNEL (accrual, the funding of one segment): the per-unit funding
+    /// transfer `funding_rate_e9 * segment_dt * effective_price`, in units of
+    /// `1 / FUNDING_DEN` price units, or 0 when funding is not active in the segment.
+    /// Pure; the single-segment accrual calls it with the segment's length and the path
+    /// accrual with 1 per step (where `rate * 1` cannot overflow, so the result and the
+    /// error are those of `rate * price`).
+    #[inline(always)]
+    pub(crate) fn kernel_accrual_funding_num(
+        funding_rate_e9: i128,
+        segment_dt: u64,
+        effective_price: u64,
+        funding_active: bool,
+    ) -> V16Result<i128> {
+        if !funding_active {
+            return Ok(0);
+        }
+        funding_rate_e9
+            .checked_mul(segment_dt as i128)
+            .and_then(|v| v.checked_mul(effective_price as i128))
+            .ok_or(V16Error::ArithmeticOverflow)
+    }
+
     #[inline]
     fn liquidation_progress_from_scores(before: RiskScoreV16, after: RiskScoreV16) -> bool {
         after.strictly_reduces_from(before)
@@ -3445,6 +4457,54 @@ impl V16Core {
             .ok_or(V16Error::ArithmeticOverflow)
     }
 
+    /// PRODUCTION KERNEL: provider protection of a source domain, BOUND_SCALE-scaled: the
+    /// provider principal that is still the provider's own.
+    ///
+    /// Claims on a domain are paid from its fresh reserved backing, and the part of that
+    /// backing its losers paid in (`reserved - principal`) goes first. The provider is
+    /// therefore exposed to the exact claims beyond that part, and to principal that was
+    /// consumed and has not been repaid (`principal > reserved`). Both cases are
+    /// `min(principal, reserved - exact claims)`, floored at 0.
+    ///
+    /// Upstream (e18a3b98) states the postcondition as a `kani::ensures` contract behind its
+    /// `contracts` feature, which this fork does not have: out <= principal, out <= reserved -
+    /// claims (0 when the claims exceed the backing), and out is one of the two. It is asserted
+    /// over all u128 inputs by `proof_v16_provider_protection_kernel_laws`.
+    fn kernel_provider_protection_num(
+        provider_principal_num: u128,
+        fresh_reserved_backing_num: u128,
+        exact_positive_claim_num: u128,
+    ) -> u128 {
+        provider_principal_num
+            .min(fresh_reserved_backing_num.saturating_sub(exact_positive_claim_num))
+    }
+
+    /// PRODUCTION KERNEL: the provider-protection floor after observing a state whose
+    /// protection is `protection_num`. An observation never raises the floor, and lowers it
+    /// exactly to a protection below it. (Upstream's `kani::ensures` contract, out <= both
+    /// and equal to one of them, is asserted by
+    /// `proof_v16_provider_protection_floor_is_a_running_minimum`.)
+    fn kernel_provider_protection_floor_observe(floor_num: u128, protection_num: u128) -> u128 {
+        floor_num.min(protection_num)
+    }
+
+    /// PRODUCTION KERNEL: the provider-protection floor after the provider deposited
+    /// (`add`) or withdrew `amount_num` of principal. The floor moves with the principal,
+    /// so neither is recorded as a gain or a loss; a withdrawal beyond the floor leaves 0.
+    /// (Upstream's `kani::ensures` contract is asserted over all u128 inputs by
+    /// `proof_v16_provider_protection_floor_shift_contract`.)
+    fn kernel_provider_protection_floor_shift(
+        floor_num: u128,
+        amount_num: u128,
+        add: bool,
+    ) -> u128 {
+        if add {
+            floor_num.saturating_add(amount_num)
+        } else {
+            floor_num.saturating_sub(amount_num)
+        }
+    }
+
     fn expected_source_credit_rate_num_for_state(state: SourceCreditStateV16) -> V16Result<u128> {
         Self::validate_source_credit_state_shape_static(state)?;
         if state.positive_claim_bound_num == 0 {
@@ -3454,12 +4514,40 @@ impl V16Core {
         if available == 0 {
             return Ok(0);
         }
-        let rate = U256::from_u128(available)
-            .checked_mul(U256::from_u128(CREDIT_RATE_SCALE))
-            .and_then(|v| v.checked_div(U256::from_u128(state.positive_claim_bound_num)))
-            .and_then(|v| v.try_into_u128())
-            .ok_or(V16Error::ArithmeticOverflow)?;
+        Self::source_credit_rate_num(available, state.positive_claim_bound_num)
+    }
+
+    /// min(floor(available * CREDIT_RATE_SCALE / positive_claim_bound_num), CREDIT_RATE_SCALE),
+    /// with positive_claim_bound_num != 0 (checked by the caller). The U256 multiply + divide
+    /// costs ~1.8k CU on SBF; when the product fits u128, `mul_div_floor_u128_or_wide` computes
+    /// the same quotient natively and otherwise runs the same U256 code with the same error.
+    /// Kani keeps the U256 code (dual-mode, like wide_math); tests/source_credit_rate_u128.rs
+    /// pins the two together.
+    #[inline]
+    fn source_credit_rate_num(available: u128, positive_claim_bound_num: u128) -> V16Result<u128> {
+        #[cfg(not(kani))]
+        let rate = Self::mul_div_floor_u128_or_wide(
+            available,
+            CREDIT_RATE_SCALE,
+            positive_claim_bound_num,
+        )?;
+        #[cfg(kani)]
+        let rate = Self::source_credit_rate_num_wide(available, positive_claim_bound_num)?;
         Ok(core::cmp::min(rate, CREDIT_RATE_SCALE))
+    }
+
+    /// The original U256 computation (before the cap): the Kani path above and the
+    /// differential-test reference.
+    #[cfg(any(kani, feature = "fuzz"))]
+    fn source_credit_rate_num_wide(
+        available: u128,
+        positive_claim_bound_num: u128,
+    ) -> V16Result<u128> {
+        U256::from_u128(available)
+            .checked_mul(U256::from_u128(CREDIT_RATE_SCALE))
+            .and_then(|v| v.checked_div(U256::from_u128(positive_claim_bound_num)))
+            .and_then(|v| v.try_into_u128())
+            .ok_or(V16Error::ArithmeticOverflow)
     }
 
     fn validate_source_credit_state_shape_static(state: SourceCreditStateV16) -> V16Result<()> {
@@ -4122,6 +5210,34 @@ impl V16Core {
             .min(Self::available_backing_num_for_source_credit_state(state)? / BOUND_SCALE))
     }
 
+    /// Haircut-order fix B (docs/fixes/haircut-order-B.md): the support a claim of `claim_num`
+    /// reaches once the losers whose K/F loss is still IN FLIGHT have settled and paid.
+    /// `pending_num` is the domain's `kf_pending_credit` (claims credited to winners minus loss
+    /// realized by losers, clamped to `[0, claims]`). The rate is the R1 netting rate with only
+    /// the in-flight term, `min(1, max(stored, (available + pending) / claims))`, and the result
+    /// is capped by `available + pending`. It is never below
+    /// `source_credit_state_realizable_support_for_claim_num` (rate >= stored, cap >= available),
+    /// and with `pending_num == 0` it is exactly that value. Read only for the LIQUIDATION
+    /// trigger and sizing: it never backs a withdrawal, initial margin or a payout.
+    fn source_credit_state_in_flight_support_for_claim_num(
+        state: SourceCreditStateV16,
+        claim_num: u128,
+        pending_num: u128,
+    ) -> V16Result<u128> {
+        if claim_num == 0 || state.positive_claim_bound_num == 0 {
+            return Ok(0);
+        }
+        if pending_num == 0 {
+            return Self::source_credit_state_realizable_support_for_claim_num(state, claim_num);
+        }
+        let rate_num = Self::source_credit_netting_rate(state, 0, 0, pending_num)?;
+        let credited_num = Self::mul_div_floor_u128_or_wide(claim_num, rate_num, CREDIT_RATE_SCALE)?;
+        let cap_num = Self::available_backing_num_for_source_credit_state(state)?
+            .checked_add(pending_num)
+            .ok_or(V16Error::ArithmeticOverflow)?;
+        Ok((credited_num / BOUND_SCALE).min(cap_num / BOUND_SCALE))
+    }
+
     /// `source_credit_state_realizable_support_for_claim_num` evaluated at `rate_num` instead of
     /// the state's stored rate. The available-backing cap is the state's own, so an overriding
     /// rate can never extract more support than the domain actually holds.
@@ -4217,11 +5333,9 @@ impl V16Core {
         if denominator == 0 || available >= denominator {
             return Ok(CREDIT_RATE_SCALE);
         }
-        let rate = U256::from_u128(available)
-            .checked_mul(U256::from_u128(CREDIT_RATE_SCALE))
-            .and_then(|v| v.checked_div(U256::from_u128(denominator)))
-            .and_then(|v| v.try_into_u128())
-            .ok_or(V16Error::ArithmeticOverflow)?;
+        // denominator != 0 and available < denominator, so the rate is below CREDIT_RATE_SCALE
+        // and the helper's cap does not change it.
+        let rate = Self::source_credit_rate_num(available, denominator)?;
         Ok(core::cmp::min(
             CREDIT_RATE_SCALE,
             core::cmp::max(state.credit_rate_num, rate),
@@ -4392,6 +5506,27 @@ pub fn kani_validate_positive_pnl_source_attribution(
     V16Core::validate_positive_pnl_source_attribution(pnl, source_claim_sum_num)
 }
 
+/// Test hooks for tests/source_credit_rate_u128.rs (`--features fuzz`): the production rate
+/// (u128 path) and the original U256 computation, both capped at CREDIT_RATE_SCALE. Only for
+/// positive_claim_bound_num != 0 (the caller returns early at 0; there the two report different
+/// errors, InvalidConfig vs ArithmeticOverflow, and neither is reachable).
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn source_credit_rate_num_for_test(
+    available: u128,
+    positive_claim_bound_num: u128,
+) -> V16Result<u128> {
+    V16Core::source_credit_rate_num(available, positive_claim_bound_num)
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn source_credit_rate_num_wide_reference_for_test(
+    available: u128,
+    positive_claim_bound_num: u128,
+) -> V16Result<u128> {
+    let rate = V16Core::source_credit_rate_num_wide(available, positive_claim_bound_num)?;
+    Ok(core::cmp::min(rate, CREDIT_RATE_SCALE))
+}
+
 #[cfg(kani)]
 pub fn kani_expected_source_credit_rate_num_for_state(
     state: SourceCreditStateV16,
@@ -4404,6 +5539,30 @@ pub fn kani_available_backing_num_for_source_credit_state(
     state: SourceCreditStateV16,
 ) -> V16Result<u128> {
     V16Core::available_backing_num_for_source_credit_state(state)
+}
+
+// upstream e18a3b98: provider-protection floor kernels.
+#[cfg(kani)]
+pub fn kani_provider_protection_num(
+    provider_principal_num: u128,
+    fresh_reserved_backing_num: u128,
+    exact_positive_claim_num: u128,
+) -> u128 {
+    V16Core::kernel_provider_protection_num(
+        provider_principal_num,
+        fresh_reserved_backing_num,
+        exact_positive_claim_num,
+    )
+}
+
+#[cfg(kani)]
+pub fn kani_provider_protection_floor_observe(floor_num: u128, protection_num: u128) -> u128 {
+    V16Core::kernel_provider_protection_floor_observe(floor_num, protection_num)
+}
+
+#[cfg(kani)]
+pub fn kani_provider_protection_floor_shift(floor_num: u128, amount_num: u128, add: bool) -> u128 {
+    V16Core::kernel_provider_protection_floor_shift(floor_num, amount_num, add)
 }
 
 /// REALIZABILITY — the no-DoS auto-crank dispatch-seam invariant.
@@ -4848,6 +6007,16 @@ pub fn kani_source_credit_state_realizable_support_for_face(
     V16Core::source_credit_state_realizable_support_for_face(state, face_claim)
 }
 
+/// Haircut-order fix B: the liquidation-only in-flight support kernel.
+#[cfg(kani)]
+pub fn kani_source_credit_state_in_flight_support_for_claim_num(
+    state: SourceCreditStateV16,
+    claim_num: u128,
+    pending_num: u128,
+) -> V16Result<u128> {
+    V16Core::source_credit_state_in_flight_support_for_claim_num(state, claim_num, pending_num)
+}
+
 #[cfg(any(kani, feature = "fuzz"))]
 pub fn kani_source_credit_state_realizable_support_for_claim_num(
     state: SourceCreditStateV16,
@@ -5108,7 +6277,6 @@ pub struct V16Config {
     pub max_bankrupt_close_chunks: u64,
     pub max_bankrupt_close_lifetime_slots: u64,
     pub asset_activation_cooldown_slots: u64,
-    pub public_b_chunk_atoms: u128,
     pub max_recovery_fallback_deviation_bps: u64,
     pub backing_fee_base_rate_e9_per_slot: u64,
     pub backing_fee_kink_util_bps: u64,
@@ -5189,7 +6357,6 @@ impl V16Config {
             max_bankrupt_close_chunks: 1,
             max_bankrupt_close_lifetime_slots: 1,
             asset_activation_cooldown_slots: 1,
-            public_b_chunk_atoms: MAX_VAULT_TVL,
             max_recovery_fallback_deviation_bps: MAX_RECOVERY_FALLBACK_DEVIATION_BPS,
             backing_fee_base_rate_e9_per_slot: 0,
             backing_fee_kink_util_bps: 8_000,
@@ -5661,7 +6828,6 @@ impl V16Config {
             || self.max_bankrupt_close_chunks == 0
             || self.max_bankrupt_close_lifetime_slots == 0
             || self.asset_activation_cooldown_slots == 0
-            || self.public_b_chunk_atoms == 0
             || self.max_recovery_fallback_deviation_bps > MAX_RECOVERY_FALLBACK_DEVIATION_BPS
             || self.backing_fee_kink_util_bps == 0
             || self.backing_fee_kink_util_bps >= MAX_BACKING_FEE_UTIL_BPS
@@ -5799,6 +6965,12 @@ pub struct AssetStateV16 {
     pub b_epoch_start_short_num: u128,
     pub oi_eff_long_q: u128,
     pub oi_eff_short_q: u128,
+    /// Sum of `abs(basis_pos_q)` over the side's current-epoch legs. Every
+    /// such leg has `a_basis == ADL_ONE`, so the side's exact exposure is
+    /// `raw_basis_sum * A / ADL_ONE`, and `A` is derived from
+    /// `oi_eff / raw_basis_sum` (`kernel_side_adl_index`, #449).
+    pub raw_basis_sum_long_q: u128,
+    pub raw_basis_sum_short_q: u128,
     pub stored_pos_count_long: u64,
     pub stored_pos_count_short: u64,
     pub stale_account_count_long: u64,
@@ -5868,6 +7040,8 @@ impl Default for AssetStateV16 {
             b_epoch_start_short_num: 0,
             oi_eff_long_q: 0,
             oi_eff_short_q: 0,
+            raw_basis_sum_long_q: 0,
+            raw_basis_sum_short_q: 0,
             stored_pos_count_long: 0,
             stored_pos_count_short: 0,
             stale_account_count_long: 0,
@@ -6117,10 +7291,23 @@ pub struct MarketGroupV16View<'a, T> {
 pub struct MarketGroupV16ViewMut<'a, T> {
     pub header: &'a mut MarketGroupV16HeaderAccount,
     pub markets: &'a mut [Market<T>],
+    /// The source domains whose provider-protection floor this view has brought up to date
+    /// and that still have a floor above zero: the view records nothing more for them (see
+    /// `EngineAssetSlotV16Account::provider_protection_floor_long_num`). Not stored, so two
+    /// histories that differ only in how their calls are split over views leave the same
+    /// bytes unless a provider's protection was lower between two of the views.
+    ///
+    /// One entry per asset, filled from the front: the asset index plus one in the low
+    /// fourteen bits (zero is an empty entry) and one bit per side above them. The view lives
+    /// in the stack frame of whoever opened it, so this is two bytes an asset.
+    protection_observed: [u16; PROVIDER_PROTECTION_OBSERVED_ASSET_CAP],
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<MarketGroupV16ViewMut<'static, u8>>() == 24, "the S10 budget is a threaded &mut u8, never view state (SBF frame budget)");
+// header + markets (24 B) + the provider-protection observed set (upstream e18a3b98, 2 B per
+// asset for PROVIDER_PROTECTION_OBSERVED_ASSET_CAP assets). Nothing else: the S10 budget is a
+// threaded &mut u8, never view state (SBF frame budget).
+const _: () = assert!(core::mem::size_of::<MarketGroupV16ViewMut<'static, u8>>() == 24 + 2 * PROVIDER_PROTECTION_OBSERVED_ASSET_CAP, "the view is header + markets + the protection observed set; the S10 budget is a threaded &mut u8, never view state (SBF frame budget)");
 
 /// Moves the refresh crank may fire per instruction (+33k CU each).
 pub const S10_MAX_MOVES_PER_INSTRUCTION: u8 = 2;
@@ -6162,6 +7349,29 @@ pub fn adjust_slot_provider_principal(
     Ok(())
 }
 
+/// How many assets with a provider-protection floor one mutable view can change and still
+/// record each of their domains exactly once.
+///
+/// A transition that settles a portfolio changes source credit only in the assets of that
+/// portfolio's legs and of the domains its source roster names, and admission keeps the two
+/// together within `PORTFOLIO_SOURCE_DOMAIN_CAP` domains (a leg's favorable domain has a
+/// roster place reserved, and the domain its losses are paid into is the other side of the
+/// same asset). No public transition settles more than two portfolios, so twice the roster
+/// capacity covers every one of them. The terminal slab scan passes more assets under one
+/// view, and changes them only by expiring a lapsed bucket, after which the domain has no
+/// fresh backing and its protection is zero in the middle of the step as at its end.
+///
+/// Beyond the cap, and for an asset index above `PROVIDER_PROTECTION_OBSERVED_MAX_ASSET_INDEX`,
+/// a view forgets the domain: a later change of that view to it is observed again, which can
+/// only lower the floor.
+pub const PROVIDER_PROTECTION_OBSERVED_ASSET_CAP: usize = 2 * PORTFOLIO_SOURCE_DOMAIN_CAP;
+/// The largest asset index whose domains a mutable view can remember.
+pub const PROVIDER_PROTECTION_OBSERVED_MAX_ASSET_INDEX: usize =
+    PROVIDER_PROTECTION_OBSERVED_ASSET_MASK as usize - 1;
+const PROVIDER_PROTECTION_OBSERVED_ASSET_MASK: u16 = (1 << 14) - 1;
+const PROVIDER_PROTECTION_OBSERVED_LONG: u16 = 1 << 14;
+const PROVIDER_PROTECTION_OBSERVED_SHORT: u16 = 1 << 15;
+
 impl<'a, T> MarketGroupV16View<'a, T> {
     pub fn new(header: &'a MarketGroupV16HeaderAccount, markets: &'a [Market<T>]) -> Self {
         Self { header, markets }
@@ -6170,7 +7380,11 @@ impl<'a, T> MarketGroupV16View<'a, T> {
 
 impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     pub fn new(header: &'a mut MarketGroupV16HeaderAccount, markets: &'a mut [Market<T>]) -> Self {
-        Self { header, markets }
+        Self {
+            header,
+            markets,
+            protection_observed: [0; PROVIDER_PROTECTION_OBSERVED_ASSET_CAP],
+        }
     }
 
     pub fn as_view(&self) -> MarketGroupV16View<'_, T> {
@@ -6312,49 +7526,103 @@ impl<'a> PortfolioV16ViewMut<'a> {
     }
 
     fn compact_source_domains(&mut self) {
-        let mut write = 0usize;
-        let mut read = 0usize;
-        let mut ordered = true;
-        let mut previous_domain = None;
-        while read < PORTFOLIO_SOURCE_DOMAIN_CAP {
-            let source = self.header.source_domains[read];
-            if source.is_occupied() {
-                let domain = source.domain.get();
-                if previous_domain.is_some_and(|previous| previous > domain) {
-                    ordered = false;
-                }
-                previous_domain = Some(domain);
-                if write != read {
-                    self.header.source_domains[write] = source;
-                    self.header.source_domains[read] = PortfolioSourceDomainV16Account::default();
-                }
-                write += 1;
-            }
-            read += 1;
+        // Already compact (occupied prefix in ascending domain order, all-zero tail): the
+        // compaction below would only write values equal to the ones already there, so skip it.
+        // Kani verifies the full compaction unchanged; the skip is a CU saving only.
+        #[cfg(not(kani))]
+        if source_domain_table_already_compact(&self.header.source_domains) {
+            return;
         }
-        let occupied = write;
-        while write < PORTFOLIO_SOURCE_DOMAIN_CAP {
-            self.header.source_domains[write] = PortfolioSourceDomainV16Account::default();
+        compact_source_domain_table(&mut self.header.source_domains);
+    }
+}
+
+/// The source-domain compaction (moved verbatim from `PortfolioV16ViewMut::compact_source_domains`):
+/// occupied slots to a prefix, defaults after them, then ascending domain order (upstream c0dec8ce).
+fn compact_source_domain_table(
+    domains: &mut [PortfolioSourceDomainV16Account; PORTFOLIO_SOURCE_DOMAIN_CAP],
+) {
+    let mut write = 0usize;
+    let mut read = 0usize;
+    let mut ordered = true;
+    let mut previous_domain = None;
+    while read < PORTFOLIO_SOURCE_DOMAIN_CAP {
+        let source = domains[read];
+        if source.is_occupied() {
+            let domain = source.domain.get();
+            if previous_domain.is_some_and(|previous| previous > domain) {
+                ordered = false;
+            }
+            previous_domain = Some(domain);
+            if write != read {
+                domains[write] = source;
+                domains[read] = PortfolioSourceDomainV16Account::default();
+            }
             write += 1;
         }
-        // upstream c0dec8ce: canonical allocation order (ascending domain index) so
-        // bounded one-domain-per-call continuations see one layout.
-        if !ordered {
-            let mut index = 1usize;
-            while index < occupied {
-                let source = self.header.source_domains[index];
-                let mut insert = index;
-                while insert != 0
-                    && self.header.source_domains[insert - 1].domain.get() > source.domain.get()
-                {
-                    self.header.source_domains[insert] = self.header.source_domains[insert - 1];
-                    insert -= 1;
-                }
-                self.header.source_domains[insert] = source;
-                index += 1;
+        read += 1;
+    }
+    let occupied = write;
+    while write < PORTFOLIO_SOURCE_DOMAIN_CAP {
+        domains[write] = PortfolioSourceDomainV16Account::default();
+        write += 1;
+    }
+    // upstream c0dec8ce: canonical allocation order (ascending domain index) so
+    // bounded one-domain-per-call continuations see one layout.
+    if !ordered {
+        let mut index = 1usize;
+        while index < occupied {
+            let source = domains[index];
+            let mut insert = index;
+            while insert != 0 && domains[insert - 1].domain.get() > source.domain.get() {
+                domains[insert] = domains[insert - 1];
+                insert -= 1;
             }
+            domains[insert] = source;
+            index += 1;
         }
     }
+}
+
+/// True when `compact_source_domain_table` would leave every byte unchanged: the occupied slots
+/// form a prefix with no descending domain pair, and every slot after them is all-zero bytes
+/// (`PortfolioSourceDomainV16Account::default()`; one `sol_memcmp_`). Then the compaction loop
+/// only has `write == read`, writes default over default, and does not sort.
+#[cfg(not(kani))]
+fn source_domain_table_already_compact(
+    domains: &[PortfolioSourceDomainV16Account; PORTFOLIO_SOURCE_DOMAIN_CAP],
+) -> bool {
+    let mut slot = 0usize;
+    let mut previous_domain: Option<u32> = None;
+    while slot < PORTFOLIO_SOURCE_DOMAIN_CAP {
+        let source = &domains[slot];
+        if !source.is_occupied() {
+            break;
+        }
+        let domain = source.domain.get();
+        if previous_domain.is_some_and(|previous| previous > domain) {
+            return false;
+        }
+        previous_domain = Some(domain);
+        slot += 1;
+    }
+    source_domain_tail_is_zero(domains, slot)
+}
+
+/// Test hooks for tests/source_domain_compact_skip.rs (`--features fuzz`): the skip predicate and
+/// the full compaction.
+#[cfg(all(not(kani), feature = "fuzz"))]
+pub fn source_domain_table_already_compact_for_test(
+    domains: &[PortfolioSourceDomainV16Account; PORTFOLIO_SOURCE_DOMAIN_CAP],
+) -> bool {
+    source_domain_table_already_compact(domains)
+}
+
+#[cfg(all(not(kani), feature = "fuzz"))]
+pub fn compact_source_domain_table_for_test(
+    domains: &mut [PortfolioSourceDomainV16Account; PORTFOLIO_SOURCE_DOMAIN_CAP],
+) {
+    compact_source_domain_table(domains)
 }
 
 impl<'a> PortfolioV16View<'a> {
@@ -6422,7 +7690,7 @@ impl<'a> PortfolioV16View<'a> {
             let bit = active_bitmap_get(bitmap, slot);
             let leg = self.header.legs[slot].try_to_runtime()?;
             if slot >= active_leg_cap {
-                if bit || !leg.is_empty() {
+                if bit || !decoded_leg_slot_is_empty(&self.header.legs[slot]) {
                     return Err(V16Error::HiddenLeg);
                 }
                 slot += 1;
@@ -6432,7 +7700,7 @@ impl<'a> PortfolioV16View<'a> {
                 return Err(V16Error::HiddenLeg);
             }
             if !leg.active {
-                if !leg.is_empty() {
+                if !decoded_leg_slot_is_empty(&self.header.legs[slot]) {
                     return Err(V16Error::HiddenLeg);
                 }
                 slot += 1;
@@ -6488,6 +7756,12 @@ impl<'a> PortfolioV16View<'a> {
         while slot_index < PORTFOLIO_SOURCE_DOMAIN_CAP {
             let source = self.source_domains()[slot_index];
             if source.has_default_sparse_tag() && !source.is_occupied() {
+                // An all-zero rest of the table is default slots only: every remaining iteration
+                // would take this same `continue`. One byte compare instead of ~100 CU per slot.
+                #[cfg(not(kani))]
+                if source_domain_tail_is_zero(self.source_domains(), slot_index + 1) {
+                    break;
+                }
                 slot_index += 1;
                 continue;
             }
@@ -6509,8 +7783,9 @@ impl<'a> PortfolioV16View<'a> {
             seen[seen_count] = d_u32;
             seen_count += 1;
             let asset_index = d / 2;
-            let asset = market.markets[asset_index].engine.asset.try_to_runtime()?;
-            if source.source_claim_market_id.get() != asset.market_id {
+            let asset = &market.markets[asset_index].engine.asset;
+            asset.validate_wire_only()?;
+            if source.source_claim_market_id.get() != asset.market_id.get() {
                 return Err(V16Error::HiddenLeg);
             }
             let slot = market.markets[asset_index].engine_slot();
@@ -6564,8 +7839,8 @@ impl<'a> PortfolioV16View<'a> {
                 .counterparty_backing_reserved_num
                 .checked_add(proof.insurance_backing_reserved_num)
                 .ok_or(V16Error::ArithmeticOverflow)?;
-            if proof.counterparty_backing_reserved_num % BOUND_SCALE != 0
-                || proof.insurance_backing_reserved_num % BOUND_SCALE != 0
+            if !bound_num_is_atom_aligned(proof.counterparty_backing_reserved_num)
+                || !bound_num_is_atom_aligned(proof.insurance_backing_reserved_num)
                 || lien_backing_num
                     != proof
                         .effective_credit_reserved
@@ -6600,9 +7875,13 @@ impl<'a> PortfolioV16View<'a> {
         let mut sum = 0u128;
         let mut d = 0usize;
         while d < PORTFOLIO_SOURCE_DOMAIN_CAP {
-            sum = sum
-                .checked_add(self.source_domains()[d].source_claim_bound_num.get())
-                .ok_or(V16Error::ArithmeticOverflow)?;
+            let bound = self.source_domains()[d].source_claim_bound_num.get();
+            // An all-zero rest of the table adds nothing.
+            #[cfg(not(kani))]
+            if bound == 0 && source_domain_tail_is_zero(self.source_domains(), d) {
+                break;
+            }
+            sum = sum.checked_add(bound).ok_or(V16Error::ArithmeticOverflow)?;
             d += 1;
         }
         Ok(sum)
@@ -7197,9 +8476,17 @@ pub struct AccrualStepV16 {
 ///
 /// `cap_anchor` is fixed for the lifetime of one raw-oracle target. Using that stable anchor makes
 /// the cumulative movement exactly the configured linear `max_change_bps * dt` envelope instead
-/// of compounding the cap at caller-selected transaction boundaries. The remainder is the
+/// of compounding the cap at caller-selected transaction boundaries. Every change of the target
+/// starts a new anchor at the current mark: the path accrual's when it is given a new target, and
+/// the staging setter's (`set_asset_raw_oracle_targets_not_atomic`). The remainder is the
 /// numerator left after division by `MAX_MARGIN_BPS`; carrying it across calls prevents permanent
 /// low-price target pinning.
+/// The bound this step puts on the oracle: one step moves the effective price toward the
+/// target, never past it, by at most `(cap_anchor * max_change_bps + remainder_before) /
+/// MAX_MARGIN_BPS`, and carries the exact remainder of that division (below `MAX_MARGIN_BPS`). An
+/// unexposed asset (no open interest) jumps to the target; nothing moves when the price is at the
+/// target or the cap is zero. Summed over steps, the movement therefore never exceeds
+/// `cap_anchor * max_change_bps * steps / MAX_MARGIN_BPS`, whatever prices the oracle reports.
 pub fn canonical_accrual_price_step_v16(
     current: u64,
     target: u64,
@@ -7351,6 +8638,35 @@ impl PositionSlotMapV16 {
                 out.assets[slot] = leg.asset_index;
                 out.positions[slot] = signed_position(leg);
                 out.a_basis[slot] = leg.a_basis;
+            } else if leg.active || !decoded_leg_slot_is_empty(&account.header.legs[slot]) {
+                return Err(V16Error::HiddenLeg);
+            }
+            slot += 1;
+        }
+        Ok(out)
+    }
+
+    /// The pre-change loop (`!leg.is_empty()` on the decoded leg), kept verbatim as the reference
+    /// for tests/position_slot_map_from_account.rs.
+    #[cfg(all(not(kani), feature = "fuzz"))]
+    fn from_account_reference(account: &PortfolioV16View<'_>) -> V16Result<Self> {
+        let mut out = Self {
+            assets: [u32::MAX; V16_MAX_PORTFOLIO_ASSETS_N],
+            positions: [0; V16_MAX_PORTFOLIO_ASSETS_N],
+            a_basis: [0; V16_MAX_PORTFOLIO_ASSETS_N],
+        };
+        let bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            let in_bitmap = active_bitmap_get(bitmap, slot);
+            let leg = account.header.legs[slot].try_to_runtime()?;
+            if in_bitmap {
+                if !leg.active || out.assets[..slot].contains(&leg.asset_index) {
+                    return Err(V16Error::HiddenLeg);
+                }
+                out.assets[slot] = leg.asset_index;
+                out.positions[slot] = signed_position(leg);
+                out.a_basis[slot] = leg.a_basis;
             } else if leg.active || !leg.is_empty() {
                 return Err(V16Error::HiddenLeg);
             }
@@ -7405,14 +8721,31 @@ impl PositionSlotMapV16 {
                     } else {
                         asset.a_short
                     };
-                    let mut next_abs = V16Core::kernel_raw_basis_for_adl_effective_quantity(
-                        next_effective_q.unsigned_abs(),
-                        self.a_basis[slot],
-                        current_a,
-                    )?;
-                    if next_effective_q.unsigned_abs() <= current_effective_q.unsigned_abs() {
-                        next_abs = next_abs.min(current_q.unsigned_abs());
-                    }
+                    let next_abs =
+                        if next_effective_q.unsigned_abs() < current_effective_q.unsigned_abs() {
+                            // A reduction shares its rounding with the side through
+                            // the re-derived A index (#449, upstream c030aa40).
+                            let (oi_eff_q, raw_basis_sum_q) = if next_effective_q > 0 {
+                                (asset.oi_eff_long_q, asset.raw_basis_sum_long_q)
+                            } else {
+                                (asset.oi_eff_short_q, asset.raw_basis_sum_short_q)
+                            };
+                            V16Core::kernel_raw_basis_after_adl_reduction(
+                                current_q.unsigned_abs(),
+                                current_effective_q.unsigned_abs(),
+                                next_effective_q.unsigned_abs(),
+                                oi_eff_q,
+                                raw_basis_sum_q,
+                            )?
+                        } else {
+                            // Growth is admitted only at unit A, where raw basis and
+                            // effective quantity coincide.
+                            V16Core::kernel_raw_basis_for_adl_effective_quantity(
+                                next_effective_q.unsigned_abs(),
+                                self.a_basis[slot],
+                                current_a,
+                            )?
+                        };
                     let next_abs =
                         i128::try_from(next_abs).map_err(|_| V16Error::ArithmeticOverflow)?;
                     if next_effective_q > 0 {
@@ -7951,8 +9284,8 @@ impl SourceCreditLienAggregateProofV16 {
         {
             return Err(V16Error::InvalidLeg);
         }
-        if self.counterparty_backing_reserved_num % BOUND_SCALE != 0
-            || self.insurance_backing_reserved_num % BOUND_SCALE != 0
+        if !bound_num_is_atom_aligned(self.counterparty_backing_reserved_num)
+            || !bound_num_is_atom_aligned(self.insurance_backing_reserved_num)
         {
             return Err(V16Error::InvalidLeg);
         }
@@ -8427,7 +9760,6 @@ pub struct V16ConfigAccount {
     pub max_bankrupt_close_chunks: V16PodU64,
     pub max_bankrupt_close_lifetime_slots: V16PodU64,
     pub asset_activation_cooldown_slots: V16PodU64,
-    pub public_b_chunk_atoms: V16PodU128,
     pub max_recovery_fallback_deviation_bps: V16PodU64,
     pub backing_fee_base_rate_e9_per_slot: V16PodU64,
     pub backing_fee_kink_util_bps: V16PodU64,
@@ -8477,7 +9809,6 @@ impl V16ConfigAccount {
                 value.max_bankrupt_close_lifetime_slots,
             ),
             asset_activation_cooldown_slots: V16PodU64::new(value.asset_activation_cooldown_slots),
-            public_b_chunk_atoms: V16PodU128::new(value.public_b_chunk_atoms),
             max_recovery_fallback_deviation_bps: V16PodU64::new(
                 value.max_recovery_fallback_deviation_bps,
             ),
@@ -8543,7 +9874,6 @@ impl V16ConfigAccount {
             max_bankrupt_close_chunks: self.max_bankrupt_close_chunks.get(),
             max_bankrupt_close_lifetime_slots: self.max_bankrupt_close_lifetime_slots.get(),
             asset_activation_cooldown_slots: self.asset_activation_cooldown_slots.get(),
-            public_b_chunk_atoms: self.public_b_chunk_atoms.get(),
             max_recovery_fallback_deviation_bps: self.max_recovery_fallback_deviation_bps.get(),
             backing_fee_base_rate_e9_per_slot: self.backing_fee_base_rate_e9_per_slot.get(),
             backing_fee_kink_util_bps: self.backing_fee_kink_util_bps.get(),
@@ -8755,6 +10085,8 @@ pub struct AssetStateV16Account {
     pub b_epoch_start_short_num: V16PodU128,
     pub oi_eff_long_q: V16PodU128,
     pub oi_eff_short_q: V16PodU128,
+    pub raw_basis_sum_long_q: V16PodU128,
+    pub raw_basis_sum_short_q: V16PodU128,
     pub stored_pos_count_long: V16PodU64,
     pub stored_pos_count_short: V16PodU64,
     pub stale_account_count_long: V16PodU64,
@@ -8814,6 +10146,8 @@ impl AssetStateV16Account {
             b_epoch_start_short_num: V16PodU128::new(value.b_epoch_start_short_num),
             oi_eff_long_q: V16PodU128::new(value.oi_eff_long_q),
             oi_eff_short_q: V16PodU128::new(value.oi_eff_short_q),
+            raw_basis_sum_long_q: V16PodU128::new(value.raw_basis_sum_long_q),
+            raw_basis_sum_short_q: V16PodU128::new(value.raw_basis_sum_short_q),
             stored_pos_count_long: V16PodU64::new(value.stored_pos_count_long),
             stored_pos_count_short: V16PodU64::new(value.stored_pos_count_short),
             stale_account_count_long: V16PodU64::new(value.stale_account_count_long),
@@ -8846,6 +10180,26 @@ impl AssetStateV16Account {
         }
     }
 
+    /// The fallible steps of `try_to_runtime`, in the same order, without building the
+    /// 54-field runtime value (~350 CU on SBF): for callers that need one or two raw fields.
+    /// `validate_wire_only().err() == try_to_runtime().err()` for every account value
+    /// (tests/asset_state_wire_only.rs); keep the two in step when a fallible field is added.
+    #[inline]
+    pub fn validate_wire_only(&self) -> V16Result<()> {
+        decode_asset_lifecycle(self.lifecycle)?;
+        decode_side_mode(self.mode_long)?;
+        decode_side_mode(self.mode_short)?;
+        validate_non_min_i128(self.k_long.get())?;
+        validate_non_min_i128(self.k_short.get())?;
+        validate_non_min_i128(self.f_long_num.get())?;
+        validate_non_min_i128(self.f_short_num.get())?;
+        validate_non_min_i128(self.k_epoch_start_long.get())?;
+        validate_non_min_i128(self.k_epoch_start_short.get())?;
+        validate_non_min_i128(self.f_epoch_start_long_num.get())?;
+        validate_non_min_i128(self.f_epoch_start_short_num.get())?;
+        Ok(())
+    }
+
     pub fn try_to_runtime(&self) -> V16Result<AssetStateV16> {
         let out = AssetStateV16 {
             market_id: self.market_id.get(),
@@ -8873,6 +10227,8 @@ impl AssetStateV16Account {
             b_epoch_start_short_num: self.b_epoch_start_short_num.get(),
             oi_eff_long_q: self.oi_eff_long_q.get(),
             oi_eff_short_q: self.oi_eff_short_q.get(),
+            raw_basis_sum_long_q: self.raw_basis_sum_long_q.get(),
+            raw_basis_sum_short_q: self.raw_basis_sum_short_q.get(),
             stored_pos_count_long: self.stored_pos_count_long.get(),
             stored_pos_count_short: self.stored_pos_count_short.get(),
             stale_account_count_long: self.stale_account_count_long.get(),
@@ -8958,6 +10314,33 @@ pub struct EngineAssetSlotV16Account {
     /// bucket, so a provider can end below where the base engine would have left it.
     pub provider_principal_long: V16PodU128,
     pub provider_principal_short: V16PodU128,
+    /// upstream e18a3b98 (percolator-prog#382): per source domain, BOUND_SCALE-scaled, the
+    /// provider-protection floor of the asset's current generation (`asset.market_id`; a
+    /// restarted or retired slot starts at zero). Appended LAST (+32 B per slot).
+    ///
+    /// Provider protection is the provider principal that neither a claim on the domain nor
+    /// an unrepaid consumption has taken: `min(P, R - exact claims)`, floored at 0, with `P`
+    /// the provider-principal mirror above (`provider_principal_{long,short}`) and `R` the
+    /// domain's fresh reserved backing. The floor is the lowest protection the domain has had
+    /// in any state a mutable view was opened on, moved only by what the provider itself did:
+    /// a deposit raises it by the deposit, a principal withdrawal lowers it by the withdrawal,
+    /// and nothing else raises it. A loss that a later loser payment refills is recorded once
+    /// and for good, and spending that refill again down to the floor records nothing.
+    ///
+    /// The stored value is brought up to date when a mutable view first changes what the
+    /// domain's protection is computed from, and it is brought up to date from the state the
+    /// earlier views left. A later change by the same view can see a half-done step (a trade
+    /// that closes a winner against its loser registers the gain before it receives the loss
+    /// that pays it), so it records nothing; the view remembers which domains it has done,
+    /// and nothing about that is stored. After a view's last change the stored value can
+    /// therefore be above the current protection: read it through
+    /// `provider_protection_floor_num`, which returns the lower of the two.
+    ///
+    /// Accounting only: it gates nothing, selects no recipient or amount and moves no value.
+    /// The wrapper's direct `adjust_slot_provider_principal` calls (vault-pot funding and
+    /// draws) do not move it.
+    pub provider_protection_floor_long_num: V16PodU128,
+    pub provider_protection_floor_short_num: V16PodU128,
 }
 
 /// fix/v21-funding-scale: per-side K/F drift generation, the state behind the O(1) bound on
@@ -9077,15 +10460,33 @@ fn asset_is_loss_stale_at_slot(asset: AssetStateV16, current_slot: u64) -> bool 
 }
 
 fn slot_resolved_payout_blockers_v16(slot: &EngineAssetSlotV16Account) -> V16Result<u64> {
-    let asset = slot.asset.try_to_runtime()?;
+    let asset = &slot.asset;
+    asset.validate_wire_only()?;
     asset
         .stored_pos_count_long
-        .checked_add(asset.stored_pos_count_short)
-        .and_then(|v| v.checked_add(asset.stale_account_count_long))
-        .and_then(|v| v.checked_add(asset.stale_account_count_short))
+        .get()
+        .checked_add(asset.stored_pos_count_short.get())
+        .and_then(|v| v.checked_add(asset.stale_account_count_long.get()))
+        .and_then(|v| v.checked_add(asset.stale_account_count_short.get()))
         .and_then(|v| v.checked_add(slot.pending_domain_loss_barrier_long.get()))
         .and_then(|v| v.checked_add(slot.pending_domain_loss_barrier_short.get()))
         .ok_or(V16Error::CounterOverflow)
+}
+
+/// Which sides `begin_zero_oi_residue_resets` resets: zero effective OI, no pending
+/// obligation, not already ResetPending, and either a stored position or a scaled A index.
+fn zero_oi_reset_sides(asset: &AssetStateV16Account) -> V16Result<(bool, bool)> {
+    let (mode_long, mode_short) =
+        (decode_side_mode(asset.mode_long)?, decode_side_mode(asset.mode_short)?);
+    let reset_long = asset.oi_eff_long_q.get() == 0
+        && asset.pending_obligation_count_long.get() == 0
+        && mode_long != SideModeV16::ResetPending
+        && (asset.stored_pos_count_long.get() != 0 || asset.a_long.get() != ADL_ONE);
+    let reset_short = asset.oi_eff_short_q.get() == 0
+        && asset.pending_obligation_count_short.get() == 0
+        && mode_short != SideModeV16::ResetPending
+        && (asset.stored_pos_count_short.get() != 0 || asset.a_short.get() != ADL_ONE);
+    Ok((reset_long, reset_short))
 }
 
 pub trait MarketSlotV16View {
@@ -9137,14 +10538,46 @@ impl EngineAssetSlotV16Account {
             && self.kf_pending_credit_long.get() == 0
             && self.kf_pending_credit_short.get() == 0
             && self.provider_principal_long.get() == 0
-            && self.provider_principal_short.get() == 0)
+            && self.provider_principal_short.get() == 0
+            && self.provider_protection_floor_long_num.get() == 0
+            && self.provider_protection_floor_short_num.get() == 0)
+    }
+
+    /// `(protection, floor)` of one of the asset's two source domains, BOUND_SCALE-scaled:
+    /// the provider protection of the stored state, and the provider-protection floor of the
+    /// asset's current generation, which is the stored floor or the protection if that is
+    /// lower (see `provider_protection_floor_long_num`). Reads four stored amounts and
+    /// validates nothing; for a state that passes the shape checks.
+    pub fn provider_protection_and_floor_num(&self, side: SideV16) -> (u128, u128) {
+        let (source, principal_num, floor_num) = match side {
+            SideV16::Long => (
+                &self.source_credit_long,
+                self.provider_principal_long.get(),
+                self.provider_protection_floor_long_num.get(),
+            ),
+            SideV16::Short => (
+                &self.source_credit_short,
+                self.provider_principal_short.get(),
+                self.provider_protection_floor_short_num.get(),
+            ),
+        };
+        let protection_num = V16Core::kernel_provider_protection_num(
+            principal_num,
+            source.fresh_reserved_backing_num.get(),
+            source.exact_positive_claim_num.get(),
+        );
+        (
+            protection_num,
+            V16Core::kernel_provider_protection_floor_observe(floor_num, protection_num),
+        )
     }
 
     fn validate_market_id_binding(&self) -> V16Result<()> {
-        let asset = self.asset.try_to_runtime()?;
+        self.asset.validate_wire_only()?;
+        let asset_market_id = self.asset.market_id.get();
         let long_bucket = self.backing_long.try_to_runtime()?;
         let short_bucket = self.backing_short.try_to_runtime()?;
-        if long_bucket.market_id != asset.market_id || short_bucket.market_id != asset.market_id {
+        if long_bucket.market_id != asset_market_id || short_bucket.market_id != asset_market_id {
             return Err(V16Error::InvalidConfig);
         }
         Ok(())
@@ -9180,6 +10613,8 @@ impl EngineAssetSlotV16Account {
             kf_pending_credit_short: V16PodI128::new(0),
             provider_principal_long: V16PodU128::new(0),
             provider_principal_short: V16PodU128::new(0),
+            provider_protection_floor_long_num: V16PodU128::new(0),
+            provider_protection_floor_short_num: V16PodU128::new(0),
         }
     }
 
@@ -9244,6 +10679,8 @@ impl EngineAssetSlotV16Account {
             && asset.b_epoch_start_short_num.get() == 0
             && asset.oi_eff_long_q.get() == 0
             && asset.oi_eff_short_q.get() == 0
+            && asset.raw_basis_sum_long_q.get() == 0
+            && asset.raw_basis_sum_short_q.get() == 0
             && asset.stored_pos_count_long.get() == 0
             && asset.stored_pos_count_short.get() == 0
             && asset.stale_account_count_long.get() == 0
@@ -9300,6 +10737,8 @@ impl EngineAssetSlotV16Account {
             && asset.b_epoch_start_short_num == 0
             && asset.oi_eff_long_q == 0
             && asset.oi_eff_short_q == 0
+            && asset.raw_basis_sum_long_q == 0
+            && asset.raw_basis_sum_short_q == 0
             && asset.stored_pos_count_long == 0
             && asset.stored_pos_count_short == 0
             && asset.stale_account_count_long == 0
@@ -9846,6 +11285,8 @@ impl MarketGroupV16HeaderAccount {
             kf_pending_credit_short: V16PodI128::new(0),
             provider_principal_long: V16PodU128::new(0),
             provider_principal_short: V16PodU128::new(0),
+            provider_protection_floor_long_num: V16PodU128::new(0),
+            provider_protection_floor_short_num: V16PodU128::new(0),
         };
         self.next_market_id = V16PodU64::new(next_market_id);
         self.current_slot = V16PodU64::new(now_slot);
@@ -10223,10 +11664,85 @@ impl<'a, T> MarketGroupV16View<'a, T> {
             || (asset.oi_eff_short_q != 0 && asset.loss_weight_sum_short == 0)
             || (asset.loss_weight_sum_long != 0 && asset.stored_pos_count_long == 0)
             || (asset.loss_weight_sum_short != 0 && asset.stored_pos_count_short == 0)
+            || !Self::side_adl_totals_are_coherent(
+                asset.oi_eff_long_q,
+                asset.raw_basis_sum_long_q,
+                asset.a_long,
+                asset.loss_weight_sum_long,
+                asset.mode_long,
+            )
+            || !Self::side_adl_totals_are_coherent(
+                asset.oi_eff_short_q,
+                asset.raw_basis_sum_short_q,
+                asset.a_short,
+                asset.loss_weight_sum_short,
+                asset.mode_short,
+            )
         {
             return Err(V16Error::InvalidConfig);
         }
         Ok(())
+    }
+
+    /// One side's raw basis, effective OI and A index agree (#449): the raw
+    /// basis of the current-epoch legs is bounded by their loss weight and
+    /// carries all of the side's effective OI, and while there is raw basis
+    /// the A index is exactly the one derived from the two totals. A side
+    /// without current-epoch basis holds no effective OI except the unowned
+    /// residue `drop_unowned_side_oi` removes, and keeps whatever index it had.
+    ///
+    /// The index is checked against `kernel_side_adl_index` by multiplication
+    /// instead of by calling the kernel: `a` is `floor(n / r)` exactly when
+    /// `a * r <= n < (a + 1) * r`. That keeps the scan independent of the
+    /// kernel it audits and keeps a wide division out of every proof that
+    /// validates a market. `tests/adl_side_index_449.rs` holds the two
+    /// formulations equal. The three quantities are bounded far below 64
+    /// bits (`MAX_OI_SIDE_Q`, `ADL_ONE`); a side where one of them is not is
+    /// not coherent.
+    #[cfg(any(test, kani, feature = "audit-scan"))]
+    pub(crate) fn side_adl_totals_are_coherent(
+        oi_eff_q: u128,
+        raw_basis_sum_q: u128,
+        a_side: u128,
+        loss_weight_sum: u128,
+        mode: SideModeV16,
+    ) -> bool {
+        if raw_basis_sum_q > loss_weight_sum {
+            return false;
+        }
+        if raw_basis_sum_q == 0 {
+            return true;
+        }
+        if oi_eff_q > raw_basis_sum_q {
+            return false;
+        }
+        if mode == SideModeV16::Normal && oi_eff_q != 0 && a_side < MIN_A_SIDE {
+            return false;
+        }
+        if oi_eff_q == raw_basis_sum_q {
+            return a_side == ADL_ONE;
+        }
+        // `oi_eff < raw_basis_sum`: the index is `max(1, floor(ADL_ONE * oi_eff /
+        // raw_basis_sum))`, at least 1 and strictly below `ADL_ONE`.
+        let (Ok(raw), Ok(oi), Ok(a)) = (
+            u64::try_from(raw_basis_sum_q),
+            u64::try_from(oi_eff_q),
+            u64::try_from(a_side),
+        ) else {
+            return false;
+        };
+        if a == 0 || a_side >= ADL_ONE {
+            return false;
+        }
+        // `ADL_ONE < 2^50` and both factors of each product fit 64 bits, so
+        // neither product can overflow a u128.
+        let target = ADL_ONE * u128::from(oi);
+        if target < u128::from(raw) {
+            // The floor is zero; the index is held at its minimum.
+            return a == 1;
+        }
+        let low = u128::from(a) * u128::from(raw);
+        low <= target && target - low < u128::from(raw)
     }
 
     #[cfg(any(test, kani, feature = "audit-scan"))]
@@ -10486,13 +12002,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     // over-pays winners out of value its owner can still withdraw (or, when the
     // final validate_shape catches it, deadlocks the close permanently).
     fn residual(&self) -> u128 {
-        self.header.vault.get().saturating_sub(
-            self.header
-                .c_tot
-                .get()
-                .saturating_add(self.header.insurance.get())
-                .saturating_add(self.backing_provider_earnings_total())
-                .saturating_add(self.source_fresh_backing_total_atoms()),
+        // PRODUCTION KERNEL: the vault beyond every senior claim.
+        V16Core::kernel_residual(
+            self.header.vault.get(),
+            self.header.c_tot.get(),
+            self.header.insurance.get(),
+            self.backing_provider_earnings_total(),
+            self.source_fresh_backing_total_atoms(),
         )
     }
 
@@ -10586,6 +12102,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<()> {
         let (asset_index, side) = self.domain_asset_side(domain)?;
         let old_source = self.source_credit_for_domain_shape(domain)?;
+        if source.fresh_reserved_backing_num != old_source.fresh_reserved_backing_num
+            || source.exact_positive_claim_num != old_source.exact_positive_claim_num
+        {
+            self.observe_provider_protection_before_change(
+                asset_index,
+                side,
+                old_source.fresh_reserved_backing_num,
+                old_source.exact_positive_claim_num,
+            );
+        }
         self.update_source_credit_aggregate_totals(old_source, source)?;
         let slot = self.markets[asset_index].engine_slot_mut();
         match side {
@@ -10597,6 +12123,152 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
         }
         Ok(())
+    }
+
+    /// Brings a domain's provider-protection floor up to date before this view first changes
+    /// what the domain's protection is computed from: its fresh reserved backing, its exact
+    /// claims or its provider principal. `fresh_reserved_backing_num` and
+    /// `exact_positive_claim_num` are the stored values. At a view's first change they are the
+    /// state earlier views left, which is a complete state. Later changes of the same view
+    /// record nothing, because a step can be half done between them: a trade that closes a
+    /// winner against its loser registers the gain and then receives the loss that pays it,
+    /// and lien face is consumed before its claim is burned. Either would read as a loss that
+    /// the next write takes back.
+    ///
+    /// Nothing but the floor is written, and only when it falls. A floor of zero cannot fall,
+    /// so a domain without one costs one read here.
+    #[inline(never)]
+    fn observe_provider_protection_before_change(
+        &mut self,
+        asset_index: usize,
+        side: SideV16,
+        fresh_reserved_backing_num: u128,
+        exact_positive_claim_num: u128,
+    ) {
+        let slot = self.markets[asset_index].engine_slot();
+        let (principal_num, floor_num) = match side {
+            SideV16::Long => (
+                slot.provider_principal_long.get(),
+                slot.provider_protection_floor_long_num.get(),
+            ),
+            SideV16::Short => (
+                slot.provider_principal_short.get(),
+                slot.provider_protection_floor_short_num.get(),
+            ),
+        };
+        if floor_num == 0 || self.provider_protection_is_observed(asset_index, side) {
+            return;
+        }
+        let observed_num = V16Core::kernel_provider_protection_floor_observe(
+            floor_num,
+            V16Core::kernel_provider_protection_num(
+                principal_num,
+                fresh_reserved_backing_num,
+                exact_positive_claim_num,
+            ),
+        );
+        if observed_num != floor_num {
+            let slot = self.markets[asset_index].engine_slot_mut();
+            match side {
+                SideV16::Long => {
+                    slot.provider_protection_floor_long_num = V16PodU128::new(observed_num)
+                }
+                SideV16::Short => {
+                    slot.provider_protection_floor_short_num = V16PodU128::new(observed_num)
+                }
+            }
+        }
+        if observed_num != 0 {
+            self.remember_provider_protection_observed(asset_index, side);
+        }
+    }
+
+    fn provider_protection_is_observed(&self, asset_index: usize, side: SideV16) -> bool {
+        let side_bit = match side {
+            SideV16::Long => PROVIDER_PROTECTION_OBSERVED_LONG,
+            SideV16::Short => PROVIDER_PROTECTION_OBSERVED_SHORT,
+        };
+        let mut i = 0usize;
+        while i < PROVIDER_PROTECTION_OBSERVED_ASSET_CAP && self.protection_observed[i] != 0 {
+            let entry = self.protection_observed[i];
+            if (entry & PROVIDER_PROTECTION_OBSERVED_ASSET_MASK) as usize == asset_index + 1 {
+                return entry & side_bit != 0;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn remember_provider_protection_observed(&mut self, asset_index: usize, side: SideV16) {
+        if asset_index > PROVIDER_PROTECTION_OBSERVED_MAX_ASSET_INDEX {
+            return;
+        }
+        let key = (asset_index + 1) as u16;
+        let side_bit = match side {
+            SideV16::Long => PROVIDER_PROTECTION_OBSERVED_LONG,
+            SideV16::Short => PROVIDER_PROTECTION_OBSERVED_SHORT,
+        };
+        let mut i = 0usize;
+        while i < PROVIDER_PROTECTION_OBSERVED_ASSET_CAP && self.protection_observed[i] != 0 {
+            if self.protection_observed[i] & PROVIDER_PROTECTION_OBSERVED_ASSET_MASK == key {
+                self.protection_observed[i] |= side_bit;
+                return;
+            }
+            i += 1;
+        }
+        if i < PROVIDER_PROTECTION_OBSERVED_ASSET_CAP {
+            self.protection_observed[i] = key | side_bit;
+        }
+    }
+
+    /// A provider deposit or principal withdrawal moves the provider-protection floor with
+    /// the principal. Called by exactly those two paths, after the source credit and the
+    /// principal moved (so the floor was brought up to date first): what the provider puts in
+    /// is protected until a claim takes it, and what it takes out is not a loss. Expiry and
+    /// impairment also take principal, and are losses: they do not call this.
+    fn shift_provider_protection_floor_num(
+        &mut self,
+        domain: usize,
+        amount_num: u128,
+        add: bool,
+    ) -> V16Result<()> {
+        let (asset_index, side) = self.domain_asset_side(domain)?;
+        let slot = self.markets[asset_index].engine_slot_mut();
+        let floor = match side {
+            SideV16::Long => &mut slot.provider_protection_floor_long_num,
+            SideV16::Short => &mut slot.provider_protection_floor_short_num,
+        };
+        let shifted_num =
+            V16Core::kernel_provider_protection_floor_shift(floor.get(), amount_num, add);
+        *floor = V16PodU128::new(shifted_num);
+        // The provider's own step is done and the domain has been observed for this view: a
+        // later change of the view must not take the state in between as a low.
+        if shifted_num != 0 {
+            self.remember_provider_protection_observed(asset_index, side);
+        }
+        Ok(())
+    }
+
+    /// Provider protection of `domain` in the stored state, BOUND_SCALE-scaled (see
+    /// `EngineAssetSlotV16Account::provider_protection_floor_long_num`).
+    pub fn provider_protection_num(&self, domain: usize) -> V16Result<u128> {
+        let (asset_index, side) = self.domain_asset_side(domain)?;
+        Ok(self.markets[asset_index]
+            .engine_slot()
+            .provider_protection_and_floor_num(side)
+            .0)
+    }
+
+    /// Provider-protection floor of `domain` for its asset's current generation,
+    /// BOUND_SCALE-scaled: the lowest protection the domain has had, net of the provider's own
+    /// deposits and withdrawals (see
+    /// `EngineAssetSlotV16Account::provider_protection_floor_long_num`).
+    pub fn provider_protection_floor_num(&self, domain: usize) -> V16Result<u128> {
+        let (asset_index, side) = self.domain_asset_side(domain)?;
+        Ok(self.markets[asset_index]
+            .engine_slot()
+            .provider_protection_and_floor_num(side)
+            .1)
     }
 
     fn backing_bucket_for_domain(&self, domain: usize) -> V16Result<BackingBucketV16> {
@@ -10633,13 +12305,35 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let (asset_index, side) = self.domain_asset_side(domain)?;
         let old_bucket = self.backing_bucket_for_domain(domain)?;
         self.update_backing_aggregate_totals(old_bucket, bucket)?;
-        let slot = self.markets[asset_index].engine_slot_mut();
-        let account = BackingBucketV16Account::from_runtime(&bucket);
         // a wholly empty bucket owes nothing to a provider: the principal mirror resets
         let wholly_empty = bucket.fresh_unliened_backing_num == 0
             && bucket.valid_liened_backing_num == 0
             && bucket.consumed_liened_backing_num == 0
             && bucket.impaired_liened_backing_num == 0;
+        if wholly_empty {
+            // upstream e18a3b98: the reset changes provider principal, which protection is
+            // computed from, so the floor is brought up to date from the stored state first
+            // (as `adjust_provider_principal_for_domain` does).
+            let slot = self.markets[asset_index].engine_slot();
+            let (principal_num, source) = match side {
+                SideV16::Long => (slot.provider_principal_long.get(), &slot.source_credit_long),
+                SideV16::Short => (slot.provider_principal_short.get(), &slot.source_credit_short),
+            };
+            let (fresh_reserved_backing_num, exact_positive_claim_num) = (
+                source.fresh_reserved_backing_num.get(),
+                source.exact_positive_claim_num.get(),
+            );
+            if principal_num != 0 {
+                self.observe_provider_protection_before_change(
+                    asset_index,
+                    side,
+                    fresh_reserved_backing_num,
+                    exact_positive_claim_num,
+                );
+            }
+        }
+        let slot = self.markets[asset_index].engine_slot_mut();
+        let account = BackingBucketV16Account::from_runtime(&bucket);
         match side {
             SideV16::Long => {
                 slot.backing_long = account;
@@ -10667,6 +12361,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         })
     }
 
+    /// Whether a stored position on `domain`'s asset, on either side, has not
+    /// settled the asset's latest K/F change. Such a position can hold a gain
+    /// that is not registered as a claim yet. (upstream 827a125f)
+    fn asset_has_unsettled_kf_position(&self, domain: usize) -> V16Result<bool> {
+        let (asset_index, _) = self.domain_asset_side(domain)?;
+        let asset = &self.markets[asset_index].engine_slot().asset;
+        Ok(asset.stale_account_count_long.get() != 0 || asset.stale_account_count_short.get() != 0)
+    }
+
+    /// upstream 5e3af071 `release_provider_principal_after`: fresh reserved backing that leaves
+    /// a domain without being consumed (an expiry or an impairment; a withdrawal subtracts its
+    /// own amount) takes provider principal with it, so the S10 mirror never counts principal
+    /// the provider has lost. Consumption moves backing to `spent` and leaves principal alone.
+    fn release_provider_principal_after(
+        &mut self,
+        domain: usize,
+        reserved_before: u128,
+        reserved_after: u128,
+    ) -> V16Result<()> {
+        let left = reserved_before.saturating_sub(reserved_after);
+        if left == 0 {
+            return Ok(());
+        }
+        self.adjust_provider_principal_for_domain(domain, left, false)
+    }
+
     /// S10: `delta` is added to (`add`) or saturating-subtracted from the principal mirror.
     fn adjust_provider_principal_for_domain(
         &mut self,
@@ -10675,6 +12395,29 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         add: bool,
     ) -> V16Result<()> {
         let (asset_index, side) = self.domain_asset_side(domain)?;
+        // upstream e18a3b98: protection is computed from provider principal too. Every engine
+        // caller has changed the domain's fresh backing first, so this records nothing today;
+        // it keeps the floor right if a path ever moves principal before it writes source
+        // credit.
+        if delta != 0 {
+            let (fresh_reserved_backing_num, exact_positive_claim_num) = {
+                let slot = self.markets[asset_index].engine_slot();
+                let source = match side {
+                    SideV16::Long => &slot.source_credit_long,
+                    SideV16::Short => &slot.source_credit_short,
+                };
+                (
+                    source.fresh_reserved_backing_num.get(),
+                    source.exact_positive_claim_num.get(),
+                )
+            };
+            self.observe_provider_protection_before_change(
+                asset_index,
+                side,
+                fresh_reserved_backing_num,
+                exact_positive_claim_num,
+            );
+        }
         let slot = self.markets[asset_index].engine_slot_mut();
         adjust_slot_provider_principal(slot, side == SideV16::Short, delta, add)
     }
@@ -10906,6 +12649,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.add_fresh_counterparty_backing_unchecked(domain, backing_num, expiry_slot)?;
         // S10: a deposit is provider principal (never moved by the rebalance)
         self.adjust_provider_principal_for_domain(domain, backing_num, true)?;
+        self.shift_provider_protection_floor_num(domain, backing_num, true)?;
         self.header.vault = V16PodU128::new(
             self.header
                 .vault
@@ -10923,6 +12667,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// (`credit_rate_num == CREDIT_RATE_SCALE`) after the principal leaves. This
     /// prevents a backing provider from withdrawing principal that currently
     /// supports outstanding source-credit claims.
+    ///
+    /// In Live mode the watermark is not enough while a position on the
+    /// domain's asset has not settled the latest K/F change. It counts
+    /// registered claims only, and a gain is registered when its account is
+    /// refreshed: between the loser's refresh and the winner's, the loser's
+    /// payment is covered by no claim, yet it is owed to that gain and not to
+    /// the provider. In that window the amount is capped at the domain's
+    /// provider principal (the S10 mirror). With every position settled,
+    /// backing above the watermark is nobody else's, as before. (upstream 827a125f)
     pub fn withdraw_fresh_counterparty_backing_not_atomic(
         &mut self,
         domain: usize,
@@ -10933,6 +12686,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::InvalidConfig);
         }
         let backing_num = V16Core::bound_num_from_amount(amount)?;
+        // upstream 827a125f: in Live, fresh backing beyond provider principal was paid in by
+        // the domain's losers. While a position on this asset has not settled the latest K/F
+        // change, some of it may be owed to a gain that is not registered as a claim yet,
+        // which the claim watermark below cannot see: only provider principal may leave.
+        // Once every position is settled every gain is a registered claim and the watermark
+        // is exact.
+        if decode_market_mode(self.header.mode)? == MarketModeV16::Live
+            && backing_num > self.provider_principal_for_domain(domain)?
+            && self.asset_has_unsettled_kf_position(domain)?
+        {
+            return Err(V16Error::LockActive);
+        }
         let (bucket, source) = V16Core::prepare_counterparty_backing_withdraw_delta(
             self.backing_bucket_for_domain(domain)?,
             self.source_credit_for_domain(domain)?,
@@ -10963,6 +12728,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.set_source_credit_for_domain(domain, source)?;
         // S10: principal leaves (saturating: a shutdown drain may take loser cash too)
         self.adjust_provider_principal_for_domain(domain, backing_num, false)?;
+        self.shift_provider_protection_floor_num(domain, backing_num, false)?;
         self.header.risk_epoch = V16PodU64::new(next_risk_epoch);
         self.header.vault = V16PodU128::new(next_vault);
         self.validate_source_domain_ledger(domain)?;
@@ -11459,13 +13225,19 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         } else {
             0
         };
+        let source_before = self.source_credit_for_domain(domain)?;
         let (bucket, source) = V16Core::prepare_counterparty_backing_expiry_delta(
             self.backing_bucket_for_domain(domain)?,
-            self.source_credit_for_domain(domain)?,
+            source_before,
             now_slot,
         )?;
         self.set_backing_bucket_for_domain(domain, bucket)?;
         self.set_source_credit_for_domain(domain, source)?;
+        self.release_provider_principal_after(
+            domain,
+            source_before.fresh_reserved_backing_num,
+            source.fresh_reserved_backing_num,
+        )?;
         self.refresh_source_credit_domain_after_mutation(domain)?;
         if snapshot_captured {
             // upstream a7577b0b: principal released after the terminal snapshot
@@ -11785,9 +13557,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if amount == 0 {
             return Ok(());
         }
+        let source_before = self.source_credit_for_domain(domain)?;
         let (bucket, source) = V16Core::prepare_counterparty_lien_impair_delta(
             self.backing_bucket_for_domain(domain)?,
-            self.source_credit_for_domain(domain)?,
+            source_before,
             amount,
         )?;
         let (source, next_risk_epoch) = V16Core::prepare_source_credit_domain_recompute_for_epoch(
@@ -11803,6 +13576,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         .validate()?;
         self.set_backing_bucket_for_domain(domain, bucket)?;
         self.set_source_credit_for_domain(domain, source)?;
+        self.release_provider_principal_after(
+            domain,
+            source_before.fresh_reserved_backing_num,
+            source.fresh_reserved_backing_num,
+        )?;
         self.header.risk_epoch = V16PodU64::new(next_risk_epoch);
         Ok(())
     }
@@ -12581,23 +14359,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if slot >= PORTFOLIO_SOURCE_DOMAIN_CAP {
             return Err(V16Error::InvalidLeg);
         }
-        let source = &mut account.header.source_domains[slot];
-        source.source_claim_bound_num = V16PodU128::new(
-            source
-                .source_claim_bound_num
-                .get()
-                .checked_sub(burn_num)
-                .ok_or(V16Error::CounterUnderflow)?,
-        );
-        let mut source_credit = self.source_credit_for_domain(domain)?;
-        source_credit.positive_claim_bound_num = source_credit
-            .positive_claim_bound_num
-            .checked_sub(burn_num)
-            .ok_or(V16Error::CounterUnderflow)?;
-        source_credit.exact_positive_claim_num = source_credit
-            .exact_positive_claim_num
-            .checked_sub(burn_num.min(source_credit.exact_positive_claim_num))
-            .ok_or(V16Error::CounterUnderflow)?;
+        let account_claim_bound_num = account.header.source_domains[slot]
+            .source_claim_bound_num
+            .get();
+        // The account's claim is checked before the domain's record is read, as before.
+        if account_claim_bound_num < burn_num {
+            return Err(V16Error::CounterUnderflow);
+        }
+        // PRODUCTION KERNEL: the account's claim and the domain's totals fall together.
+        let (account_claim_bound_num, source_credit) = V16Core::kernel_burn_account_source_claim(
+            account_claim_bound_num,
+            self.source_credit_for_domain(domain)?,
+            burn_num,
+        )?;
+        account.header.source_domains[slot].source_claim_bound_num =
+            V16PodU128::new(account_claim_bound_num);
         self.set_source_credit_for_domain(domain, source_credit)?;
         account.reset_source_domain_slot_if_empty(slot);
         self.recompute_source_credit_domain_after_mutation(domain)
@@ -12911,6 +14687,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &PortfolioV16View<'_>,
         face_claim: u128,
     ) -> V16Result<u128> {
+        self.account_source_support_inner(account, face_claim, false)
+    }
+
+    /// `in_flight = true` (haircut-order fix B, liquidation only): every unliened claim is valued
+    /// as if the losers still owing its domain (`kf_pending_credit`) had already settled. Liened
+    /// and impaired claims are valued exactly as in the realizable path either way.
+    fn account_source_support_inner(
+        &self,
+        account: &PortfolioV16View<'_>,
+        face_claim: u128,
+        in_flight: bool,
+    ) -> V16Result<u128> {
         if face_claim == 0 {
             return Ok(0);
         }
@@ -13002,10 +14790,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if claim_num != 0 {
                 self.validate_source_domain_ledger_current(d)?;
                 let source_credit = self.source_credit_for_domain(d)?;
-                let credited = V16Core::source_credit_state_realizable_support_for_claim_num(
-                    source_credit,
-                    claim_num,
-                )?;
+                let credited = if in_flight {
+                    V16Core::source_credit_state_in_flight_support_for_claim_num(
+                        source_credit,
+                        claim_num,
+                        self.kf_pending_credit_num(d)?,
+                    )?
+                } else {
+                    V16Core::source_credit_state_realizable_support_for_claim_num(
+                        source_credit,
+                        claim_num,
+                    )?
+                };
                 support = support
                     .checked_add(credited)
                     .ok_or(V16Error::ArithmeticOverflow)?;
@@ -13163,17 +14959,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::Stale);
         }
         let existing_lien = self.valid_source_lien_effective_reserved_sum(account)?;
-        if no_positive_equity >= 0 {
-            let covered = (no_positive_equity as u128)
-                .checked_add(existing_lien)
-                .ok_or(V16Error::ArithmeticOverflow)?;
-            return Ok(cert.certified_initial_req.saturating_sub(covered));
-        }
-        let need_before_lien = cert
-            .certified_initial_req
-            .checked_add(no_positive_equity.unsigned_abs())
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        Ok(need_before_lien.saturating_sub(existing_lien))
+        // PRODUCTION KERNEL: the shortfall of the initial requirement over what
+        // capital-side equity and the account's own liens already cover.
+        V16Core::kernel_initial_margin_source_credit_needed(
+            cert.certified_initial_req,
+            no_positive_equity,
+            existing_lien,
+        )
     }
 
     fn set_insurance_reservation_for_domain(
@@ -13916,7 +15708,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if residual_after_principal_and_insurance == 0 {
             return Ok(false);
         }
-        if self.header.config.public_b_chunk_atoms.get() < residual_after_principal_and_insurance {
+        if PUBLIC_B_CHUNK_ATOMS < residual_after_principal_and_insurance {
             return Ok(true);
         }
         let capacity = self.bankruptcy_residual_single_step_capacity(
@@ -14402,58 +16194,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         effective_credit: u128,
         current_slot: u64,
     ) -> V16Result<()> {
-        let prior_counterparty_backing = source.source_lien_counterparty_backing_num.get();
-        source.source_claim_liened_num = V16PodU128::new(
-            source
-                .source_claim_liened_num
-                .get()
-                .checked_add(required_face_num)
-                .ok_or(V16Error::ArithmeticOverflow)?,
-        );
-        source.source_lien_effective_reserved = V16PodU128::new(
-            source
-                .source_lien_effective_reserved
-                .get()
-                .checked_add(effective_credit)
-                .ok_or(V16Error::ArithmeticOverflow)?,
-        );
-        match backing_source {
-            SourceCreditBackingSourceV16::Counterparty => {
-                source.source_claim_counterparty_liened_num = V16PodU128::new(
-                    source
-                        .source_claim_counterparty_liened_num
-                        .get()
-                        .checked_add(required_face_num)
-                        .ok_or(V16Error::ArithmeticOverflow)?,
-                );
-                source.source_lien_counterparty_backing_num = V16PodU128::new(
-                    source
-                        .source_lien_counterparty_backing_num
-                        .get()
-                        .checked_add(required_backing_num)
-                        .ok_or(V16Error::ArithmeticOverflow)?,
-                );
-                if prior_counterparty_backing == 0 {
-                    source.source_lien_fee_last_slot = V16PodU64::new(current_slot);
-                }
-            }
-            SourceCreditBackingSourceV16::Insurance => {
-                source.source_claim_insurance_liened_num = V16PodU128::new(
-                    source
-                        .source_claim_insurance_liened_num
-                        .get()
-                        .checked_add(required_face_num)
-                        .ok_or(V16Error::ArithmeticOverflow)?,
-                );
-                source.source_lien_insurance_backing_num = V16PodU128::new(
-                    source
-                        .source_lien_insurance_backing_num
-                        .get()
-                        .checked_add(required_backing_num)
-                        .ok_or(V16Error::ArithmeticOverflow)?,
-                );
-            }
-        }
+        // PRODUCTION KERNEL: the account record after the lien, written only on Ok.
+        *source = V16Core::kernel_account_source_lien_delta(
+            *source,
+            backing_source,
+            required_face_num,
+            required_backing_num,
+            effective_credit,
+            current_slot,
+        )?;
         Ok(())
     }
 
@@ -14778,29 +16527,56 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn account_haircut_equity(&self, account: &PortfolioV16View<'_>) -> V16Result<i128> {
-        validate_non_min_i128(account.header.pnl.get())?;
-        validate_fee_credits(account.header.fee_credits.get())?;
-        let capital = i128::try_from(account.header.capital.get())
-            .map_err(|_| V16Error::ArithmeticOverflow)?;
-        let fee_debt = i128::try_from(account.header.fee_credits.get().unsigned_abs())
-            .map_err(|_| V16Error::ArithmeticOverflow)?;
-        if account.header.pnl.get() <= 0 {
-            return capital
-                .checked_add(account.header.pnl.get())
-                .and_then(|v| v.checked_sub(fee_debt))
-                .ok_or(V16Error::ArithmeticOverflow);
+        self.account_equity_inner(account, false)
+    }
+
+    /// Haircut-order fix B (spec.md:266 kept): the equity the LIQUIDATION trigger reads.
+    /// `account_haircut_equity` counts a positive claim only once its losers have settled and
+    /// backed it, so a hedge whose loss leg settled first looked insolvent until its
+    /// counterparty was refreshed, and crank order alone decided whether it was liquidated
+    /// (tests/hedged_refresh_order_liquidation.rs). This values the claims whose losers are
+    /// still in flight as the backing they will book (see
+    /// `source_credit_state_in_flight_support_for_claim_num`); backing already lost to a
+    /// bankrupt loser that has settled is still haircut. `>= account_haircut_equity`, equal
+    /// when nothing is in flight. Never used for withdrawal, initial margin or payout.
+    fn account_liquidation_equity(&self, account: &PortfolioV16View<'_>) -> V16Result<i128> {
+        self.account_equity_inner(account, true)
+    }
+
+    /// `certified_liq_deficit` for `maintenance_req`, from `account_liquidation_equity`.
+    fn account_liquidation_deficit(
+        &self,
+        account: &PortfolioV16View<'_>,
+        maintenance_req: u128,
+    ) -> V16Result<u128> {
+        let equity = self.account_liquidation_equity(account)?;
+        Ok(V16Core::kernel_certified_liq_deficit(equity, maintenance_req))
+    }
+
+    fn account_equity_inner(
+        &self,
+        account: &PortfolioV16View<'_>,
+        in_flight: bool,
+    ) -> V16Result<i128> {
+        let pnl = account.header.pnl.get();
+        let fee_credits = account.header.fee_credits.get();
+        validate_non_min_i128(pnl)?;
+        validate_fee_credits(fee_credits)?;
+        let capital = account.header.capital.get();
+        if pnl <= 0 {
+            // PRODUCTION KERNEL: no positive PnL, so no support to read.
+            return V16Core::kernel_haircut_equity(capital, pnl, fee_credits, 0);
         }
+        // The kernel's two conversions come first, as they did before the support was read.
+        i128::try_from(capital).map_err(|_| V16Error::ArithmeticOverflow)?;
+        i128::try_from(fee_credits.unsigned_abs()).map_err(|_| V16Error::ArithmeticOverflow)?;
         let positive_support = if Self::account_has_source_claims(account)? {
-            self.account_source_realizable_support(account, account.header.pnl.get() as u128)?
+            self.account_source_support_inner(account, pnl as u128, in_flight)?
         } else {
             0
         };
-        let positive_support_i128 =
-            i128::try_from(positive_support).map_err(|_| V16Error::ArithmeticOverflow)?;
-        capital
-            .checked_add(positive_support_i128)
-            .and_then(|v| v.checked_sub(fee_debt))
-            .ok_or(V16Error::ArithmeticOverflow)
+        // PRODUCTION KERNEL: only the realizable support of positive PnL counts.
+        V16Core::kernel_haircut_equity(capital, pnl, fee_credits, positive_support)
     }
 
     fn ensure_account_source_claim_market_id(
@@ -14903,27 +16679,19 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         lp: &mut PortfolioV16ViewMut<'_>,
         principal_atoms: u128,
     ) -> V16Result<u128> {
-        if principal_atoms == 0 {
-            return Ok(0);
-        }
-        let crystallized = trader.header.residual_crystallized_loss_atoms_total.get();
-        let spent = trader.header.residual_spent_principal_atoms_total.get();
-        let available = crystallized
-            .checked_sub(spent)
-            .ok_or(V16Error::CounterUnderflow)?;
-        let credit = available.min(principal_atoms);
+        // PRODUCTION KERNEL: the reward-credit core (what the trader may still
+        // spend, capped by the principal, and the equal rise of both totals).
+        let (credit, spent, received) = V16Core::kernel_residual_reward_credit(
+            trader.header.residual_crystallized_loss_atoms_total.get(),
+            trader.header.residual_spent_principal_atoms_total.get(),
+            lp.header.residual_received_atoms_total.get(),
+            principal_atoms,
+        )?;
         if credit == 0 {
             return Ok(0);
         }
-        trader.header.residual_spent_principal_atoms_total =
-            V16PodU128::new(spent.checked_add(credit).ok_or(V16Error::CounterOverflow)?);
-        lp.header.residual_received_atoms_total = V16PodU128::new(
-            lp.header
-                .residual_received_atoms_total
-                .get()
-                .checked_add(credit)
-                .ok_or(V16Error::CounterOverflow)?,
-        );
+        trader.header.residual_spent_principal_atoms_total = V16PodU128::new(spent);
+        lp.header.residual_received_atoms_total = V16PodU128::new(received);
         Ok(credit)
     }
 
@@ -14962,7 +16730,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         asset_index: usize,
     ) -> V16Result<()> {
         let config = self.header.config.try_to_runtime_shape()?;
-        let price = self.asset_state(asset_index)?.effective_price;
+        let price = self.asset_state_wire(asset_index)?.effective_price.get();
         let long_principal = Self::increased_initial_margin_principal(
             config,
             trade_preflight.long_old_abs_q,
@@ -15170,20 +16938,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             } else {
                 None
             };
-            self.header.pnl_pos_tot = V16PodU128::new(
-                self.header
-                    .pnl_pos_tot
-                    .get()
-                    .checked_add(increase)
-                    .ok_or(V16Error::ArithmeticOverflow)?,
-            );
-            self.header.pnl_pos_bound_tot_num = V16PodU128::new(
-                self.header
-                    .pnl_pos_bound_tot_num
-                    .get()
-                    .checked_add(increase_num)
-                    .ok_or(V16Error::ArithmeticOverflow)?,
-            );
+            // PRODUCTION KERNEL: the exact and the bound total rise together.
+            let (pnl_pos_tot, pnl_pos_bound_tot_num) = V16Core::kernel_pnl_totals_after_increase(
+                self.header.pnl_pos_tot.get(),
+                self.header.pnl_pos_bound_tot_num.get(),
+                increase,
+                increase_num,
+            )?;
+            self.header.pnl_pos_tot = V16PodU128::new(pnl_pos_tot);
+            self.header.pnl_pos_bound_tot_num = V16PodU128::new(pnl_pos_bound_tot_num);
             if let Some(domain) = increase_domain {
                 self.ensure_account_source_claim_market_id(account, domain)?;
                 let source = account.source_domain_mut_or_insert(domain)?;
@@ -15225,47 +16988,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     .checked_sub(decrease)
                     .ok_or(V16Error::CounterUnderflow)?,
             );
-            let next_bound_num = self
-                .header
-                .pnl_pos_bound_tot_num
-                .get()
-                .saturating_sub(decrease_num);
             let exact_min_num = V16Core::bound_num_from_amount(self.header.pnl_pos_tot.get())?;
-            self.header.pnl_pos_bound_tot_num = V16PodU128::new(next_bound_num.max(exact_min_num));
-            self.header.pnl_matured_pos_tot = V16PodU128::new(
-                self.header
-                    .pnl_matured_pos_tot
-                    .get()
-                    .min(self.header.pnl_pos_tot.get()),
-            );
+            // PRODUCTION KERNEL: the bound falls but still covers the exact total;
+            // the matured total is capped by it.
+            let (pnl_pos_bound_tot_num, pnl_matured_pos_tot) =
+                V16Core::kernel_pnl_bounds_after_decrease(
+                    self.header.pnl_pos_bound_tot_num.get(),
+                    decrease_num,
+                    exact_min_num,
+                    self.header.pnl_matured_pos_tot.get(),
+                    self.header.pnl_pos_tot.get(),
+                );
+            self.header.pnl_pos_bound_tot_num = V16PodU128::new(pnl_pos_bound_tot_num);
+            self.header.pnl_matured_pos_tot = V16PodU128::new(pnl_matured_pos_tot);
         }
         self.header.pnl_pos_bound_tot = V16PodU128::new(V16Core::amount_from_bound_num(
             self.header.pnl_pos_bound_tot_num.get(),
         )?);
 
-        let old_negative = account.header.pnl.get() < 0;
-        let new_negative = new_pnl < 0;
-        match (old_negative, new_negative) {
-            (false, true) => {
-                self.header.negative_pnl_account_count = V16PodU64::new(
-                    self.header
-                        .negative_pnl_account_count
-                        .get()
-                        .checked_add(1)
-                        .ok_or(V16Error::CounterOverflow)?,
-                );
-            }
-            (true, false) => {
-                self.header.negative_pnl_account_count = V16PodU64::new(
-                    self.header
-                        .negative_pnl_account_count
-                        .get()
-                        .checked_sub(1)
-                        .ok_or(V16Error::CounterUnderflow)?,
-                );
-            }
-            _ => {}
-        }
+        // PRODUCTION KERNEL: the count of accounts with negative PnL follows the
+        // sign of this account's PnL.
+        self.header.negative_pnl_account_count =
+            V16PodU64::new(V16Core::kernel_negative_pnl_account_count(
+                self.header.negative_pnl_account_count.get(),
+                account.header.pnl.get(),
+                new_pnl,
+            )?);
         Self::sync_unattributed_loss_lock(account, new_pnl, loss_domain)?;
         account.header.pnl = V16PodI128::new(new_pnl);
         account.header.health_cert.valid = 0;
@@ -15603,7 +17351,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let remaining_loss = old_loss
             .checked_sub(support_consumed)
             .ok_or(V16Error::ArithmeticOverflow)?;
-        let mut junior_face_burned = if let Some(domain) = source_support_domain {
+        let burn_candidate = if let Some(domain) = source_support_domain {
             self.consume_source_domain_credit_for_effective_not_atomic(domain, support_consumed)?
                 .face_burn
                 .min(new_face_support)
@@ -15617,29 +17365,19 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 .ok_or(V16Error::ArithmeticOverflow)?;
             self.face_claim_to_burn_for_support(support_consumed, residual, junior_bound)?
         };
-        if (source_support_domain.is_none()
-            && decode_market_mode(self.header.mode)? == MarketModeV16::Live)
-            || remaining_loss != 0
-        {
-            // Burn only the part of the gain EXCEEDING the outstanding loss. The part
-            // that merely NETS against the loss is the counterparty's loss being
-            // realized against a debt already owed, so it needs no source backing.
-            // Burning it made an underwater account permanently unrecoverable.
-            junior_face_burned = new_face_support.saturating_sub(old_loss);
-        }
-        if junior_face_burned > new_face_support {
-            return Err(V16Error::ArithmeticOverflow);
-        }
-        let retained_face = new_face_support
-            .checked_sub(junior_face_burned)
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        let retained_i128 =
-            i128::try_from(retained_face).map_err(|_| V16Error::ArithmeticOverflow)?;
-        let remaining_i128 =
-            i128::try_from(remaining_loss).map_err(|_| V16Error::ArithmeticOverflow)?;
-        let new_pnl = retained_i128
-            .checked_sub(remaining_i128)
-            .ok_or(V16Error::ArithmeticOverflow)?;
+        let burn_all = source_support_domain.is_none()
+            && decode_market_mode(self.header.mode)? == MarketModeV16::Live;
+        // PRODUCTION KERNEL: the face a gain keeps against an outstanding loss, and
+        // the PnL it leaves. Burn only the part of the gain EXCEEDING the
+        // outstanding loss: burning the part that nets against the loss made an
+        // underwater account permanently unrecoverable.
+        let (junior_face_burned, new_pnl) = V16Core::kernel_gain_against_loss_after_support(
+            new_face_support,
+            burn_candidate,
+            burn_all,
+            old_loss,
+            remaining_loss,
+        )?;
         if new_pnl > 0 {
             if let Some(domain) = source_domain {
                 self.set_account_pnl_with_source(account, new_pnl, domain)?;
@@ -15881,29 +17619,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
             return self.book_realized_loss_backing_for_domain_not_atomic(domain, booked);
         }
+        // PRODUCTION KERNEL: the new loss is paid from capital that earlier losses
+        // left free, and realized. Same `backing` as above (same inputs).
+        let (_, capital, c_tot, new_pnl) = V16Core::kernel_capital_backed_loss_reservation(
+            negative_before,
+            negative_after,
+            account.header.capital.get(),
+            self.header.c_tot.get(),
+            account.header.pnl.get(),
+        )?;
         let vault_before = self.header.vault.get();
-        account.header.capital = V16PodU128::new(
-            account
-                .header
-                .capital
-                .get()
-                .checked_sub(backing)
-                .ok_or(V16Error::CounterUnderflow)?,
-        );
-        self.header.c_tot = V16PodU128::new(
-            self.header
-                .c_tot
-                .get()
-                .checked_sub(backing)
-                .ok_or(V16Error::CounterUnderflow)?,
-        );
-        let backing_i128 = i128::try_from(backing).map_err(|_| V16Error::ArithmeticOverflow)?;
-        let new_pnl = account
-            .header
-            .pnl
-            .get()
-            .checked_add(backing_i128)
-            .ok_or(V16Error::ArithmeticOverflow)?;
+        account.header.capital = V16PodU128::new(capital);
+        self.header.c_tot = V16PodU128::new(c_tot);
         self.set_account_pnl(account, new_pnl)?;
         TokenValueFlowProofV16::account_capital_to_realized_loss(
             backing,
@@ -15935,11 +17662,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// v2.2: called only from the narrowed split (creditor claims final), see the caller.
     fn resolved_loss_backing_capacity_num(&self, domain: usize) -> V16Result<u128> {
         let source = self.source_credit_for_domain(domain)?;
-        let support_gap_num = source.positive_claim_bound_num.saturating_sub(
-            V16Core::available_backing_num_for_source_credit_state(source)?,
-        );
+        let available_backing_num = V16Core::available_backing_num_for_source_credit_state(source)?;
         if decode_bool(self.header.payout_snapshot_captured)? {
-            return Ok(support_gap_num);
+            // PRODUCTION KERNEL: after the snapshot only the support gap is credited.
+            return V16Core::kernel_resolved_loss_backing_capacity(
+                source.positive_claim_bound_num,
+                available_backing_num,
+                true,
+                false,
+                source.provider_receivable_num,
+            );
         }
         let bucket = self.backing_bucket_for_domain(domain)?;
         // v2.2 adaptation: upstream tests `fresh_unliened_backing_num != 0 ||
@@ -15955,15 +17687,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             SideV16::Long => slot.provider_principal_long.get(),
             SideV16::Short => slot.provider_principal_short.get(),
         };
-        if bucket.status == BackingBucketStatusV16::Fresh
+        let live_funded_bucket = bucket.status == BackingBucketStatusV16::Fresh
             && bucket.expiry_slot > self.header.current_slot.get()
-            && (provider_principal_num != 0 || source.provider_receivable_num != 0)
-        {
-            return Ok(u128::MAX);
-        }
-        support_gap_num
-            .checked_add(source.provider_receivable_num)
-            .ok_or(V16Error::ArithmeticOverflow)
+            && (provider_principal_num != 0 || source.provider_receivable_num != 0);
+        // PRODUCTION KERNEL: the whole loss for live funded backing, otherwise the
+        // support gap plus the provider receivable.
+        V16Core::kernel_resolved_loss_backing_capacity(
+            source.positive_claim_bound_num,
+            available_backing_num,
+            false,
+            live_funded_bucket,
+            source.provider_receivable_num,
+        )
     }
 
     /// Whether `book_realized_loss_backing_for_domain_not_atomic` can book into `domain` now:
@@ -16027,7 +17762,52 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // claims instead of recreating ownerless source backing. Impaired
             // provider buckets likewise leave new losses as junior support.
             // (upstream 0b861efb)
-            self.credit_post_snapshot_residual_not_atomic(amount)?;
+            //
+            // upstream 5e3af071: except for what a provider fronted here and was not
+            // repaid. That part of the late debt is owed to the provider, so a terminal
+            // domain that is not Impaired takes min(provider receivable, provider
+            // principal - fresh reserved backing) as backing, until the payout snapshot
+            // is captured. The receivable alone over-counts (it includes consumed
+            // loser-paid backing), so it is capped by what the provider is still out.
+            // v2.2: "principal" is the S10 mirror; the source part is rounded UP to a
+            // whole atom (as in the creditor-final split below) and booked only if the
+            // bucket can take backing now.
+            let refill_atoms = if self.backing_bucket_for_domain(domain)?.status
+                != BackingBucketStatusV16::Impaired
+                && !decode_bool(self.header.payout_snapshot_captured)?
+                && self.loss_domain_accepts_realized_backing(domain)?
+            {
+                let source = self.source_credit_for_domain(domain)?;
+                // PRODUCTION KERNEL: what the provider fronted and was not repaid.
+                let refill_num = V16Core::kernel_terminal_provider_refill_capacity(
+                    source.provider_receivable_num,
+                    self.provider_principal_for_domain(domain)?,
+                    source.fresh_reserved_backing_num,
+                );
+                amount.min(
+                    refill_num
+                        .checked_add(BOUND_SCALE - 1)
+                        .ok_or(V16Error::ArithmeticOverflow)?
+                        / BOUND_SCALE,
+                )
+            } else {
+                0
+            };
+            if refill_atoms != 0 {
+                let expiry_slot = self.fresh_counterparty_backing_expiry_slot(domain)?;
+                self.add_fresh_counterparty_backing_unchecked(
+                    domain,
+                    refill_atoms
+                        .checked_mul(BOUND_SCALE)
+                        .ok_or(V16Error::ArithmeticOverflow)?,
+                    expiry_slot,
+                )?;
+            }
+            self.credit_post_snapshot_residual_not_atomic(
+                amount
+                    .checked_sub(refill_atoms)
+                    .ok_or(V16Error::CounterUnderflow)?,
+            )?;
         } else {
             // F-LIVE-2 (v22live; upstream 13ebf86b / #216, narrowed): in Live, an Impaired bucket
             // (a lapsed one that still carries liens) cannot take new backing. The loss then stays
@@ -16921,11 +18701,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             certified_equity: equity,
             certified_initial_req: initial_req,
             certified_maintenance_req: maintenance_req,
-            certified_liq_deficit: if equity < 0 {
-                equity.unsigned_abs()
-            } else {
-                maintenance_req.saturating_sub(equity as u128)
-            },
+            // haircut-order fix B: the trigger counts in-flight backing
+            certified_liq_deficit: self.account_liquidation_deficit(account, maintenance_req)?,
             certified_worst_case_loss: worst_case_loss,
             cert_oracle_epoch: self.header.oracle_epoch.get(),
             cert_funding_epoch: self.header.funding_epoch.get(),
@@ -17011,7 +18788,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             let leg = account.header.legs[slot].try_to_runtime()?;
             let bit = active_bitmap_get(bitmap, slot);
             if slot >= active_leg_cap {
-                if bit || !leg.is_empty() {
+                if bit || !decoded_leg_slot_is_empty(&account.header.legs[slot]) {
                     return Err(V16Error::HiddenLeg);
                 }
                 slot += 1;
@@ -17021,7 +18798,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 return Err(V16Error::HiddenLeg);
             }
             if !leg.active {
-                if !leg.is_empty() {
+                if !decoded_leg_slot_is_empty(&account.header.legs[slot]) {
                     return Err(V16Error::HiddenLeg);
                 }
                 slot += 1;
@@ -17157,11 +18934,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             certified_equity: equity,
             certified_initial_req: initial_req,
             certified_maintenance_req: maintenance_req,
-            certified_liq_deficit: if equity < 0 {
-                equity.unsigned_abs()
-            } else {
-                maintenance_req.saturating_sub(equity as u128)
-            },
+            // haircut-order fix B: the trigger counts in-flight backing
+            certified_liq_deficit: self
+                .account_liquidation_deficit(&account.as_view(), maintenance_req)?,
             certified_worst_case_loss: worst_case_loss,
             cert_oracle_epoch: self.header.oracle_epoch.get(),
             cert_funding_epoch: self.header.funding_epoch.get(),
@@ -17404,55 +19179,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         target: u128,
         endpoint_loss_atom_budget: u128,
     ) -> V16Result<AccountBSettlementChunkV16> {
-        if target < leg.b_snap {
-            return Err(V16Error::RecoveryRequired);
-        }
-        let b_remaining = target - leg.b_snap;
-        if b_remaining == 0 {
-            return Ok(AccountBSettlementChunkV16 {
-                delta_b: 0,
-                loss: 0,
-                new_remainder: leg.b_rem,
-                remaining_after: 0,
-            });
-        }
-        if leg.loss_weight == 0 || endpoint_loss_atom_budget == 0 {
-            return Err(V16Error::RecoveryRequired);
-        }
-        // Both limits are collateral atoms. Convert that atom budget to the
-        // corresponding B-index delta exactly once through loss_weight below.
-        let limit = self
-            .header
-            .config
-            .public_b_chunk_atoms
-            .get()
-            .min(endpoint_loss_atom_budget);
-        let max_num = limit
-            .checked_add(1)
-            .and_then(|v| v.checked_mul(SOCIAL_LOSS_DEN))
-            .and_then(|v| v.checked_sub(1))
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        if leg.b_rem > max_num {
-            return Err(V16Error::RecoveryRequired);
-        }
-        let max_delta_by_loss = (max_num - leg.b_rem) / leg.loss_weight;
-        let delta_b = b_remaining.min(max_delta_by_loss);
-        if delta_b == 0 {
-            return Err(V16Error::RecoveryRequired);
-        }
-        let num = leg
-            .loss_weight
-            .checked_mul(delta_b)
-            .and_then(|v| v.checked_add(leg.b_rem))
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        let loss = num / SOCIAL_LOSS_DEN;
-        let new_remainder = num % SOCIAL_LOSS_DEN;
-        Ok(AccountBSettlementChunkV16 {
-            delta_b,
-            loss,
-            new_remainder,
-            remaining_after: b_remaining - delta_b,
-        })
+        // PRODUCTION KERNEL: one bounded step of the leg's share of a residual.
+        V16Core::kernel_b_settlement_chunk(
+            leg.b_snap,
+            leg.b_rem,
+            leg.loss_weight,
+            target,
+            PUBLIC_B_CHUNK_ATOMS,
+            endpoint_loss_atom_budget,
+        )
     }
 
     fn account_b_settlement_chunk(
@@ -17530,6 +19265,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
         account.validate_with_market(&self.as_view())?;
         self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
+        self.settle_account_side_effects_after_kf_not_atomic(account, b_loss_atom_budget)
+    }
+
+    /// What `settle_account_side_effects_not_atomic` does once every leg's K/F is
+    /// settled: B in chunks, then negative PnL from principal. Always inlined, so
+    /// that function compiles to what it was.
+    #[inline(always)]
+    fn settle_account_side_effects_after_kf_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        b_loss_atom_budget: u128,
+    ) -> V16Result<PermissionlessProgressOutcomeV16> {
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
@@ -17582,14 +19329,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn require_asset_accruable(&self, asset_index: usize) -> V16Result<()> {
-        match self.asset_state(asset_index)?.lifecycle {
+        match decode_asset_lifecycle(self.asset_state_wire(asset_index)?.lifecycle)? {
             AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly => Ok(()),
             _ => Err(V16Error::LockActive),
         }
     }
 
     fn require_asset_mark_pushable(&self, asset_index: usize) -> V16Result<()> {
-        match self.asset_state(asset_index)?.lifecycle {
+        match decode_asset_lifecycle(self.asset_state_wire(asset_index)?.lifecycle)? {
             AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly => Ok(()),
             _ => Err(V16Error::LockActive),
         }
@@ -17646,6 +19393,23 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(false)
     }
 
+    /// The quiet-market rule for an empty-asset oracle anchor reset, scoped to the asset being
+    /// reset. Asset 0's profile is mirrored into the market's base config, so resetting it still
+    /// needs the whole market quiet (unchanged). Any other asset only needs to be quiet itself:
+    /// once it holds no positions, stale legs, loss or backing state, no account's PnL,
+    /// certificate or loss attribution reads its oracle. The market-wide bankruptcy, threshold
+    /// stress and recovery locks still block every asset. Matches upstream percolator-prog
+    /// 780e1138 (#447), which scopes the wrapper check the same way.
+    fn oracle_reset_blocked_for_asset(&self, asset_index: usize) -> V16Result<bool> {
+        if asset_index == 0 {
+            return self.group_has_position_or_loss_state_for_oracle_reset();
+        }
+        Ok(bankruptcy_hlock_is_active(self.header.bankruptcy_hlock_active)
+            || decode_bool(self.header.threshold_stress_active)?
+            || self.header.recovery_reason.try_to_runtime()?.is_some()
+            || self.asset_local_has_position_or_loss_state(asset_index)?)
+    }
+
     pub fn set_asset_raw_oracle_target_not_atomic(
         &mut self,
         asset_index: usize,
@@ -17656,7 +19420,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
     /// Stages distinct per-asset oracle targets and validates the resulting market once. A batch
     /// is one committed observation event, so any number of changed targets advances the global
-    /// oracle epoch exactly once.
+    /// oracle epoch exactly once. A changed target restarts the asset's price-cap anchor
+    /// (`fund_px_last`) at its current effective price, as the path accrual does when it is given
+    /// a new target.
     pub fn set_asset_raw_oracle_targets_not_atomic(
         &mut self,
         targets: &[(usize, u64)],
@@ -17681,7 +19447,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 }
                 prior += 1;
             }
-            changed |= self.asset_state(asset_index)?.raw_oracle_target_price != target;
+            changed |= self.asset_state_wire(asset_index)?.raw_oracle_target_price.get() != target;
             i += 1;
         }
 
@@ -17698,6 +19464,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         };
         for &(asset_index, target) in targets {
             let mut asset = self.asset_state(asset_index)?;
+            if asset.raw_oracle_target_price != target {
+                // A new target starts a new trajectory: the path accrual's price-cap anchor is the
+                // mark at which the target took effect, as when the path accrual is given the new
+                // target itself (INV-045). Kept from an earlier target, the anchor let one path step
+                // move the mark by `anchor / mark` times the per-target rate.
+                asset.fund_px_last = asset.effective_price;
+            }
             asset.raw_oracle_target_price = target;
             self.set_asset_state(asset_index, asset)?;
         }
@@ -17723,7 +19496,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         let mut asset = self.asset_state(asset_index)?;
         if asset.lifecycle != AssetLifecycleV16::Active
-            || self.group_has_position_or_loss_state_for_oracle_reset()?
+            || self.oracle_reset_blocked_for_asset(asset_index)?
         {
             return Err(V16Error::LockActive);
         }
@@ -17997,17 +19770,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if segment_dt == 0 {
                 return Err(V16Error::NonProgress);
             }
-            let price_diff = effective_price.abs_diff(old.effective_price) as u128;
-            let lhs = price_diff
-                .checked_mul(MAX_MARGIN_BPS as u128)
-                .ok_or(V16Error::ArithmeticOverflow)?;
-            let rhs = (config.max_price_move_bps_per_slot as u128)
-                .checked_mul(segment_dt as u128)
-                .and_then(|v| v.checked_mul(old.effective_price as u128))
-                .ok_or(V16Error::ArithmeticOverflow)?;
-            if lhs > rhs {
-                return Err(V16Error::RecoveryRequired);
-            }
+            // PRODUCTION KERNEL: the price-move cap of the segment.
+            V16Core::kernel_accrual_price_move_within_cap(
+                old.effective_price,
+                effective_price,
+                config.max_price_move_bps_per_slot,
+                segment_dt,
+            )?;
             if !protective_progress_committed {
                 return Err(V16Error::NonProgress);
             }
@@ -18024,14 +19793,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // over-realized by ADL_ONE/a_side (see issue #114).
         // fix/v21-funding-precision: keep the funding numerator unfloored; the per-side F
         // deltas are rounded once, in `kernel_funding_index_deltas`.
-        let funding_num = if activity.funding_active {
-            funding_rate_e9
-                .checked_mul(segment_dt as i128)
-                .and_then(|v| v.checked_mul(effective_price as i128))
-                .ok_or(V16Error::ArithmeticOverflow)?
-        } else {
-            0
-        };
+        // PRODUCTION KERNEL: the segment's funding amount.
+        let funding_num = V16Core::kernel_accrual_funding_num(
+            funding_rate_e9,
+            segment_dt,
+            effective_price,
+            activity.funding_active,
+        )?;
         let (k_delta_long, k_delta_short, _, _) = V16Core::kernel_adl_scaled_accrual_index_deltas(
             price_delta,
             0,
@@ -18283,6 +20051,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.band_prepare_accrual(asset_index, asset, &config, segment_end_slot)?;
         asset = reanchored;
         let target_changed = asset.raw_oracle_target_price != raw_oracle_target_price;
+        // A new target on the same side of the mark keeps the sub-atom carry; only a reversal
+        // (or a first target) restarts it. Resetting on every change pins a low mark whose
+        // `anchor * cap` is below one atom while the oracle keeps reporting new prices.
+        let old_target = asset.raw_oracle_target_price;
+        let same_direction = old_target != 0
+            && ((old_target > asset.effective_price
+                && raw_oracle_target_price > asset.effective_price)
+                || (old_target < asset.effective_price
+                    && raw_oracle_target_price < asset.effective_price));
+        let carry_must_restart = target_changed && !same_direction;
         let price_cap_anchor = if target_changed {
             asset.effective_price
         } else {
@@ -18309,7 +20087,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if step.effective_price == 0
                 || step.effective_price > MAX_ORACLE_PRICE
                 || step.funding_rate_e9.unsigned_abs() > config.max_abs_funding_e9_per_slot as u128
-                || (index == 0 && target_changed && step.price_move_remainder_before_bps_num != 0)
+                || (index == 0
+                    && carry_must_restart
+                    && step.price_move_remainder_before_bps_num != 0)
                 || step.price_move_remainder_before_bps_num != expected_remainder
             {
                 return Err(V16Error::InvalidConfig);
@@ -18390,13 +20170,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
             let price_delta = step.effective_price as i128 - asset.effective_price as i128;
             // fix/v21-funding-precision: unfloored numerator (see `kernel_funding_index_deltas`).
-            let funding_num = if activity.funding_active {
-                step.funding_rate_e9
-                    .checked_mul(step.effective_price as i128)
-                    .ok_or(V16Error::ArithmeticOverflow)?
-            } else {
-                0
-            };
+            // PRODUCTION KERNEL: the step's funding amount (one slot).
+            let funding_num = V16Core::kernel_accrual_funding_num(
+                step.funding_rate_e9,
+                1,
+                step.effective_price,
+                activity.funding_active,
+            )?;
             let (k_delta_long, k_delta_short, _, _) =
                 V16Core::kernel_adl_scaled_accrual_index_deltas(
                     price_delta,
@@ -19003,11 +20783,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             let released_obligation_asset = self.auto_crank_selected_assets(&account.as_view())?.4;
             if let Some(asset_index) = released_obligation_asset {
                 self.validate_unconfigured_market_tail()?;
-                self.forfeit_recovery_leg_not_atomic(
-                    account,
-                    asset_index,
-                    self.header.config.public_b_chunk_atoms.get(),
-                )?;
+                self.forfeit_recovery_leg_not_atomic(account, asset_index, PUBLIC_B_CHUNK_ATOMS)?;
                 self.validate_shape_audit_scan()?;
                 account.validate_with_market(&self.as_view())?;
                 return Ok(AutoCrankResultV16 {
@@ -19061,11 +20837,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if let Some(asset_index) = released_obligation_asset {
                 self.validate_unconfigured_market_tail()?;
                 let advanced =
-                    if self.asset_state(asset_index)?.lifecycle == AssetLifecycleV16::Recovery {
+                    if decode_asset_lifecycle(self.asset_state_wire(asset_index)?.lifecycle)?
+                        == AssetLifecycleV16::Recovery
+                    {
                         self.forfeit_recovery_leg_not_atomic(
                             account,
                             asset_index,
-                            self.header.config.public_b_chunk_atoms.get(),
+                            PUBLIC_B_CHUNK_ATOMS,
                         )?;
                         true
                     } else {
@@ -19152,7 +20930,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // the first supplied observation to give the refresh a price.
                 let (ai, obs) = match asset_index {
                     Some(i) => {
-                        if self.asset_state(i)?.lifecycle == AssetLifecycleV16::Recovery {
+                        if decode_asset_lifecycle(self.asset_state_wire(i)?.lifecycle)?
+                            == AssetLifecycleV16::Recovery
+                        {
                             return Ok(AutoCrankResultV16 {
                                 selected: plan,
                                 outcome: AutoCrankOutcomeV16::Progressed(
@@ -19351,7 +21131,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 match self.refresh_account_and_certify_not_atomic(
                     account,
                     Some((request.asset_index, request.effective_price)),
-                    self.header.config.public_b_chunk_atoms.get(),
+                    PUBLIC_B_CHUNK_ATOMS,
                     true,
                     &mut s10_budget,
                 )? {
@@ -19393,11 +21173,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // lands on the gain it offsets instead of arriving as a debt the gain must cure
                 // (upstream #172, 137662a9). No S10 budget: only the refresh crank grants one.
                 self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
-                let out = self.settle_account_b_chunk(
-                    account,
-                    asset_index,
-                    self.header.config.public_b_chunk_atoms.get(),
-                )?;
+                let out =
+                    self.settle_account_b_chunk(account, asset_index, PUBLIC_B_CHUNK_ATOMS)?;
                 return Ok(PermissionlessProgressOutcomeV16::AccountBChunk(out));
             }
             PermissionlessCrankActionV16::Liquidate(_) => {
@@ -19468,7 +21245,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
         self.validate_unconfigured_market_tail()?;
         if now_slot < self.header.current_slot.get()
-            || self.asset_state(asset_index)?.lifecycle != AssetLifecycleV16::Recovery
+            || decode_asset_lifecycle(self.asset_state_wire(asset_index)?.lifecycle)?
+                != AssetLifecycleV16::Recovery
             || Self::active_leg_slot_for_asset(&account.as_view(), asset_index)?.is_none()
         {
             return Err(V16Error::NonProgress);
@@ -19489,7 +21267,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let outcome = match self.refresh_account_and_certify_not_atomic(
             account,
             None,
-            self.header.config.public_b_chunk_atoms.get(),
+            PUBLIC_B_CHUNK_ATOMS,
             true,
             &mut 0u8,
         )? {
@@ -19666,10 +21444,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if self.header.config.band_bps.get() == 0 || cap == 0 {
             return Ok(false);
         }
-        let asset = self.asset_state(asset_index)?;
+        let asset = self.asset_state_wire(asset_index)?;
         let count = match side {
-            SideV16::Long => asset.stored_pos_count_long,
-            SideV16::Short => asset.stored_pos_count_short,
+            SideV16::Long => asset.stored_pos_count_long.get(),
+            SideV16::Short => asset.stored_pos_count_short.get(),
         };
         Ok(count >= cap)
     }
@@ -19701,6 +21479,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(notional.saturating_mul(2) < min)
     }
 
+    /// The ADL-effective quantity of a current-epoch leg with signed raw
+    /// basis `raw_q` on `asset`: zero without a position. Every stored leg is
+    /// based at `ADL_ONE` (#449).
+    fn effective_abs_q_for_raw_basis(asset: AssetStateV16, raw_q: i128) -> V16Result<u128> {
+        let current_a = match raw_q.signum() {
+            1 => asset.a_long,
+            -1 => asset.a_short,
+            _ => return Ok(0),
+        };
+        V16Core::kernel_adl_effective_quantity_ceil(raw_q.unsigned_abs(), ADL_ONE, current_a)
+    }
+
     fn asset_state(&self, asset_index: usize) -> V16Result<AssetStateV16> {
         if asset_index >= self.header.config.max_market_slots.get() as usize
             || asset_index >= self.markets.len()
@@ -19708,6 +21498,110 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::InvalidLeg);
         }
         self.markets[asset_index].engine.asset.try_to_runtime()
+    }
+
+    /// `asset_state` without building the 54-field runtime value: the same bounds check and
+    /// the same validation errors (`validate_wire_only`), for readers that need a few raw fields.
+    fn asset_state_wire(&self, asset_index: usize) -> V16Result<&AssetStateV16Account> {
+        if asset_index >= self.header.config.max_market_slots.get() as usize
+            || asset_index >= self.markets.len()
+        {
+            return Err(V16Error::InvalidLeg);
+        }
+        let asset = &self.markets[asset_index].engine.asset;
+        asset.validate_wire_only()?;
+        Ok(asset)
+    }
+
+    /// Test hook for tests/asset_state_wire_readers.rs (`--features fuzz`): six of the readers
+    /// that moved to `asset_state_wire` (the risk-change gate, live-reducible, side mode, band
+    /// side full, target lag, and the zero-OI reset predicate), each next to its old body on the
+    /// full `asset_state` decode. The remaining converted sites are single raw field reads.
+    /// Returns (new, old) pairs as debug strings so the test can compare whole `Result`s.
+    #[cfg(all(not(kani), feature = "fuzz"))]
+    pub fn asset_wire_readers_vs_reference_for_test(
+        &self,
+        asset_index: usize,
+    ) -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)> {
+        use alloc::format;
+        let mut out = alloc::vec::Vec::new();
+        out.push((
+            format!("{:?}", self.require_asset_risk_change_allowed(asset_index, true)),
+            format!(
+                "{:?}",
+                self.asset_state(asset_index).and_then(|asset| {
+                    if asset.a_long != ADL_ONE || asset.a_short != ADL_ONE {
+                        return Err(V16Error::AdlReduceOnly);
+                    }
+                    asset_risk_increase_gate(asset.lifecycle, asset.mode_long, asset.mode_short)
+                })
+            ),
+        ));
+        out.push((
+            format!("{:?}", self.require_asset_live_reducible(asset_index)),
+            format!(
+                "{:?}",
+                self.asset_state(asset_index).and_then(|asset| match asset.lifecycle {
+                    AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly => Ok(()),
+                    _ => Err(V16Error::LockActive),
+                })
+            ),
+        ));
+        for side in [SideV16::Long, SideV16::Short] {
+            out.push((
+                format!("{:?}", self.side_mode_for(asset_index, side)),
+                format!(
+                    "{:?}",
+                    self.asset_state(asset_index).map(|asset| match side {
+                        SideV16::Long => asset.mode_long,
+                        SideV16::Short => asset.mode_short,
+                    })
+                ),
+            ));
+            let cap = self.header.config.band_max_positions_per_side.get();
+            out.push((
+                format!("{:?}", self.band_side_is_full(asset_index, side)),
+                format!(
+                    "{:?}",
+                    if self.header.config.band_bps.get() == 0 || cap == 0 {
+                        Ok(false)
+                    } else {
+                        self.asset_state(asset_index).map(|asset| {
+                            (match side {
+                                SideV16::Long => asset.stored_pos_count_long,
+                                SideV16::Short => asset.stored_pos_count_short,
+                            }) >= cap
+                        })
+                    }
+                ),
+            ));
+        }
+        out.push((
+            format!("{:?}", self.asset_state_wire(asset_index).and_then(zero_oi_reset_sides)),
+            format!(
+                "{:?}",
+                self.asset_state(asset_index).map(|asset| {
+                    let reset_long = asset.oi_eff_long_q == 0
+                        && asset.pending_obligation_count_long == 0
+                        && asset.mode_long != SideModeV16::ResetPending
+                        && (asset.stored_pos_count_long != 0 || asset.a_long != ADL_ONE);
+                    let reset_short = asset.oi_eff_short_q == 0
+                        && asset.pending_obligation_count_short == 0
+                        && asset.mode_short != SideModeV16::ResetPending
+                        && (asset.stored_pos_count_short != 0 || asset.a_short != ADL_ONE);
+                    (reset_long, reset_short)
+                })
+            ),
+        ));
+        out.push((
+            format!("{:?}", self.asset_has_target_effective_lag(asset_index)),
+            format!(
+                "{:?}",
+                self.asset_state(asset_index)
+                    .map(|asset| asset.raw_oracle_target_price != asset.effective_price)
+            ),
+        ));
+        out
     }
 
     fn set_asset_state(&mut self, asset_index: usize, asset: AssetStateV16) -> V16Result<()> {
@@ -19742,12 +21636,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if !risk_increasing {
             return Ok(());
         }
-        let asset = self.asset_state(asset_index)?;
-        if asset.a_long != ADL_ONE || asset.a_short != ADL_ONE {
+        let asset = self.asset_state_wire(asset_index)?;
+        if asset.a_long.get() != ADL_ONE || asset.a_short.get() != ADL_ONE {
             // P2b E7: distinct from LockActive so clients can say "close-only (ADL)".
             return Err(V16Error::AdlReduceOnly);
         }
-        asset_risk_increase_gate(asset.lifecycle, asset.mode_long, asset.mode_short)
+        asset_risk_increase_gate(
+            decode_asset_lifecycle(asset.lifecycle)?,
+            decode_side_mode(asset.mode_long)?,
+            decode_side_mode(asset.mode_short)?,
+        )
     }
 
     fn require_position_route_adl_safe(
@@ -19922,8 +21820,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn require_asset_live_reducible(&self, asset_index: usize) -> V16Result<()> {
-        let asset = self.asset_state(asset_index)?;
-        match asset.lifecycle {
+        let asset = self.asset_state_wire(asset_index)?;
+        match decode_asset_lifecycle(asset.lifecycle)? {
             AssetLifecycleV16::Active | AssetLifecycleV16::DrainOnly => Ok(()),
             _ => Err(V16Error::LockActive),
         }
@@ -19990,6 +21888,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             || asset.b_epoch_start_short_num != 0
             || asset.oi_eff_long_q != 0
             || asset.oi_eff_short_q != 0
+            || asset.raw_basis_sum_long_q != 0
+            || asset.raw_basis_sum_short_q != 0
             || asset.stored_pos_count_long != 0
             || asset.stored_pos_count_short != 0
             || asset.stale_account_count_long != 0
@@ -20029,8 +21929,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn side_mode_for(&self, asset_index: usize, side: SideV16) -> V16Result<SideModeV16> {
-        let asset = self.asset_state(asset_index)?;
-        Ok(match side {
+        let asset = self.asset_state_wire(asset_index)?;
+        decode_side_mode(match side {
             SideV16::Long => asset.mode_long,
             SideV16::Short => asset.mode_short,
         })
@@ -20139,6 +22039,136 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         } else {
             Err(V16Error::NonProgress)
         }
+    }
+
+    /// The condition under which a trade's pre-step keeps an account's certificate without a
+    /// refresh (`settle_account_for_position_action_and_refresh_not_atomic`): not stale, not
+    /// B-stale, no B-stale leg, and a current certificate.
+    fn account_settlement_skippable_with_current_certificate(
+        &self,
+        account: &PortfolioV16View<'_>,
+    ) -> V16Result<bool> {
+        Ok(!decode_bool(account.header.stale_state)?
+            && !decode_bool(account.header.b_stale_state)?
+            && self
+                .ensure_favorable_action_current_certificate(account)
+                .is_ok()
+            && !Self::has_b_stale_leg(account)?)
+    }
+
+    /// Whether the side-effect settlement of a fee sync (`settle_account_kf_effects_not_atomic`
+    /// then `settle_account_side_effects_after_kf_not_atomic`) would change nothing but the
+    /// certificate's validity and the market's loss-stale summary, and if so the asset whose
+    /// staleness that summary would end on. It would, for a Live account whose certificate is
+    /// current (`account_settlement_skippable_with_current_certificate`) and whose PnL is not
+    /// negative, when none of its source domains is backed by a lapsed Fresh or an Impaired
+    /// bucket, and every active leg is settled to its asset: zero K/F delta, K and F snapshots
+    /// and K/F epoch as the settlement would write them, and B at or above its target. The
+    /// settlement applies its entries in ascending (insurance domain, leg slot) order, each
+    /// setting the summary from its own asset, so the summary ends on the asset of the largest
+    /// key. The bucket condition covers more than the settlement's own trigger (a counterparty
+    /// lien on such a bucket, which the reconciliation moves): a claim on lapsed backing also
+    /// makes a refresh refuse (`validate_source_domain_ledger_current`), and a certificate
+    /// that counts that backing is not kept, so the next position action refreshes as before.
+    fn fee_sync_settlement_noop_last_asset(
+        &self,
+        account: &PortfolioV16View<'_>,
+    ) -> V16Result<Option<(usize, i128)>> {
+        if account.header.pnl.get() < 0
+            || !self.account_settlement_skippable_with_current_certificate(account)?
+        {
+            return Ok(None);
+        }
+        // Fork (haircut-order fix B): the kept certificate's deficit is read from the liquidation
+        // equity (in-flight support, not stored in the certificate). Read it here, before anything
+        // is written: an account whose support cannot be valued now settles as before.
+        let liquidation_equity = match self.account_liquidation_equity(account) {
+            Ok(equity) => equity,
+            Err(_) => return Ok(None),
+        };
+        let now_slot = self.header.current_slot.get();
+        let mut slot = 0usize;
+        while slot < PORTFOLIO_SOURCE_DOMAIN_CAP {
+            let source = &account.header.source_domains[slot];
+            if source.has_default_sparse_tag() && !source.is_occupied() {
+                break;
+            }
+            if source.is_occupied() {
+                let (raw_status, raw_expiry) =
+                    self.backing_bucket_raw_status_expiry_for_domain(source.domain.get() as usize)?;
+                if (raw_status == encode_backing_bucket_status(BackingBucketStatusV16::Fresh)
+                    && raw_expiry <= now_slot)
+                    || raw_status == encode_backing_bucket_status(BackingBucketStatusV16::Impaired)
+                {
+                    return Ok(None);
+                }
+            }
+            slot += 1;
+        }
+        let mut last: Option<(usize, usize, usize)> = None;
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            let leg = account.header.legs[slot].try_to_runtime()?;
+            if leg.active {
+                if leg.stale || leg.b_stale {
+                    return Ok(None);
+                }
+                let asset_index = leg.asset_index as usize;
+                let asset = self.asset_state(asset_index)?;
+                let (k_now, f_now, k_delta, f_delta, k_rem_num, f_rem_num, net) =
+                    Self::leg_kf_delta_components_for_settlement_from_asset(asset, leg)?;
+                let (side_kf_epoch, side_rent_index) = match leg.side {
+                    SideV16::Long => (asset.kf_epoch_long, asset.rent_index_long_num),
+                    SideV16::Short => (asset.kf_epoch_short, asset.rent_index_short_num),
+                };
+                // Fork: the settlement also writes the K/F remainders, charges the leg's rent
+                // (`settle_leg_rent_not_atomic`) and clamps both of the asset's domains'
+                // `kf_pending_credit` to their claims (S9); each must be a no-op too. The S10
+                // rebalance runs with a zero budget on this path, so it never moves anything.
+                if net != 0
+                    || k_delta != 0
+                    || f_delta != 0
+                    || k_now != leg.k_snap
+                    || f_now != leg.f_snap
+                    || k_rem_num != leg.k_rem_num
+                    || f_rem_num != leg.f_rem_num
+                    || leg.kf_epoch_snap != side_kf_epoch
+                    || leg.rent_snap != side_rent_index
+                    || Self::b_target_for_leg_from_asset(asset, leg)? > leg.b_snap
+                    || self.kf_pending_credit_above_claims(asset_index)?
+                {
+                    return Ok(None);
+                }
+                let domain = self.insurance_domain_index(asset_index, leg.side)?;
+                if last.map_or(true, |(last_domain, last_slot, _)| {
+                    (domain, slot) > (last_domain, last_slot)
+                }) {
+                    last = Some((domain, slot, asset_index));
+                }
+            }
+            slot += 1;
+        }
+        Ok(last.map(|(_, _, asset_index)| (asset_index, liquidation_equity)))
+    }
+
+    /// Whether the S9 clamp (`clamp_kf_pending_credit_to_claims`) would lower either of the
+    /// asset's domains' `kf_pending_credit`, i.e. a K/F settlement of one of its legs would
+    /// write it even with nothing to settle.
+    fn kf_pending_credit_above_claims(&self, asset_index: usize) -> V16Result<bool> {
+        for side in [SideV16::Long, SideV16::Short] {
+            let domain = self.insurance_domain_index(asset_index, side)?;
+            let claims = self.source_credit_for_domain_shape(domain)?.positive_claim_bound_num;
+            let claims_i = i128::try_from(claims).unwrap_or(i128::MAX);
+            let slot = self.markets[asset_index].engine_slot();
+            let pending = match side {
+                SideV16::Long => slot.kf_pending_credit_long.get(),
+                SideV16::Short => slot.kf_pending_credit_short.get(),
+            };
+            if pending > claims_i {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn ensure_favorable_action_current_certificate(
@@ -20420,8 +22450,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn asset_has_target_effective_lag(&self, asset_index: usize) -> V16Result<bool> {
-        let asset = self.asset_state(asset_index)?;
-        Ok(asset.raw_oracle_target_price != asset.effective_price)
+        let asset = self.asset_state_wire(asset_index)?;
+        Ok(asset.raw_oracle_target_price.get() != asset.effective_price.get())
     }
 
     fn asset_is_loss_stale(&self, asset_index: usize) -> V16Result<bool> {
@@ -20860,6 +22890,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 self.header.config.band_bps.get(),
                 self.header.config.band_max_positions_per_side.get(),
             )?;
+        let asset = self.sync_side_adl_index(asset, side, basis_pos_q.unsigned_abs())?;
         account.header.legs[leg_slot] = PortfolioLegV16Account::from_runtime(&new_leg);
         let mut bitmap = account.header.active_bitmap.map(V16PodU64::get);
         active_bitmap_set(&mut bitmap, leg_slot)?;
@@ -20925,6 +22956,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let effective_abs_q = V16Core::effective_abs_quantity_for_detach(asset, leg)?;
         let (leg, asset) =
             V16Core::kernel_retain_leg_as_pending_obligation(leg, asset, effective_abs_q)?;
+        let asset = self.sync_side_adl_index(asset, leg.side, 0)?;
         account.header.legs[leg_slot] = PortfolioLegV16Account::from_runtime(&leg);
         account.header.health_cert.valid = 0;
         self.set_asset_state(asset_index, asset)
@@ -21027,6 +23059,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             None => V16Core::effective_abs_quantity_for_detach(asset, leg)?,
         };
         let asset = V16Core::kernel_clear_leg(leg, asset, clear_effective_oi_q)?;
+        let asset = self.sync_side_adl_index(asset, leg.side, 0)?;
         account.header.legs[leg_slot] =
             PortfolioLegV16Account::from_runtime(&PortfolioLegV16::EMPTY);
         let mut bitmap = account.header.active_bitmap.map(V16PodU64::get);
@@ -21147,14 +23180,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if route == PositionRouteV16::Clear {
             let leg = current_leg;
             if leg.active && self.has_pending_domain_loss_barrier(asset_index, leg.side)? {
-                let asset = self.asset_state(asset_index)?;
-                let effective_abs_q = V16Core::effective_abs_quantity_for_detach(asset, leg)?;
-                let (obligation, asset) =
-                    V16Core::kernel_retain_leg_as_pending_obligation(leg, asset, effective_abs_q)?;
-                account.header.legs[leg_slot] = PortfolioLegV16Account::from_runtime(&obligation);
-                account.header.health_cert.valid = 0;
-                self.set_asset_state(asset_index, asset)?;
-                return Ok(());
+                return self.retain_cleared_leg_as_pending_obligation_at_slot(
+                    account,
+                    asset_index,
+                    leg_slot,
+                    leg,
+                );
             }
             return self.clear_leg_at_slot_inner(
                 account,
@@ -21220,10 +23251,53 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             old_effective_abs,
             new_effective_abs,
         )?;
-        account.header.legs[leg_slot] = PortfolioLegV16Account::from_runtime(&new_leg);
+        self.store_leg_and_synced_asset(
+            account,
+            asset_index,
+            leg_slot,
+            &new_leg,
+            new_asset,
+            new.unsigned_abs(),
+        )
+    }
+
+    /// The Clear route of a position change while the leg's side has a pending
+    /// domain-loss barrier: the leg stays as a pending obligation. Out of line
+    /// so its asset-state copies stay out of the position-delta frame (SBF
+    /// 4096-byte stack frame).
+    #[inline(never)]
+    fn retain_cleared_leg_as_pending_obligation_at_slot(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+        leg_slot: usize,
+        leg: PortfolioLegV16,
+    ) -> V16Result<()> {
+        let asset = self.asset_state(asset_index)?;
+        let effective_abs_q = V16Core::effective_abs_quantity_for_detach(asset, leg)?;
+        let (obligation, asset) =
+            V16Core::kernel_retain_leg_as_pending_obligation(leg, asset, effective_abs_q)?;
+        self.store_leg_and_synced_asset(account, asset_index, leg_slot, &obligation, asset, 0)
+    }
+
+    /// Re-derive the changed leg's side A index, then write the leg (clearing the
+    /// account's health certificate) and the asset, in that order. Out of line so
+    /// the asset copies of the A sync and the write stay out of the callers'
+    /// frames (SBF 4096-byte stack frame).
+    #[inline(never)]
+    fn store_leg_and_synced_asset(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+        leg_slot: usize,
+        leg: &PortfolioLegV16,
+        asset: AssetStateV16,
+        acting_raw_after_q: u128,
+    ) -> V16Result<()> {
+        let asset = self.sync_side_adl_index(asset, leg.side, acting_raw_after_q)?;
+        account.header.legs[leg_slot] = PortfolioLegV16Account::from_runtime(leg);
         account.header.health_cert.valid = 0;
-        self.set_asset_state(asset_index, new_asset)?;
-        Ok(())
+        self.set_asset_state(asset_index, asset)
     }
 
     fn set_pending_domain_loss_barrier_count(
@@ -21272,26 +23346,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if self.pending_domain_loss_barrier_count(asset_index, domain_side)? != 0 {
             return Err(V16Error::LockActive);
         }
-        let close_id = current.close_id.saturating_add(1).max(1);
         let asset = self.asset_state(asset_index)?;
-        let ledger = CloseProgressLedgerV16 {
-            active: true,
-            finalized: false,
-            close_id,
-            asset_index: u32::try_from(asset_index).map_err(|_| V16Error::InvalidLeg)?,
-            market_id: asset.market_id,
+        // PRODUCTION KERNEL: the ledger a bankrupt close starts with.
+        let ledger = V16Core::kernel_begin_close_ledger(
+            current.close_id,
+            asset_index,
+            asset.market_id,
             domain_side,
-            gross_loss_at_close_start: gross_loss,
-            drift_reference_slot: self.header.current_slot.get(),
-            max_close_slot: self
-                .header
-                .current_slot
-                .get()
-                .checked_add(self.header.config.max_bankrupt_close_lifetime_slots.get())
-                .ok_or(V16Error::ArithmeticOverflow)?,
-            residual_remaining: gross_loss,
-            ..CloseProgressLedgerV16::EMPTY
-        };
+            gross_loss,
+            self.header.current_slot.get(),
+            self.header.config.max_bankrupt_close_lifetime_slots.get(),
+        )?;
         account.header.close_progress = CloseProgressLedgerV16Account::from_runtime(&ledger);
         let count = self.pending_domain_loss_barrier_count(asset_index, domain_side)?;
         self.set_pending_domain_loss_barrier_count(
@@ -21339,7 +23404,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if asset_index < self.header.config.max_market_slots.get() as usize
             && V16Core::kernel_open_close_snapshot_is_stale(
                 Self::active_leg_slot_for_asset(account, asset_index)?.is_some(),
-                self.asset_state(asset_index)?.slot_last,
+                self.asset_state_wire(asset_index)?.slot_last.get(),
                 ledger.drift_reference_slot,
             )
         {
@@ -21514,41 +23579,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 asset.social_loss_remainder_short_num,
             ),
         };
-        if weight_sum == 0 {
-            return Ok(0);
-        }
-        let candidate = residual_remaining.min(self.header.config.public_b_chunk_atoms.get());
-        if candidate != 0 {
-            if let Some(delta_b) = candidate
-                .checked_mul(SOCIAL_LOSS_DEN)
-                .and_then(|v| v.checked_add(rem))
-                .map(|v| v / weight_sum)
-            {
-                if delta_b != 0 && b_now.checked_add(delta_b).is_some() {
-                    return Ok(candidate);
-                }
-            }
-        }
-        let headroom_plus_one = U256::from_u128(u128::MAX - b_now)
-            .checked_add(U256::ONE)
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        let max_scaled = headroom_plus_one
-            .checked_mul(U256::from_u128(weight_sum))
-            .and_then(|v| v.checked_sub(U256::ONE))
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        if U256::from_u128(rem) > max_scaled {
-            return Ok(0);
-        }
-        let max_chunk_by_b_wide = max_scaled
-            .checked_sub(U256::from_u128(rem))
-            .and_then(|v| v.checked_div(U256::from_u128(SOCIAL_LOSS_DEN)))
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        let max_chunk_by_b = max_chunk_by_b_wide
-            .try_into_u128()
-            .unwrap_or(residual_remaining);
-        Ok(residual_remaining
-            .min(max_chunk_by_b)
-            .min(self.header.config.public_b_chunk_atoms.get()))
+        // PRODUCTION KERNEL: the largest step the residual, the chunk and the index allow.
+        V16Core::kernel_bankruptcy_residual_step_capacity(
+            b_now,
+            weight_sum,
+            rem,
+            residual_remaining,
+            PUBLIC_B_CHUNK_ATOMS,
+        )
     }
 
     #[cfg(kani)]
@@ -21908,6 +23946,46 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(outcome)
     }
 
+    /// Bring one side's A index in line with its totals after a position change
+    /// or a haircut (`kernel_sync_side_adl_index`, #449), and keep cached health
+    /// certificates sound.
+    ///
+    /// A lower index only shrinks the effective quantity of the side's legs, so
+    /// a certificate issued before it stays conservative. A higher index can
+    /// raise the effective quantity of the side's other legs by a unit without
+    /// any action of their owners, so it advances the risk epoch and no
+    /// certificate issued before the change is current. `acting_raw_after_q` is
+    /// the raw basis the leg that just changed keeps on this side: zero if it
+    /// left, and zero for a haircut, which changes no leg of this side. The
+    /// caller invalidates that leg's own account, so the epoch moves only when
+    /// the side holds raw basis beyond it.
+    fn sync_side_adl_index(
+        &mut self,
+        asset: AssetStateV16,
+        side: SideV16,
+        acting_raw_after_q: u128,
+    ) -> V16Result<AssetStateV16> {
+        let a_before = match side {
+            SideV16::Long => asset.a_long,
+            SideV16::Short => asset.a_short,
+        };
+        let asset = V16Core::kernel_sync_side_adl_index(asset, side)?;
+        let (a_after, raw_basis_sum_q) = match side {
+            SideV16::Long => (asset.a_long, asset.raw_basis_sum_long_q),
+            SideV16::Short => (asset.a_short, asset.raw_basis_sum_short_q),
+        };
+        if a_after > a_before && raw_basis_sum_q > acting_raw_after_q {
+            self.header.risk_epoch = V16PodU64::new(
+                self.header
+                    .risk_epoch
+                    .get()
+                    .checked_add(1)
+                    .ok_or(V16Error::CounterOverflow)?,
+            );
+        }
+        Ok(asset)
+    }
+
     fn begin_full_drain_reset_inner(&mut self, asset_index: usize, side: SideV16) -> V16Result<()> {
         self.validate_configured_asset_index(asset_index)?;
         if self.has_pending_domain_loss_barrier(asset_index, side)? {
@@ -21927,15 +24005,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
     fn begin_zero_oi_residue_resets(&mut self, asset_index: usize) -> V16Result<()> {
         self.drop_unowned_side_oi(asset_index)?;
-        let asset = self.asset_state(asset_index)?;
-        let reset_long = asset.oi_eff_long_q == 0
-            && asset.pending_obligation_count_long == 0
-            && asset.mode_long != SideModeV16::ResetPending
-            && (asset.stored_pos_count_long != 0 || asset.a_long != ADL_ONE);
-        let reset_short = asset.oi_eff_short_q == 0
-            && asset.pending_obligation_count_short == 0
-            && asset.mode_short != SideModeV16::ResetPending
-            && (asset.stored_pos_count_short != 0 || asset.a_short != ADL_ONE);
+        let (reset_long, reset_short) = zero_oi_reset_sides(self.asset_state_wire(asset_index)?)?;
         if reset_long {
             self.begin_full_drain_reset_inner(asset_index, SideV16::Long)?;
         }
@@ -21945,10 +24015,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
-    // Effective OI on a side with no stored leg belongs to no one: residue of the
-    // floored A index. It breaks spec.md:953 (OI with no loss weight), keeps the
-    // side from its zero-OI reset, and cannot leave through a leg clear, which
-    // refuses more than the leg's raw basis. Before resolution it is dropped only
+    // Effective OI on a side with no stored leg belongs to no one. Before #449
+    // it was the residue of an A index scaled by floor; with the index derived
+    // from the side's totals (upstream c030aa40), a side's last leg removes the
+    // side's whole effective OI and no transition of this engine leaves any
+    // behind, so this is a fail-safe. Such OI breaks spec.md:953 (OI with no
+    // loss weight), keeps the side from its zero-OI reset, and cannot leave
+    // through a leg clear, which refuses more than the leg's raw basis. Before
+    // resolution it is dropped only
     // once the whole asset is legless and neither side has a pending loss
     // barrier, so both sides reach zero together and Live OI stays equal; after
     // resolution each legless side without a barrier drops its own. A barrier
@@ -22041,42 +24115,25 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         let opp = opposite_side(closed_side);
         let mut asset = self.asset_state(asset_index)?;
-        let (opp_oi_before, opp_a_before) = match opp {
-            SideV16::Long => (asset.oi_eff_long_q, asset.a_long),
-            SideV16::Short => (asset.oi_eff_short_q, asset.a_short),
+        let opp_oi_before = match opp {
+            SideV16::Long => asset.oi_eff_long_q,
+            SideV16::Short => asset.oi_eff_short_q,
         };
         if close_q > opp_oi_before {
             return Err(V16Error::InvalidLeg);
         }
         let opp_oi_after = opp_oi_before - close_q;
-        let opp_a_after = if opp_oi_after == 0 {
-            ADL_ONE
-        } else {
-            let candidate = wide_mul_div_floor_u128(opp_a_before, opp_oi_after, opp_oi_before);
-            if candidate == 0 {
-                self.declare_permissionless_recovery(
-                    PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress,
-                )?;
-                return Err(V16Error::RecoveryRequired);
-            }
-            candidate
-        };
         match opp {
-            SideV16::Long => {
-                asset.oi_eff_long_q = opp_oi_after;
-                asset.a_long = opp_a_after;
-                if opp_oi_after != 0 && asset.a_long < MIN_A_SIDE {
-                    asset.mode_long = SideModeV16::DrainOnly;
-                }
-            }
-            SideV16::Short => {
-                asset.oi_eff_short_q = opp_oi_after;
-                asset.a_short = opp_a_after;
-                if opp_oi_after != 0 && asset.a_short < MIN_A_SIDE {
-                    asset.mode_short = SideModeV16::DrainOnly;
-                }
-            }
+            SideV16::Long => asset.oi_eff_long_q = opp_oi_after,
+            SideV16::Short => asset.oi_eff_short_q = opp_oi_after,
         }
+        // The haircut is the side's effective OI falling against unchanged raw
+        // basis: A is re-derived from the two totals, never scaled from its
+        // previous value, so its rounding cannot accumulate (#449, upstream
+        // c030aa40). With raw basis at most `MAX_OI_SIDE_Q` the derived index
+        // is at least 10 while any effective OI remains (this fork does not
+        // enforce that bound on fills; see `kernel_side_adl_index`).
+        let asset = self.sync_side_adl_index(asset, opp, 0)?;
         self.set_asset_state(asset_index, asset)?;
         if opp_oi_after == 0 {
             self.begin_full_drain_reset_inner(asset_index, opp)?;
@@ -22281,7 +24338,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         match self.refresh_account_and_certify_not_atomic(
             account,
             None,
-            self.header.config.public_b_chunk_atoms.get(),
+            PUBLIC_B_CHUNK_ATOMS,
             false,
             &mut 0u8,
         )? {
@@ -22323,7 +24380,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 self.refresh_account_and_certify_not_atomic(
                     cp,
                     None,
-                    self.header.config.public_b_chunk_atoms.get(),
+                    PUBLIC_B_CHUNK_ATOMS,
                     false,
                     &mut 0u8,
                 )?,
@@ -22340,9 +24397,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // close exists, otherwise close the leg fully. `.min` below is
         // defense in depth: `liquidation_engine_close_request_q` already
         // returns a value in `[1, account_effective_q]`.
+        // haircut-order fix B: size the close against the same equity the trigger read, so a
+        // partial close stops where the in-flight-backed account is healthy again.
+        let sizing_cert = HealthCertV16 {
+            certified_equity: self.account_liquidation_equity(&account.as_view())?,
+            ..cert
+        };
         let close_request_q = liquidation_engine_close_request_q(
             config,
-            cert,
+            sizing_cert,
             account.header.capital.get(),
             account.header.pnl.get(),
             leg.side,
@@ -22678,10 +24741,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::InvalidConfig);
         }
         self.require_asset_live_reducible(request.asset_index)?;
-        self.settle_account_side_effects_not_atomic(
-            account,
-            self.header.config.public_b_chunk_atoms.get(),
-        )?;
+        self.settle_account_side_effects_not_atomic(account, PUBLIC_B_CHUNK_ATOMS)?;
         self.certify_account_after_local_settlement_with_price_override(account, None)?;
         let before_score = self.risk_score_unchecked(&account.as_view())?;
         let leg = Self::active_leg_for_asset(&account.as_view(), request.asset_index)?;
@@ -22810,7 +24870,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         match self.refresh_account_and_certify_not_atomic(
             account,
             None,
-            self.header.config.public_b_chunk_atoms.get(),
+            PUBLIC_B_CHUNK_ATOMS,
             false,
             &mut 0u8,
         )? {
@@ -23032,16 +25092,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn account_no_positive_credit_equity(account: &PortfolioV16View<'_>) -> V16Result<i128> {
-        validate_non_min_i128(account.header.pnl.get())?;
-        validate_fee_credits(account.header.fee_credits.get())?;
-        let capital = i128::try_from(account.header.capital.get())
-            .map_err(|_| V16Error::ArithmeticOverflow)?;
-        let fee_debt = i128::try_from(account.header.fee_credits.get().unsigned_abs())
-            .map_err(|_| V16Error::ArithmeticOverflow)?;
-        capital
-            .checked_add(account.header.pnl.get().min(0))
-            .and_then(|v| v.checked_sub(fee_debt))
-            .ok_or(V16Error::ArithmeticOverflow)
+        // PRODUCTION KERNEL: capital, less negative PnL, less the fee debt.
+        V16Core::kernel_no_positive_credit_equity(
+            account.header.capital.get(),
+            account.header.pnl.get(),
+            account.header.fee_credits.get(),
+        )
     }
 
     fn ensure_no_positive_credit_initial_margin(account: &PortfolioV16View<'_>) -> V16Result<()> {
@@ -23077,13 +25133,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::Stale);
         }
         let equity = self.account_haircut_equity(&account.as_view())?;
-        let certified_liq_deficit = if equity < 0 {
-            equity.unsigned_abs()
-        } else {
-            existing
-                .certified_maintenance_req
-                .saturating_sub(equity as u128)
-        };
+        // haircut-order fix B: the trigger counts in-flight backing
+        let certified_liq_deficit = self
+            .account_liquidation_deficit(&account.as_view(), existing.certified_maintenance_req)?;
         let cert = HealthCertV16 {
             certified_equity: equity,
             certified_initial_req: existing.certified_initial_req,
@@ -23118,8 +25170,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return Err(V16Error::InvalidConfig);
         }
-        let asset = self.asset_state(asset_index)?;
-        if asset.raw_oracle_target_price != asset.effective_price {
+        let asset = self.asset_state_wire(asset_index)?;
+        if asset.raw_oracle_target_price.get() != asset.effective_price.get() {
             let cert = self.compute_account_health_cert_with_price_override(
                 &account.as_view(),
                 false,
@@ -23161,27 +25213,24 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             config.maintenance_margin_bps,
             config.min_nonzero_mm_req,
         )?;
-        let initial_req = existing
-            .certified_initial_req
-            .checked_sub(old_initial)
-            .and_then(|v| v.checked_add(new_initial))
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        let maintenance_req = existing
-            .certified_maintenance_req
-            .checked_sub(old_maintenance)
-            .and_then(|v| v.checked_add(new_maintenance))
-            .ok_or(V16Error::ArithmeticOverflow)?;
-        let worst_case_loss = existing
-            .certified_worst_case_loss
-            .checked_sub(old_notional)
-            .and_then(|v| v.checked_add(new_notional))
-            .ok_or(V16Error::ArithmeticOverflow)?;
+        // PRODUCTION KERNEL: the certificate's requirements after this leg's
+        // change (old contribution out, new contribution in).
+        let (initial_req, maintenance_req, worst_case_loss) =
+            V16Core::kernel_cert_requirements_after_leg_delta(
+                existing.certified_initial_req,
+                existing.certified_maintenance_req,
+                existing.certified_worst_case_loss,
+                old_initial,
+                new_initial,
+                old_maintenance,
+                new_maintenance,
+                old_notional,
+                new_notional,
+            )?;
         let equity = self.account_haircut_equity(&account.as_view())?;
-        let certified_liq_deficit = if equity < 0 {
-            equity.unsigned_abs()
-        } else {
-            maintenance_req.saturating_sub(equity as u128)
-        };
+        // haircut-order fix B: the trigger counts in-flight backing
+        let certified_liq_deficit =
+            self.account_liquidation_deficit(&account.as_view(), maintenance_req)?;
         let cert = HealthCertV16 {
             certified_equity: equity,
             certified_initial_req: initial_req,
@@ -23441,19 +25490,34 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             request.asset_index,
         )?;
         if recertify_after_fill {
-            let price = self.asset_state(request.asset_index)?.effective_price;
+            let post_fill_asset = self.asset_state(request.asset_index)?;
+            let price = post_fill_asset.effective_price;
+            // The incremental certificate has to describe the position the fill
+            // left. A reduction on a haircut side is settled by the side rule, so
+            // the leg's effective quantity can end below the quantity the fill
+            // asked for (#449): take it from the raw basis the fill stored and
+            // the index its side has now, not from the request. Both are at
+            // hand; looking the leg up again would scan the account.
+            let long_new_abs_q = Self::effective_abs_q_for_raw_basis(
+                post_fill_asset,
+                trade_preflight.long_lookup.next_q,
+            )?;
+            let short_new_abs_q = Self::effective_abs_q_for_raw_basis(
+                post_fill_asset,
+                trade_preflight.short_lookup.next_q,
+            )?;
             self.recertify_account_after_trade_delta(
                 long_account,
                 request.asset_index,
                 trade_preflight.long_old_abs_q,
-                trade_preflight.long_new_abs_q,
+                long_new_abs_q,
                 price,
             )?;
             self.recertify_account_after_trade_delta(
                 short_account,
                 request.asset_index,
                 trade_preflight.short_old_abs_q,
-                trade_preflight.short_new_abs_q,
+                short_new_abs_q,
                 price,
             )?;
         }
@@ -24290,7 +26354,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 0
             };
             let step = residual
-                .min(self.header.config.public_b_chunk_atoms.get())
+                .min(PUBLIC_B_CHUNK_ATOMS)
                 .min(self.bankruptcy_residual_single_step_capacity(
                     charge_asset,
                     bankrupt_side,
@@ -24840,32 +26904,19 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         requested_fee: u128,
     ) -> V16Result<u128> {
-        if requested_fee == 0 || account.header.pnl.get() < 0 {
-            return Ok(0);
-        }
-        let charged = requested_fee.min(account.header.capital.get());
+        // PRODUCTION KERNEL: the fee-charge core (who pays, how much, and the exact
+        // capital / c_tot / insurance movement).
+        let (charged, capital, c_tot, insurance) = V16Core::kernel_charge_account_fee(
+            requested_fee,
+            account.header.pnl.get(),
+            account.header.capital.get(),
+            self.header.c_tot.get(),
+            self.header.insurance.get(),
+        )?;
         if charged == 0 {
             return Ok(0);
         }
         let vault_before = self.header.vault.get();
-        let capital = account
-            .header
-            .capital
-            .get()
-            .checked_sub(charged)
-            .ok_or(V16Error::CounterUnderflow)?;
-        let c_tot = self
-            .header
-            .c_tot
-            .get()
-            .checked_sub(charged)
-            .ok_or(V16Error::CounterUnderflow)?;
-        let insurance = self
-            .header
-            .insurance
-            .get()
-            .checked_add(charged)
-            .ok_or(V16Error::ArithmeticOverflow)?;
         account.header.capital = V16PodU128::new(capital);
         self.header.c_tot = V16PodU128::new(c_tot);
         self.header.insurance = V16PodU128::new(insurance);
@@ -24910,10 +26961,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         requested_fee: u128,
     ) -> V16Result<u128> {
-        self.settle_account_side_effects_not_atomic(
-            account,
-            self.header.config.public_b_chunk_atoms.get(),
-        )?;
+        self.settle_account_side_effects_not_atomic(account, PUBLIC_B_CHUNK_ATOMS)?;
         if decode_bool(account.header.b_stale_state)? || Self::has_b_stale_leg(&account.as_view())?
         {
             return Err(V16Error::BStale);
@@ -25529,10 +27577,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Err(V16Error::LockActive);
         }
-        self.settle_account_side_effects_not_atomic(
-            account,
-            self.header.config.public_b_chunk_atoms.get(),
-        )?;
+        self.settle_account_side_effects_not_atomic(account, PUBLIC_B_CHUNK_ATOMS)?;
         self.certify_account_after_local_settlement_with_price_override(account, None)?;
         let no_positive = Self::account_no_positive_credit_equity(&account.as_view())?;
         let cert = account.header.health_cert.try_to_runtime()?;
@@ -25840,20 +27885,88 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             .checked_mul(U256::from_u64(dt))
             .ok_or(V16Error::ArithmeticOverflow)?;
         let requested_fee = raw_fee.try_into_u128().unwrap_or(u128::MAX);
-        if decode_market_mode(self.header.mode)? == MarketModeV16::Live && nonflat {
-            if let PermissionlessProgressOutcomeV16::AccountBChunk(_) = self
-                .settle_account_side_effects_not_atomic(
-                    account,
-                    self.header.config.public_b_chunk_atoms.get(),
-                )?
-            {
-                return Err(V16Error::BStale);
+        let live_nonflat = decode_market_mode(self.header.mode)? == MarketModeV16::Live && nonflat;
+        // The side-effect settlement voids the certificate even when it settles nothing, and the
+        // trade that usually follows this sync then rebuilds it from every leg. When it has
+        // nothing to settle (`fee_sync_settlement_noop_last_asset`) it is not run: its one effect
+        // besides the certificate, the market's loss-stale summary of the last entry it applies,
+        // is written here, and the current certificate is kept with the charge taken from its
+        // equity (`kernel_cert_equity_after_capital_charge`) when that leaves no liquidation
+        // deficit; otherwise the certificate is voided as the settlement would have voided it.
+        let noop_last_asset = if live_nonflat {
+            self.fee_sync_settlement_noop_last_asset(&account.as_view())?
+        } else {
+            None
+        };
+        let kept_certificate = match noop_last_asset {
+            Some((asset_index, liquidation_equity)) => {
+                let certificate = account.header.health_cert.try_to_runtime()?;
+                self.header.loss_stale_active = encode_bool(asset_is_loss_stale_at_slot(
+                    self.asset_state(asset_index)?,
+                    self.header.current_slot.get(),
+                ));
+                Some((certificate, liquidation_equity))
             }
-        }
+            None => {
+                if live_nonflat {
+                    // `settle_account_side_effects_not_atomic` without its opening validation:
+                    // this call validated the account against the market on entry and has
+                    // written nothing since.
+                    self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
+                    if let PermissionlessProgressOutcomeV16::AccountBChunk(_) = self
+                        .settle_account_side_effects_after_kf_not_atomic(
+                            account,
+                            PUBLIC_B_CHUNK_ATOMS,
+                        )?
+                    {
+                        return Err(V16Error::BStale);
+                    }
+                }
+                None
+            }
+        };
         self.settle_negative_pnl_from_principal_core_not_atomic(account)?;
         let charged = self.charge_account_fee_current_not_atomic(account, requested_fee)?;
         account.header.last_fee_slot = V16PodU64::new(fee_anchor);
-        account.validate_with_market(&self.as_view())?;
+        match kept_certificate {
+            Some((mut certificate, liquidation_equity)) => {
+                let (certified_equity, _) = V16Core::kernel_cert_equity_after_capital_charge(
+                    certificate.certified_equity,
+                    certificate.certified_maintenance_req,
+                    charged,
+                )?;
+                // Fork (haircut-order fix B): the deficit comes from the liquidation equity, as
+                // in `compute_account_health_cert_with_price_override`; it is linear in capital
+                // too (the support reads no capital), so it also falls by exactly `charged`.
+                let (_, certified_liq_deficit) = V16Core::kernel_cert_equity_after_capital_charge(
+                    liquidation_equity,
+                    certificate.certified_maintenance_req,
+                    charged,
+                )?;
+                if certified_liq_deficit == 0 {
+                    certificate.certified_equity = certified_equity;
+                    certificate.certified_liq_deficit = certified_liq_deficit;
+                    certificate.valid = true;
+                    account.header.health_cert = HealthCertV16Account::from_runtime(&certificate);
+                    // No v2.2 band observe: for a healthy certificate with `allow_certify` false
+                    // `band_observe_cert_not_atomic` returns before writing anything.
+                    // No second account validation: this call validated the account on entry and
+                    // has since written only the account's capital, last fee slot and certificate,
+                    // and the market's `c_tot`, `insurance` and loss-stale summary.
+                    // `validate_with_market` reads none of them; `validate_shape` below checks the
+                    // two totals.
+                } else {
+                    // Only a healthy certificate is kept. A charge that leaves a liquidation
+                    // deficit voids it as the settlement would have (the held certificate with
+                    // its validity cleared), so the account is refreshed before it can be
+                    // liquidated and no transaction carries both the charge and a liquidation.
+                    // Fork: no v2.2 band observe here, as on the settlement path (#405 ran one).
+                    account.header.health_cert.valid = 0;
+                    account.validate_with_market(&self.as_view())?;
+                }
+            }
+            None => account.validate_with_market(&self.as_view())?,
+        }
         self.validate_shape()?;
         Ok(charged)
     }
@@ -25984,7 +28097,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     pub fn resolve_market_not_atomic(&mut self, resolved_slot: u64) -> V16Result<()> {
-        decode_market_mode(self.header.mode)?;
+        // Resolve once. A repeat would move resolved_slot (the fee anchor) later.
+        // Recovery -> Resolved stays allowed: the auto-crank finalizes Recovery with it.
+        if decode_market_mode(self.header.mode)? == MarketModeV16::Resolved {
+            return Err(V16Error::LockActive);
+        }
         if resolved_slot < self.header.current_slot.get() {
             return Err(V16Error::Stale);
         }
@@ -26496,7 +28613,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if let PermissionlessProgressOutcomeV16::AccountBChunk(_) = self
             .settle_account_side_effects_not_atomic(
                 account,
-                self.header.config.public_b_chunk_atoms.get(),
+                PUBLIC_B_CHUNK_ATOMS,
             )?
         {
             self.validate_shape()?;
@@ -27661,6 +29778,33 @@ pub struct PortfolioLegV16Account {
     pub rent_carry: V16PodU64,
 }
 
+/// `leg.is_empty()` for a slot whose `try_to_runtime()` returned `leg`, read from the raw
+/// bytes: the decode is one-to-one (bools and side accept 0/1 only, everything else is a Pod
+/// read, no padding) and `PORTFOLIO_LEG_V16_EMPTY_ACCOUNT` encodes `PortfolioLegV16::EMPTY`, so
+/// this is one memcmp instead of 22 field compares. Only valid after a successful decode.
+/// Pinned by `proof_v16_decoded_leg_is_empty_matches_encoding` and tests/leg_is_empty_encoding.rs.
+#[inline(always)]
+fn decoded_leg_slot_is_empty(raw: &PortfolioLegV16Account) -> bool {
+    raw.is_empty_encoding()
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn decoded_leg_slot_is_empty_for_test(raw: &PortfolioLegV16Account) -> bool {
+    decoded_leg_slot_is_empty(raw)
+}
+
+/// Test hook for tests/position_slot_map_from_account.rs (`--features fuzz`): the slot map built
+/// from `account` by the production loop and by the pre-change reference, as debug strings.
+#[cfg(all(not(kani), feature = "fuzz"))]
+pub fn position_slot_map_from_account_vs_reference_for_test(
+    account: &PortfolioV16View<'_>,
+) -> (alloc::string::String, alloc::string::String) {
+    (
+        alloc::format!("{:?}", PositionSlotMapV16::from_account(account)),
+        alloc::format!("{:?}", PositionSlotMapV16::from_account_reference(account)),
+    )
+}
+
 /// The account encoding of `PortfolioLegV16::EMPTY` (pinned by a unit test).
 /// v2.2 CU: an empty slot is recognised with one byte comparison instead of a
 /// field-by-field decode; any other bytes still take the full decode below,
@@ -27697,8 +29841,50 @@ impl PortfolioLegV16Account {
     /// Whether this slot holds exactly the empty-leg encoding (one byte compare).
     #[inline(always)]
     pub fn is_empty_encoding(&self) -> bool {
-        self.active == 0
-            && bytemuck::bytes_of(self) == bytemuck::bytes_of(&PORTFOLIO_LEG_V16_EMPTY_ACCOUNT)
+        #[cfg(not(kani))]
+        {
+            self.active == 0
+                && bytemuck::bytes_of(self) == bytemuck::bytes_of(&PORTFOLIO_LEG_V16_EMPTY_ACCOUNT)
+        }
+        // Kani: the whole-image compare is one 217-byte memcmp loop, longer than every
+        // harness's unwind bound. Compare every field as an integer instead, with `&` so
+        // there is no loop and no branch per field.
+        #[cfg(kani)]
+        {
+            self.is_empty_encoding_by_field()
+        }
+    }
+
+    /// Same predicate as the byte compare: the struct is `Pod` (no padding) and every field
+    /// is raw little-endian bytes, so all fields equal as integers iff all bytes are equal.
+    /// Pinned against the byte compare by
+    /// `proof_v16_empty_leg_field_compare_matches_byte_compare` (Kani, every image).
+    #[cfg(any(kani, test))]
+    #[inline(always)]
+    fn is_empty_encoding_by_field(&self) -> bool {
+        let e = &PORTFOLIO_LEG_V16_EMPTY_ACCOUNT;
+        (self.active == e.active)
+            & (self.side == e.side)
+            & (self.b_stale == e.b_stale)
+            & (self.stale == e.stale)
+            & (self.band_liq_pending == e.band_liq_pending)
+            & (self.asset_index.get() == e.asset_index.get())
+            & (self.market_id.get() == e.market_id.get())
+            & (self.basis_pos_q.get() == e.basis_pos_q.get())
+            & (self.a_basis.get() == e.a_basis.get())
+            & (self.k_snap.get() == e.k_snap.get())
+            & (self.f_snap.get() == e.f_snap.get())
+            & (self.k_rem_num.get() == e.k_rem_num.get())
+            & (self.f_rem_num.get() == e.f_rem_num.get())
+            & (self.kf_epoch_snap.get() == e.kf_epoch_snap.get())
+            & (self.epoch_snap.get() == e.epoch_snap.get())
+            & (self.loss_weight.get() == e.loss_weight.get())
+            & (self.b_snap.get() == e.b_snap.get())
+            & (self.b_rem.get() == e.b_rem.get())
+            & (self.b_epoch_snap.get() == e.b_epoch_snap.get())
+            & (self.band_epoch_snap.get() == e.band_epoch_snap.get())
+            & (self.rent_snap.get() == e.rent_snap.get())
+            & (self.rent_carry.get() == e.rent_carry.get())
     }
 
     pub fn from_runtime(value: &PortfolioLegV16) -> Self {
@@ -27989,6 +30175,30 @@ pub struct PortfolioSourceDomainV16Account {
     // the impaired counter to cap residual reward weight. Event-local, never a cumulative total.
     pub source_lien_capital_at_risk_fee_revenue: V16PodU128,
     pub source_lien_impaired_capital_at_risk_fee_revenue: V16PodU128,
+}
+
+/// True iff every slot in `domains[from..]` is all-zero bytes, i.e. equal to
+/// `PortfolioSourceDomainV16Account::default()` (Pod, no padding). One overlapping compare
+/// (`b[0] == 0 && b[..n-1] == b[1..]`, a single `sol_memcmp_` on SBF) instead of walking up to 32
+/// slots of 196 bytes field by field. `from >= PORTFOLIO_SOURCE_DOMAIN_CAP` is an empty tail.
+#[inline]
+fn source_domain_tail_is_zero(
+    domains: &[PortfolioSourceDomainV16Account; PORTFOLIO_SOURCE_DOMAIN_CAP],
+    from: usize,
+) -> bool {
+    if from >= PORTFOLIO_SOURCE_DOMAIN_CAP {
+        return true;
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(&domains[from..]);
+    bytes[0] == 0 && bytes[..bytes.len() - 1] == bytes[1..]
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn source_domain_tail_is_zero_for_test(
+    domains: &[PortfolioSourceDomainV16Account; PORTFOLIO_SOURCE_DOMAIN_CAP],
+    from: usize,
+) -> bool {
+    source_domain_tail_is_zero(domains, from)
 }
 
 impl PortfolioSourceDomainV16Account {
@@ -28510,6 +30720,57 @@ pub fn kani_raw_basis_for_adl_effective_quantity(
     V16Core::kernel_raw_basis_for_adl_effective_quantity(effective_abs_q, a_basis, current_a)
 }
 
+/// #449 (upstream c030aa40): the side A index derived from the side's totals.
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn kani_side_adl_index(
+    oi_eff_q: u128,
+    raw_basis_sum_q: u128,
+    current_a: u128,
+) -> V16Result<u128> {
+    V16Core::kernel_side_adl_index(oi_eff_q, raw_basis_sum_q, current_a)
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn kani_sync_side_adl_index(asset: AssetStateV16, side: SideV16) -> V16Result<AssetStateV16> {
+    V16Core::kernel_sync_side_adl_index(asset, side)
+}
+
+/// The audit scan's per-side predicate, exposed so a test can hold it
+/// against `kernel_side_adl_index`.
+#[cfg(any(kani, all(feature = "fuzz", feature = "audit-scan")))]
+pub fn kani_side_adl_totals_are_coherent(
+    oi_eff_q: u128,
+    raw_basis_sum_q: u128,
+    a_side: u128,
+    loss_weight_sum: u128,
+    mode: SideModeV16,
+) -> bool {
+    MarketGroupV16View::<'_, u64>::side_adl_totals_are_coherent(
+        oi_eff_q,
+        raw_basis_sum_q,
+        a_side,
+        loss_weight_sum,
+        mode,
+    )
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn kani_raw_basis_after_adl_reduction(
+    raw_abs_q: u128,
+    effective_abs_q: u128,
+    next_effective_abs_q: u128,
+    oi_eff_q: u128,
+    raw_basis_sum_q: u128,
+) -> V16Result<u128> {
+    V16Core::kernel_raw_basis_after_adl_reduction(
+        raw_abs_q,
+        effective_abs_q,
+        next_effective_abs_q,
+        oi_eff_q,
+        raw_basis_sum_q,
+    )
+}
+
 #[cfg(any(kani, feature = "fuzz"))]
 pub fn kani_funding_index_deltas(
     funding_num: i128,
@@ -28621,7 +30882,6 @@ pub fn kani_eq_v16_config_account(a: &V16ConfigAccount, b: &V16ConfigAccount) ->
         && a.max_bankrupt_close_chunks.get() == b.max_bankrupt_close_chunks.get()
         && a.max_bankrupt_close_lifetime_slots.get() == b.max_bankrupt_close_lifetime_slots.get()
         && a.asset_activation_cooldown_slots.get() == b.asset_activation_cooldown_slots.get()
-        && a.public_b_chunk_atoms.get() == b.public_b_chunk_atoms.get()
         && a.max_recovery_fallback_deviation_bps.get()
             == b.max_recovery_fallback_deviation_bps.get()
         && a.backing_fee_base_rate_e9_per_slot.get() == b.backing_fee_base_rate_e9_per_slot.get()
@@ -28758,6 +31018,8 @@ pub fn kani_eq_asset_state_v16_account(a: &AssetStateV16Account, b: &AssetStateV
         && a.b_epoch_start_short_num.get() == b.b_epoch_start_short_num.get()
         && a.oi_eff_long_q.get() == b.oi_eff_long_q.get()
         && a.oi_eff_short_q.get() == b.oi_eff_short_q.get()
+        && a.raw_basis_sum_long_q.get() == b.raw_basis_sum_long_q.get()
+        && a.raw_basis_sum_short_q.get() == b.raw_basis_sum_short_q.get()
         && a.stored_pos_count_long.get() == b.stored_pos_count_long.get()
         && a.stored_pos_count_short.get() == b.stored_pos_count_short.get()
         && a.stale_account_count_long.get() == b.stale_account_count_long.get()
@@ -28852,6 +31114,11 @@ pub fn kani_eq_engine_asset_slot_v16_account(
         && a.kf_drift_short == b.kf_drift_short
         && a.kf_pending_credit_long == b.kf_pending_credit_long
         && a.kf_pending_credit_short == b.kf_pending_credit_short
+        && a.provider_principal_long.get() == b.provider_principal_long.get()
+        && a.provider_principal_short.get() == b.provider_principal_short.get()
+        && a.provider_protection_floor_long_num.get() == b.provider_protection_floor_long_num.get()
+        && a.provider_protection_floor_short_num.get()
+            == b.provider_protection_floor_short_num.get()
 }
 
 #[cfg(kani)]
@@ -29291,7 +31558,9 @@ fn validate_active_leg(leg: PortfolioLegV16) -> V16Result<()> {
         validate_basis(leg.basis_pos_q)?;
         loss_weight_for_basis(leg.basis_pos_q.unsigned_abs(), leg.a_basis)?
     };
-    if !(MIN_A_SIDE..=ADL_ONE).contains(&leg.a_basis)
+    // Positions open only at unit A; the side's raw basis sum and the A index
+    // derived from it (#449) rest on every leg sharing that basis.
+    if leg.a_basis != ADL_ONE
         || leg.loss_weight == 0
         || leg.loss_weight < current_loss_weight
         || leg.loss_weight > SOCIAL_LOSS_DEN
@@ -29361,6 +31630,29 @@ fn loss_weight_for_basis(abs_basis_q: u128, a_basis: u128) -> V16Result<u128> {
     if a_basis == 0 {
         return Err(V16Error::InvalidLeg);
     }
+    // ceil(abs_basis_q * SOCIAL_WEIGHT_SCALE / a_basis). This runs on every active-leg decode
+    // (`validate_active_leg`), so it is hot. The U512 multiply + U256 divide costs ~1.8k CU on
+    // SBF; a validated basis is at most MAX_POSITION_ABS_Q (1e14) and SOCIAL_WEIGHT_SCALE is
+    // 1e15, so the product fits u128 and `mul_div_ceil_u128_or_wide` computes the same quotient
+    // natively (it falls back to the same U256 path when the product does not fit).
+    // An unscaled side (a_basis == SOCIAL_WEIGHT_SCALE, no ADL yet) divides exactly:
+    // ceil(x * S / S) == x for every x, and x always fits u128.
+    // Kani keeps the original U512 computation for the general case (same pattern as the
+    // bit-serial division in wide_math), so existing proofs see the arithmetic they were written
+    // against; tests/loss_weight_u128_fast_path.rs pins the two paths together.
+    if a_basis == SOCIAL_WEIGHT_SCALE {
+        return Ok(abs_basis_q);
+    }
+    #[cfg(not(kani))]
+    return V16Core::mul_div_ceil_u128_or_wide(abs_basis_q, SOCIAL_WEIGHT_SCALE, a_basis);
+    #[cfg(kani)]
+    return loss_weight_for_basis_wide(abs_basis_q, a_basis);
+}
+
+/// The original U512 loss-weight computation (a_basis != 0): the Kani path above and the
+/// reference for the differential test.
+#[cfg(any(kani, feature = "fuzz"))]
+fn loss_weight_for_basis_wide(abs_basis_q: u128, a_basis: u128) -> V16Result<u128> {
     checked_mul_div_ceil_u256(
         U256::from_u128(abs_basis_q),
         U256::from_u128(SOCIAL_WEIGHT_SCALE),
@@ -29368,6 +31660,24 @@ fn loss_weight_for_basis(abs_basis_q: u128, a_basis: u128) -> V16Result<u128> {
     )
     .and_then(|v| v.try_into_u128())
     .ok_or(V16Error::ArithmeticOverflow)
+}
+
+/// Test hooks for `tests/loss_weight_u128_fast_path.rs` (`--features fuzz`): the production loss
+/// weight, and the U512 computation it replaced (kept verbatim; also the Kani path above).
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn loss_weight_for_basis_for_test(abs_basis_q: u128, a_basis: u128) -> V16Result<u128> {
+    loss_weight_for_basis(abs_basis_q, a_basis)
+}
+
+#[cfg(any(kani, feature = "fuzz"))]
+pub fn loss_weight_for_basis_wide_reference_for_test(
+    abs_basis_q: u128,
+    a_basis: u128,
+) -> V16Result<u128> {
+    if a_basis == 0 {
+        return Err(V16Error::InvalidLeg);
+    }
+    loss_weight_for_basis_wide(abs_basis_q, a_basis)
 }
 
 #[cfg(any(kani, feature = "fuzz"))]
@@ -29470,6 +31780,27 @@ mod empty_leg_image_tests {
         assert!(empty.is_empty_encoding());
         assert_eq!(empty.try_to_runtime(), Ok(PortfolioLegV16::EMPTY));
         assert_eq!(reference(&empty), Ok(PortfolioLegV16::EMPTY));
+    }
+
+    /// Every single-byte change of the empty image is rejected by both compares. Full
+    /// equivalence is proven by Kani: `proof_v16_empty_leg_field_compare_matches_byte_compare`.
+    #[test]
+    fn field_compare_matches_byte_compare_on_every_single_byte_change() {
+        let byte_cmp = |leg: &PortfolioLegV16Account| {
+            leg.active == 0
+                && bytemuck::bytes_of(leg) == bytemuck::bytes_of(&PORTFOLIO_LEG_V16_EMPTY_ACCOUNT)
+        };
+        assert!(PORTFOLIO_LEG_V16_EMPTY_ACCOUNT.is_empty_encoding_by_field());
+        let n = core::mem::size_of::<PortfolioLegV16Account>();
+        for i in 0..n {
+            for v in 1..=255u8 {
+                let mut image = [0u8; core::mem::size_of::<PortfolioLegV16Account>()];
+                image.copy_from_slice(bytemuck::bytes_of(&PORTFOLIO_LEG_V16_EMPTY_ACCOUNT));
+                image[i] ^= v;
+                let leg: PortfolioLegV16Account = bytemuck::pod_read_unaligned(&image);
+                assert!(!byte_cmp(&leg) && !leg.is_empty_encoding_by_field(), "byte {i} ^ {v}");
+            }
+        }
     }
 
     /// Flip every single byte of the empty image to several values: the decode returns exactly
@@ -30456,7 +32787,14 @@ mod attach_writer_cross_side_oi_tripwire_tests {
     /// pins that it is a scale at which an A-scaled contribution rounds apart
     /// from the untouched short side. Most scales do not, so do not reduce this
     /// to a round number without re-checking that test.
-    const A_LONG: u128 = 656_160_904_301_049;
+    ///
+    /// #449 (upstream c030aa40): a side's A index is now derived from its
+    /// totals, `floor(ADL_ONE * oi_eff / raw_basis_sum)`, so the fixture's A
+    /// must be one some raw-basis sum produces for `BALANCED_OI`. It is the
+    /// index of `LONG_RAW_BASIS_SUM` (the earlier 656_160_904_301_049 is the
+    /// index of no integer raw-basis sum for this OI) and still trips.
+    const A_LONG: u128 = 656_160_898_624_952;
+    const LONG_RAW_BASIS_SUM: u128 = 94_909_450;
     const BALANCED_OI: u128 = 62_275_870;
     const ATTACH_Q: u128 = 8_513_359;
 
@@ -30478,9 +32816,26 @@ mod attach_writer_cross_side_oi_tripwire_tests {
         asset.oi_eff_short_q = BALANCED_OI;
         asset.loss_weight_sum_long = loss_weight_for_basis(BALANCED_OI, A_LONG).unwrap();
         asset.loss_weight_sum_short = loss_weight_for_basis(BALANCED_OI, ADL_ONE).unwrap();
+        asset.raw_basis_sum_long_q = LONG_RAW_BASIS_SUM;
+        asset.raw_basis_sum_short_q = BALANCED_OI;
         asset.stored_pos_count_long = 1;
         asset.stored_pos_count_short = 1;
         asset
+    }
+
+    /// Re-derive both sides' A index from their totals, as the attach glue
+    /// does after the writer (`sync_side_adl_index`, #449).
+    fn sync_both_sides(asset: &mut AssetStateV16) {
+        *asset = V16Core::kernel_sync_side_adl_index(*asset, SideV16::Long).unwrap();
+        *asset = V16Core::kernel_sync_side_adl_index(*asset, SideV16::Short).unwrap();
+    }
+
+    /// The one-atom cross-side divergence an A-scaled writer would produce on
+    /// this fixture, with the long side's index re-derived so the side stays
+    /// coherent and only the cross-side equality is broken.
+    fn diverge_one_atom(asset: &mut AssetStateV16) {
+        asset.oi_eff_long_q += 1;
+        sync_both_sides(asset);
     }
 
     fn audit_scan(asset: AssetStateV16) -> V16Result<()> {
@@ -30506,6 +32861,7 @@ mod attach_writer_cross_side_oi_tripwire_tests {
         let w_short = loss_weight_for_basis(ATTACH_Q, a_short).unwrap();
         add_open_interest_for_new_position(asset, SideV16::Long, ATTACH_Q, w_long).unwrap();
         add_open_interest_for_new_position(asset, SideV16::Short, ATTACH_Q, w_short).unwrap();
+        sync_both_sides(asset);
     }
 
     /// The fixture must be a state the engine could actually be in, or every
@@ -30529,6 +32885,15 @@ mod attach_writer_cross_side_oi_tripwire_tests {
             telescoped_oi(asset.a_short, asset.loss_weight_sum_short),
             asset.oi_eff_short_q,
             "short side must satisfy oi_eff == floor(a * sum_w / SCALE)"
+        );
+        assert_eq!(
+            V16Core::kernel_side_adl_index(
+                asset.oi_eff_long_q,
+                asset.raw_basis_sum_long_q,
+                ADL_ONE
+            ),
+            Ok(asset.a_long),
+            "long side's A must be the index derived from its totals (#449)"
         );
         audit_scan(asset).expect("asymmetric `a` with balanced OI is a legal Live state");
     }
@@ -30615,7 +32980,7 @@ mod attach_writer_cross_side_oi_tripwire_tests {
     fn audit_scanner_rejects_a_one_atom_cross_side_divergence() {
         let mut asset = asset_with_asymmetric_a();
         attach_one_fill(&mut asset);
-        asset.oi_eff_long_q += 1;
+        diverge_one_atom(&mut asset);
 
         assert!(
             matches!(audit_scan(asset), Err(V16Error::InvalidConfig)),
@@ -30635,7 +33000,7 @@ mod attach_writer_cross_side_oi_tripwire_tests {
         // Same one-atom divergence the negative control rejects for an Active asset.
         let mut asset = asset_with_asymmetric_a();
         attach_one_fill(&mut asset);
-        asset.oi_eff_long_q += 1;
+        diverge_one_atom(&mut asset);
 
         // Active: still rejected (the #457 defense the negative control guards).
         assert_eq!(asset.lifecycle, AssetLifecycleV16::Active);
