@@ -71,7 +71,12 @@ fn rate_choice() -> u128 {
     }
 }
 
+/// The inputs keep `claim_num * rate` inside u128 (<= 2.6e26), so the U256 fallback of
+/// `mul_div_floor_u128_or_wide` is unreachable; the unwind bound stops symex from unrolling its
+/// 256-step division loop (the unwinding assertion still has to be discharged on every feasible
+/// path, so a reachable fallback would fail the proof, not pass it).
 #[kani::proof]
+#[kani::unwind(4)]
 #[kani::solver(cadical)]
 fn proof_v22_front_rated_support_never_exceeds_face() {
     let claims = kani::any::<u8>() as u128;
