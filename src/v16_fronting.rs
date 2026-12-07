@@ -140,11 +140,25 @@ pub fn kani_v22_front_domain_gap_atoms(state: SourceCreditStateV16) -> V16Result
     V16Core::kernel_front_domain_gap_atoms(state)
 }
 
-/// What one fronted conversion of one account will do, decided before any mutation.
+/// What one fronted realization of one account will do, decided before any mutation.
 #[derive(Clone, Copy, Debug)]
 struct FrontPlanV16 {
-    /// Atoms converted (released, capped by the unliened claim face, all at the full rate).
+    /// Atoms realized into capital (released PnL, capped by the admitted unliened claim face),
+    /// all at the full rate.
     converted: u128,
+    /// Source-domain roster slots (`account.source_domains()[i]`) admitted: their asset's gate,
+    /// all-or-nothing test and cap hold. Toly fronts per market; ours per asset.
+    slot_mask: u32,
+}
+
+/// When a front is attempted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrontWhenV16 {
+    /// Tags 28 / 100: the owner converts a CLOSED winner (round 1/2 rule, kept).
+    Conversion,
+    /// Every certifying settle (refresh, crank, trade, liquidation, ADL wind-down, recovery
+    /// refresh), INCLUDING an open position (Toly `settleAndRefreshLeg` -> `realizeWinnerPnl`).
+    Settle,
 }
 
 impl TokenValueFlowProofV16 {
@@ -236,12 +250,110 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             && !self.has_pending_domain_loss_barrier(asset_index, SideV16::Short)?)
     }
 
-    /// Decide, without mutating, whether this account's conversion is fronted. `None` = run the
-    /// plain rated conversion (exactly today's behaviour).
+    /// The market's stored fronting policy (asset 0's `front_policy_word`s, written by the
+    /// wrapper: `max_front_bps` once at InitMarket, the G9 receivable mirror whenever it moves).
+    /// Every settle path reads it here, so no settle entry can miss it.
+    pub fn stored_front_policy(&self) -> FrontPolicyV16 {
+        match self.markets.first() {
+            Some(m) => FrontPolicyV16 {
+                max_front_bps: u16::try_from(
+                    m.engine.insurance_reservation_long.front_policy_word.get(),
+                )
+                .unwrap_or(0),
+                external_receivable_atoms: u128::from(
+                    m.engine.insurance_reservation_short.front_policy_word.get(),
+                ),
+            },
+            None => FrontPolicyV16::OFF,
+        }
+    }
+
+    /// Cheap read of the stored `max_front_bps` (the only read a default market pays per settle).
+    #[inline(always)]
+    fn stored_front_bps_is_zero(&self) -> bool {
+        match self.markets.first() {
+            Some(m) => m.engine.insurance_reservation_long.front_policy_word.get() == 0,
+            None => true,
+        }
+    }
+
+    /// Wrapper InitMarket: set the market's birth-frozen `max_front_bps` (Toly CreateMarket,
+    /// `<= 10_000` else invalid). Once non-zero it can never change (a repeat with the same value
+    /// is a no-op, any other value is refused).
+    pub fn set_front_max_bps_not_atomic(&mut self, max_front_bps: u16) -> V16Result<()> {
+        if u128::from(max_front_bps) > FRONT_BPS_DEN {
+            return Err(V16Error::InvalidConfig);
+        }
+        let m = self.markets.first_mut().ok_or(V16Error::InvalidConfig)?;
+        let word = &mut m.engine_slot_mut().insurance_reservation_long.front_policy_word;
+        let cur = word.get();
+        if cur == u64::from(max_front_bps) {
+            return Ok(());
+        }
+        if cur != 0 {
+            return Err(V16Error::LockActive);
+        }
+        *word = V16PodU64::new(u64::from(max_front_bps));
+        Ok(())
+    }
+
+    /// Wrapper G9 bookkeeping: mirror the backstop receivable that shares asset 0's fronting
+    /// cap. Saturates at `u64::MAX` (a larger receivable can only shrink the room). A market
+    /// with fronting off stores nothing (byte-identical to a no-fronting build).
+    pub fn set_front_external_receivable_not_atomic(&mut self, atoms: u128) -> V16Result<()> {
+        if self.stored_front_bps_is_zero() {
+            return Ok(());
+        }
+        let m = self.markets.first_mut().ok_or(V16Error::InvalidConfig)?;
+        m.engine_slot_mut().insurance_reservation_short.front_policy_word =
+            V16PodU64::new(u64::try_from(atoms).unwrap_or(u64::MAX));
+        Ok(())
+    }
+
+    /// The split of fronting `full` atoms of source domain `d`'s claim: `(cp_take, cp_face_num,
+    /// backing_num)` — the part the domain's backing covers at its CURRENT credit rate (consumed
+    /// through a lien exactly as the plain conversion would, so the rate other claimants see is
+    /// not lowered) and the face it burns; the rest (`full - cp_take`) comes from insurance.
+    /// `None` when the backed part could not be consumed (the apply step would refuse), so the
+    /// plan falls back instead of erroring on a settle path.
+    fn front_domain_split(&self, d: usize, full: u128) -> V16Result<Option<(u128, u128, u128)>> {
+        let source_credit = self.source_credit_for_domain_shape(d)?;
+        let full_num = V16Core::bound_num_from_amount(full)?;
+        let rate = source_credit.credit_rate_num;
+        let cp_take = if rate == 0 {
+            0
+        } else {
+            V16Core::source_credit_state_realizable_support_for_claim_num_at_rate(
+                source_credit,
+                full_num,
+                rate,
+            )?
+            .min(full)
+        };
+        if cp_take == 0 {
+            return Ok(Some((0, 0, 0)));
+        }
+        let (face_num, backing_num) =
+            V16Core::source_credit_lien_amounts_for_effective(cp_take, rate)?;
+        let bucket = self.backing_bucket_for_domain(d)?;
+        if face_num > full_num
+            || bucket.status != BackingBucketStatusV16::Fresh
+            || bucket.expiry_slot <= self.header.current_slot.get()
+            || bucket.fresh_unliened_backing_num < backing_num
+        {
+            return Ok(None);
+        }
+        Ok(Some((cp_take, face_num, backing_num)))
+    }
+
+    /// Decide, without mutating, whether (and how much of) this account's positive PnL is
+    /// realized with a front. `None` = nothing fronted (conversion: run the plain rated
+    /// conversion; settle: leave the claim pending, Toly branch 4).
     fn front_plan_for_account(
         &self,
         account: &PortfolioV16View<'_>,
         policy: FrontPolicyV16,
+        when: FrontWhenV16,
     ) -> V16Result<Option<FrontPlanV16>> {
         if policy.max_front_bps == 0 {
             return Ok(None);
@@ -258,41 +370,100 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if released == 0
             || !Self::account_has_source_claims(account)?
             || Self::account_has_source_liens(account)
-            || self.account_has_active_source_claim_exposure(account)?
         {
             return Ok(None);
         }
-        // Every claimed domain must be clean (no lien, no impairment) and in a frontable asset.
+        match when {
+            // Round 1/2 conversion rule (owner-requested closed winners): unchanged.
+            FrontWhenV16::Conversion => {
+                if self.account_has_active_source_claim_exposure(account)? {
+                    return Ok(None);
+                }
+            }
+            // Every settle: the open position is allowed (Toly). The conversion preflight's
+            // favorable-action gates that do not need a current certificate (the settle is about
+            // to certify) still apply; a recorded lien sum means a lien is in flight: skip.
+            // `h_lock_lane`'s HMax conditions EXCEPT the loss-stale leg: an asset is loss-stale
+            // while any of its accounts has not settled since the last move, i.e. exactly while
+            // a loser has not paid yet — the state Toly fronts in. The unsettled losers' hidden
+            // K/F loss stays reserved first (`free(W)` excludes it, precedence 1).
+            FrontWhenV16::Settle => {
+                if Self::recorded_source_lien_effective_reserved_sum(account)? != 0
+                    || decode_bool(account.header.liquidation_lock)?
+                    || decode_bool(account.header.stale_state)?
+                    || decode_bool(account.header.b_stale_state)?
+                    || account
+                        .header
+                        .close_progress
+                        .try_to_runtime()?
+                        .has_pending_residual()
+                    || self.account_touches_pending_domain_loss_barrier(account)?
+                    || decode_bool(self.header.threshold_stress_active)?
+                    || self.account_has_target_effective_lag(account)?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        // Per asset (= Toly market): gate + all-or-nothing + origination cap. An asset that fails
+        // is skipped (its claims stay pending); the others are still fronted.
+        let mut admitted = [usize::MAX; PORTFOLIO_SOURCE_DOMAIN_CAP];
+        let mut refused = [usize::MAX; PORTFOLIO_SOURCE_DOMAIN_CAP];
+        let (mut n_adm, mut n_ref) = (0usize, 0usize);
+        let mut slot_mask = 0u32;
         let mut face_atoms = 0u128;
-        let mut assets = [usize::MAX; PORTFOLIO_SOURCE_DOMAIN_CAP];
-        let mut n_assets = 0usize;
         let mut slot = 0usize;
         while slot < PORTFOLIO_SOURCE_DOMAIN_CAP {
             let source = account.source_domains()[slot];
             if source.has_default_sparse_tag() && !source.is_occupied() {
                 break;
             }
-            if source.is_occupied() {
-                if source.source_claim_liened_num.get() != 0
-                    || source.source_claim_impaired_num.get() != 0
-                {
+            if !source.is_occupied() {
+                slot += 1;
+                continue;
+            }
+            let face = source.source_claim_bound_num.get() / BOUND_SCALE;
+            // Liened face is never fronted (it keeps today's path); impaired face neither.
+            if source.source_claim_liened_num.get() != 0
+                || source.source_claim_impaired_num.get() != 0
+            {
+                if when == FrontWhenV16::Conversion {
                     return Ok(None);
                 }
-                let d = source.domain.get() as usize;
-                let (asset_index, _) = self.domain_asset_side(d)?;
-                let bucket = self.backing_bucket_for_domain(d)?;
-                if bucket.status == BackingBucketStatusV16::Fresh
-                    && bucket.expiry_slot <= self.header.current_slot.get()
-                {
-                    return Ok(None);
+                slot += 1;
+                continue;
+            }
+            if face == 0 {
+                slot += 1;
+                continue;
+            }
+            let d = source.domain.get() as usize;
+            let (asset_index, _) = self.domain_asset_side(d)?;
+            let ok = if admitted[..n_adm].contains(&asset_index) {
+                true
+            } else if refused[..n_ref].contains(&asset_index) {
+                false
+            } else {
+                let ok = self.front_asset_admissible(asset_index, policy)?;
+                if ok {
+                    admitted[n_adm] = asset_index;
+                    n_adm += 1;
+                } else {
+                    refused[n_ref] = asset_index;
+                    n_ref += 1;
                 }
+                ok
+            };
+            if !ok && when == FrontWhenV16::Conversion {
+                // Round 1/2 conversion rule: all claimed assets or none (else the plain
+                // rated conversion runs).
+                return Ok(None);
+            }
+            if ok {
+                slot_mask |= 1u32 << slot;
                 face_atoms = face_atoms
-                    .checked_add(source.source_claim_bound_num.get() / BOUND_SCALE)
+                    .checked_add(face)
                     .ok_or(V16Error::ArithmeticOverflow)?;
-                if !assets[..n_assets].contains(&asset_index) {
-                    assets[n_assets] = asset_index;
-                    n_assets += 1;
-                }
             }
             slot += 1;
         }
@@ -300,41 +471,97 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if converted == 0 {
             return Ok(None);
         }
-        // Gate + all-or-nothing + origination cap, per asset (= Toly market).
-        let mut i = 0usize;
-        while i < n_assets {
-            let asset_index = assets[i];
-            if !self.front_gate_open_for_asset(asset_index)? {
-                return Ok(None);
+        // Exact draw check: walk the slots in the apply order with the apply's split and require
+        // each winners' insurance domain to lend what this account really draws, and each asset's
+        // room to hold it (rounding can make one account's draw exceed its share of the gap).
+        let mut draw_w = [0u128; PORTFOLIO_SOURCE_DOMAIN_CAP];
+        let mut draw_w_dom = [usize::MAX; PORTFOLIO_SOURCE_DOMAIN_CAP];
+        let mut n_w = 0usize;
+        let mut remaining = converted;
+        let mut slot = 0usize;
+        while slot < PORTFOLIO_SOURCE_DOMAIN_CAP && remaining != 0 {
+            if slot_mask & (1u32 << slot) == 0 {
+                slot += 1;
+                continue;
             }
-            let d0 = asset_index * 2;
-            let gap0 = V16Core::kernel_front_domain_gap_atoms(self.source_credit_for_domain(d0)?)?;
-            let gap1 =
-                V16Core::kernel_front_domain_gap_atoms(self.source_credit_for_domain(d0 + 1)?)?;
-            // Bad-debt reserve first (DESIGN §3 precedence 1): a domain's gap is drawn from the
-            // winners' insurance domain W = D ^ 1, and only from what it may lend.
-            let room = V16Core::kernel_front_room_atoms(
-                self.asset_insurance_gross_atoms(asset_index)?,
-                self.asset_fronted_insurance_atoms(asset_index)?,
-                if asset_index == 0 {
-                    policy.external_receivable_atoms
-                } else {
-                    0
-                },
-                policy.max_front_bps,
-            )?;
-            if !V16Core::kernel_front_admissible(
-                gap0,
-                gap1,
-                self.domain_insurance_withdraw_capacity(d0)?,
-                self.domain_insurance_withdraw_capacity(d0 + 1)?,
-                room,
-            )? {
+            let source = account.source_domains()[slot];
+            let d = source.domain.get() as usize;
+            let full = remaining.min(source.source_claim_bound_num.get() / BOUND_SCALE);
+            let Some((cp_take, _, _)) = self.front_domain_split(d, full)? else {
                 return Ok(None);
+            };
+            let ins = full - cp_take;
+            if ins != 0 {
+                let w = d ^ 1;
+                let mut k = 0usize;
+                while k < n_w && draw_w_dom[k] != w {
+                    k += 1;
+                }
+                if k == n_w {
+                    draw_w_dom[k] = w;
+                    n_w += 1;
+                }
+                draw_w[k] = draw_w[k].checked_add(ins).ok_or(V16Error::ArithmeticOverflow)?;
             }
-            i += 1;
+            remaining -= full;
+            slot += 1;
         }
-        Ok(Some(FrontPlanV16 { converted }))
+        let mut k = 0usize;
+        while k < n_w {
+            let w = draw_w_dom[k];
+            let (asset_index, _) = self.domain_asset_side(w)?;
+            let asset_draw = {
+                let mut t = 0u128;
+                let mut j = 0usize;
+                while j < n_w {
+                    if self.domain_asset_side(draw_w_dom[j])?.0 == asset_index {
+                        t = t.checked_add(draw_w[j]).ok_or(V16Error::ArithmeticOverflow)?;
+                    }
+                    j += 1;
+                }
+                t
+            };
+            if draw_w[k] > self.domain_insurance_withdraw_capacity(w)?
+                || asset_draw > self.front_asset_room_atoms(asset_index, policy)?
+                || asset_draw > self.header.insurance.get()
+            {
+                return Ok(None);
+            }
+            k += 1;
+        }
+        Ok(Some(FrontPlanV16 { converted, slot_mask }))
+    }
+
+    /// The origination room of one asset (T4 + the shared G9 receivable on asset 0).
+    fn front_asset_room_atoms(&self, asset_index: usize, policy: FrontPolicyV16) -> V16Result<u128> {
+        V16Core::kernel_front_room_atoms(
+            self.asset_insurance_gross_atoms(asset_index)?,
+            self.asset_fronted_insurance_atoms(asset_index)?,
+            if asset_index == 0 {
+                policy.external_receivable_atoms
+            } else {
+                0
+            },
+            policy.max_front_bps,
+        )
+    }
+
+    /// Gate + all-or-nothing (Toly `R + availIns >= P+`, both side-domains of the asset) +
+    /// bad-debt reserve precedence (`gap(D) <= free(D ^ 1)`) + origination room.
+    fn front_asset_admissible(&self, asset_index: usize, policy: FrontPolicyV16) -> V16Result<bool> {
+        if !self.front_gate_open_for_asset(asset_index)? {
+            return Ok(false);
+        }
+        let d0 = asset_index * 2;
+        let gap0 = V16Core::kernel_front_domain_gap_atoms(self.source_credit_for_domain(d0)?)?;
+        let gap1 = V16Core::kernel_front_domain_gap_atoms(self.source_credit_for_domain(d0 + 1)?)?;
+        V16Core::kernel_front_admissible(
+            gap0,
+            gap1,
+            self.domain_insurance_withdraw_capacity(d0)?,
+            self.domain_insurance_withdraw_capacity(d0 + 1)?,
+            self.front_asset_room_atoms(asset_index, policy)?,
+        )
     }
 
     /// Draws `ins_atoms` of insurance for the claims of source `domain`, burning `burn_num` of
@@ -391,10 +618,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
-    /// Fronted conversion: every unliened claim of the account is paid at the FULL rate. The part
-    /// the domain's backing covers at its current rate is consumed from backing exactly as the
-    /// plain conversion would (so the rate the domain's other claimants see does not move); the
-    /// haircut part comes from insurance.
+    /// Fronted realization: every admitted unliened claim of the account is paid at the FULL
+    /// rate. The part the domain's backing covers at its current rate is consumed from backing
+    /// exactly as the plain conversion would (so the rate the domain's other claimants see is
+    /// not lowered; it can only rise); the haircut part comes from insurance (Toly `fromIns`).
     fn apply_front_conversion_not_atomic(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
@@ -407,13 +634,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut insurance_credit_consumed = 0u128;
         let mut slot = 0usize;
         while slot < PORTFOLIO_SOURCE_DOMAIN_CAP && remaining != 0 {
-            let source = account.header.source_domains[slot];
-            if source.has_default_sparse_tag() && !source.is_occupied() {
-                break;
-            }
-            if !source.is_occupied() {
+            if plan.slot_mask & (1u32 << slot) == 0 {
                 slot += 1;
                 continue;
+            }
+            let source = account.header.source_domains[slot];
+            if !source.is_occupied() {
+                return Err(V16Error::InvalidConfig);
             }
             let d = source.domain.get() as usize;
             let (asset_index, _) = self.domain_asset_side(d)?;
@@ -434,37 +661,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 continue;
             }
             let full_num = V16Core::bound_num_from_amount(full)?;
-            let rate = source_credit.credit_rate_num;
-            let cp_take = if rate == 0 {
-                0
-            } else {
-                V16Core::source_credit_state_realizable_support_for_claim_num_at_rate(
-                    source_credit,
-                    full_num,
-                    rate,
-                )?
-                .min(full)
-            };
-            let mut cp_face_num = 0u128;
+            let (cp_take, cp_face_num, backing_num) = self
+                .front_domain_split(d, full)?
+                .ok_or(V16Error::InvalidConfig)?;
             if cp_take != 0 {
-                let (face_num, backing_num) =
-                    V16Core::source_credit_lien_amounts_for_effective(cp_take, rate)?;
-                if face_num > full_num
-                    || bucket.status != BackingBucketStatusV16::Fresh
-                    || bucket.expiry_slot <= self.header.current_slot.get()
-                    || bucket.fresh_unliened_backing_num < backing_num
-                {
-                    return Err(V16Error::InvalidConfig);
-                }
                 self.create_and_consume_source_credit_from_counterparty_parts_not_atomic(
                     d,
                     bucket,
                     source_credit,
                     reservation,
                     backing_num,
-                    face_num,
+                    cp_face_num,
                 )?;
-                cp_face_num = face_num;
             }
             let ins_atoms = full - cp_take;
             if ins_atoms != 0 {
@@ -506,6 +714,33 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         )
     }
 
+    /// EVERY-SETTLE FRONTING (Toly `settleAndRefreshLeg` -> `realizeWinnerPnl` branches 2/3,
+    /// Program.lean:577-607 @06b4f17; owner decision 2026-12-07 "stick as close to Toly as
+    /// possible"). Called by every certifying settle (`refresh_account_and_certify_not_atomic`:
+    /// refresh, crank, trade, liquidation, ADL wind-down, recovery refresh) after K/F, B and
+    /// principal settlement and BEFORE the certificate is computed, so the certificate the same
+    /// instruction writes already counts the front. Open positions included. Realizes the
+    /// account's released, unliened positive claim face into capital at the full rate whenever
+    /// its asset passes the gate, the all-or-nothing test and the cap: backed part from loser
+    /// backing at the current rate (Toly `fromR`), haircut part from insurance (Toly `fromIns`).
+    /// Otherwise the claim stays pending (Toly branch 4). A default market (bps 0) returns after
+    /// one 8-byte read. Never errors for a policy reason: every apply precondition is planned.
+    #[inline(never)]
+    pub(super) fn front_at_settle_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+    ) -> V16Result<u128> {
+        if self.stored_front_bps_is_zero() {
+            return Ok(0);
+        }
+        let policy = self.stored_front_policy();
+        let plan = match self.front_plan_for_account(&account.as_view(), policy, FrontWhenV16::Settle)? {
+            Some(plan) => plan,
+            None => return Ok(0),
+        };
+        self.apply_front_conversion_not_atomic(account, plan)
+    }
+
     /// Conversion of released PnL with optional bounded insurance fronting (Toly `realizeWinnerPnl`
     /// branch 3). With `policy.max_front_bps == 0`, or whenever the gate, the all-or-nothing test
     /// or the cap does not hold, this is exactly [`Self::convert_released_pnl_to_capital_not_atomic`].
@@ -524,7 +759,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.release_account_source_credit_liens_if_unneeded_not_atomic(account)?;
         }
         self.preflight_convert_released_pnl_to_capital(&account.as_view())?;
-        let plan = match self.front_plan_for_account(&account.as_view(), policy)? {
+        let plan = match self.front_plan_for_account(
+            &account.as_view(),
+            policy,
+            FrontWhenV16::Conversion,
+        )? {
             Some(plan) => plan,
             None => return self.convert_released_pnl_to_capital_not_atomic(account),
         };
