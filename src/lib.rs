@@ -78,7 +78,8 @@ pub use v16::{
     v16_domain_pair_for_asset_index, validate_bankruptcy_hlock_wire, AccrualStepV16,
     // #299 (2b) loss provenance wire + attribution rules
     decode_loss_provenance, effective_loss_provenance, encode_loss_provenance,
-    liquidation_residual_charge, loss_provenance_after_pnl, LiquidationResidualChargeV16,
+    liquidation_residual_charge, loss_provenance_after_pnl, recovery_leg_exit_residual_charge,
+    LiquidationResidualChargeV16,
     LossProvenanceV16, LOSS_PROVENANCE_NONE, LOSS_PROVENANCE_UNATTRIBUTABLE,
     AccrueAssetOutcomeV16, ActionableSummaryV16, AdlWindDownBoundV16, AdlWindDownOutcomeV16,
     AdlWindDownRequestV16, KfDriftSideV16, KfDriftSideV16Account, AssetLifecycleV16, AssetStateV16, AssetStateV16Account,

@@ -1807,7 +1807,7 @@ alternative:
 | # | Toly d5d3ee75 | Ours | Spec-compliant alternative |
 |---|---|---|---|
 | D9 | a loss burns the leg's own `posPnl`, free capital, then only THIS leg's `lockedMm` (`settleFirewallLoss` :634-660) | the whole portfolio's capital (cross-margin) | a per-leg MM firewall |
-| D8 | bad debt is written off (`writeOffShortfall` :602-606, `deficitMode`) | the opposing domain's insurance first, then booked residual / CommitRecovery; the draw is sized by the account-wide negative pnl (`consume_domain_insurance_for_negative_pnl`, same as tag 43) | skip insurance here, or cap the draw at this leg's own loss |
+| D8 | bad debt is written off (`writeOffShortfall` :602-606, `deficitMode`); Op 13 settles ONLY the closed leg (`settleAndRefreshLeg`) and books nothing else | a deficit that is THIS leg's own (unlocked single-leg account, or locked with this leg's loss domain on `loss_provenance`) draws the opposing domain's insurance first, then booked residual / CommitRecovery. Council r2 veto fix: any other deficit (realized on another asset, by several loss domains, or with no record) is NEVER charged to this asset's insurance or B index: the leg closes reduce-only and the deficit stays on the account; the exit that leaves the account flat resolves it as liquidation's `ResolveFlat` (the recorded live domain as far as it absorbs, the rest written off account-locally). Same rule as liquidation (`recovery_leg_exit_residual_charge` = `liquidation_residual_charge` at a full close, #299 / req 5 + 27), for tag 130 and tag 43 alike | skip insurance and B booking here and write the leg's own shortfall off as Toly does |
 | scope | whole market in WINDDOWN | one Recovery asset of a Live market | none needed (market-wide Recovery/Resolved has its own close) |
 | window | `exitWindow >= MIN_EXIT_WINDOW = 10` (Layout.lean:24, :911) | tag 130 waits `max(force_close_delay_slots, 10)` slots after the asset's last good oracle slot (`MIN_EXIT_WINDOW_SLOTS`, wrapper); the CONFIG floor stays 1 (tag 64, CloseResolved and SHUTDOWN still use the configured value) | floor `ConfigurePermissionlessResolve.force_close_delay_slots` itself at 10 |
 | steps | one call | may take several bounded calls (B chunk, source expiry) | none (same liveness, more transactions) |
@@ -1821,6 +1821,22 @@ full, zero equity, one atom short, two-asset D9, proptest), the wired Kani harne
 `tests/proofs_k3_single_leg_close_wired.rs` (production close) and the kernel-only bounded checks in
 `tests/proofs_k3_single_leg_close.rs`; `tests/recovery_pair_zero_close_nonprogress.rs` still pins tag 64's
 refusal on the same state.
+Loss provenance on this path (council r2 veto): `k3_cross_asset_deficit_not_charged_to_recovery_asset`,
+`k3_beneficiary_cannot_move_its_haircut_to_the_recovery_asset`,
+`k3_owner_forfeit_cross_asset_deficit_not_charged_to_recovery_asset` (tag 43),
+`k3_unattributable_deficit_not_charged_to_recovery_asset` and the positive control
+`k3_own_domain_deficit_still_charged_to_recovery_asset`; the pure rule by
+`proof_k3_recovery_exit_charges_only_its_own_recorded_loss` (`tests/proofs_e299_loss_provenance.rs`).
+
+Follow-ups (not in this change):
+- SDK: no v22 SDK instruction builder for tag 130 (`CloseRecoveryLegAtMark`) exists yet; the wrapper parity
+  fixture covers the wire tag only. Add the builder (and keeper wiring) in the SDK repo.
+- Mutant M1 (the engine's `lifecycle == Recovery` gate in `close_recovery_leg_at_mark_not_atomic` dropped) is
+  not killed by engine tests: every non-Recovery state an engine fixture reaches is also refused by
+  `leg_is_dead_for_forfeit`. The wrapper checks RECOVERY first; a zero-OI DrainOnly / Retired fixture with a
+  basis-carrying leg would kill it.
+- Tag 64 (`ForceCloseAbandonedAsset`) still waits the raw configured `force_close_delay_slots` (floor 1), not
+  the tag-130 floor of 10.
 
 **Not a departure: keeping the pair close (tag 64, PLAN K8).** Upstream deleted `Op 15 ForceClosePair`
 (data `[15]` now returns Custom 123). Our tag 64 closes a pair at the frozen mark with fee 0, which pays

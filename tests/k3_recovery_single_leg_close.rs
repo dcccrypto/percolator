@@ -1069,10 +1069,20 @@ fn k3_uncranked_close_settles_nonzero_kf_itself() {
     }
 }
 
-/// Mutant M1 control (engine Recovery gate dropped): DrainOnly and Retired-path assets are
-/// refused at the ENGINE (LockActive) with nothing written, without relying on rollback.
+/// A DrainOnly asset whose counterparty exposure is still live is refused at the ENGINE
+/// (LockActive) with nothing written, without relying on rollback.
+///
+/// NOT a control for mutant M1 (the engine's `lifecycle != Recovery` gate in
+/// `close_recovery_leg_at_mark_not_atomic` dropped): this state is ALSO refused, with the same
+/// error, by the dead-leg classifier (`leg_is_dead_for_forfeit`) inside the shared exit body, so
+/// it passes with or without that gate (council r2 finding 6 / J1). The only non-Recovery states
+/// the classifier admits (zero-OI DrainOnly / Retired with a DrainOnly or ResetPending side, a
+/// leg with basis but exhausted effective OI) are not reachable from this fixture. M1 stays
+/// unkilled by engine tests and is caught by the wrapper: tag 130's handler checks
+/// `lifecycle == RECOVERY` before calling the engine (`v16_program.rs` tag-130 handler, wrapper
+/// tests `k3_tag130_*`), and the engine gate stays in the code as defense in depth.
 #[test]
-fn k3_engine_refuses_non_recovery_lifecycles() {
+fn k3_drain_only_leg_with_live_counterparty_is_refused() {
     let mut book = Book::new(2);
     book.deposit(LONG, RICH);
     book.deposit(SHORT, RICH);
@@ -1363,5 +1373,442 @@ fn k3_kani_fixtures_are_current() {
         eprintln!("{name}: {out:?} pnl {} cap {} asset oi L {} S {}", book.pnl(close), book.capital(close), book.asset().oi_eff_long_q, book.asset().oi_eff_short_q);
         assert!(out.position_closed, "{name}");
         assert_eq!(out.kf_net_settled.unsigned_abs(), 50_000, "{name}: the close settled K/F");
+    }
+}
+
+// ---- council r2 veto (Risk, finding 11): loss provenance on the recovery-leg exit ----
+//
+// Tag 130 (and the owner's tag 43, same engine body) may charge THIS asset's insurance domain and
+// B index only with the loss this leg's domain is on record as having realized: the same rule the
+// liquidation body applies (`liquidation_residual_charge`, #299 / spec req 5 + 27: no invented
+// attribution). A deficit realized on another asset, or by more than one loss domain, stays on
+// the account (reduce-only) while other legs remain, and on the close that leaves the account
+// flat is resolved as liquidation's `ResolveFlat` does (recorded live domain, else account-local
+// write-off). Toly's Op 13 (`handleClearDeadLeg`) only settles the closed leg
+// (`settleAndRefreshLeg`); it books nothing else. Fixture ported from the Risk seat's round-2
+// scratch (`round-2/seats/risk/zz_risk_r2_scratch.rs`).
+
+const PB_L: usize = 0; // long on asset 0 and on asset 1, thin capital
+const PB_S0: usize = 1; // short asset 0 (the Recovery asset): a bystander to L's asset-1 loss
+const PB_S1: usize = 2; // short asset 1: L's asset-1 counterparty
+/// Insurance domain an asset-`a` LONG's bankruptcy draws (`(a, Short)`).
+fn long_draw_domain(a: usize) -> usize {
+    a * 2 + 1
+}
+/// Loss-provenance wire value for a loss realized by an asset-`a` LONG leg (`1 + (a, Long)`).
+fn long_loss_record(a: usize) -> u32 {
+    1 + (a as u32) * 2
+}
+
+struct ProvBook {
+    header: MarketGroupV16HeaderAccount,
+    markets: Vec<Market<u64>>,
+    accounts: Vec<PortfolioAccountV16Account>,
+    slot: u64,
+    p: [u64; 2],
+}
+
+impl ProvBook {
+    /// L longs 1_000 on both assets (capital `l_dep`) against S0 (asset 0) and S1 (asset 1).
+    fn new(l_dep: u128, ins: [u128; 2]) -> Self {
+        let mut cfg = V16Config::public_user_fund_with_market_slots(2, 2, 0, 10);
+        cfg.initial_margin_bps = MARGIN_BPS;
+        cfg.maintenance_margin_bps = MARGIN_BPS;
+        cfg.max_price_move_bps_per_slot = 500;
+        let mut header = MarketGroupV16HeaderAccount::new_dynamic([1; 32], cfg, 2, 0).unwrap();
+        let mut markets: Vec<Market<u64>> = (0..2u64)
+            .map(|i| Market::new(i, EngineAssetSlotV16Account::default()))
+            .collect();
+        for i in 0..2 {
+            header
+                .activate_empty_asset_slot_not_atomic(i as u32, &mut markets[i].engine, PRICE, 1 + 2 * i as u64)
+                .unwrap();
+        }
+        let accounts = (0..3)
+            .map(|seed| {
+                let p = ProvenanceHeaderV16Account::from_runtime(&ProvenanceHeaderV16::new(
+                    [1; 32],
+                    [seed as u8 + 10; 32],
+                    [3; 32],
+                ));
+                let mut a = PortfolioAccountV16Account::default();
+                a.init_empty_in_place(p).unwrap();
+                a
+            })
+            .collect();
+        let mut b = ProvBook { header, markets, accounts, slot: 3, p: [PRICE, PRICE] };
+        b.dep(PB_L, l_dep);
+        b.dep(PB_S0, RICH);
+        b.dep(PB_S1, RICH);
+        b.trade(PB_L, PB_S0, 0, 1_000);
+        b.trade(PB_L, PB_S1, 1, 1_000);
+        for a in 0..2 {
+            if ins[a] != 0 {
+                b.m().deposit_domain_insurance_not_atomic(long_draw_domain(a), ins[a]).unwrap();
+            }
+        }
+        b
+    }
+    fn m(&mut self) -> MarketGroupV16ViewMut<'_, u64> {
+        MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets)
+    }
+    fn asset(&self, i: usize) -> AssetStateV16 {
+        self.markets[i].engine.asset.try_to_runtime().unwrap()
+    }
+    fn dep(&mut self, i: usize, amt: u128) {
+        let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut self.accounts[i]), amt).unwrap();
+    }
+    fn trade(&mut self, long: usize, short: usize, asset: usize, q: i128) {
+        let px = self.p[asset];
+        let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+        let (l, r) = self.accounts.split_at_mut(short);
+        m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+            &mut PortfolioV16ViewMut::new(&mut l[long]),
+            &mut PortfolioV16ViewMut::new(&mut r[0]),
+            TradeRequestV16 { asset_index: asset as _, size_q: q, exec_price: px, fee_bps: 0 },
+            true,
+        )
+        .unwrap();
+    }
+    /// One 5% fall of asset `which`; every non-Recovery asset is accrued to the new slot.
+    fn fall(&mut self, which: usize) {
+        self.slot += 1;
+        self.p[which] -= self.p[which] * 500 / 10_000;
+        let (slot, ps) = (self.slot, self.p);
+        let rec: Vec<bool> =
+            (0..2).map(|i| self.asset(i).lifecycle == AssetLifecycleV16::Recovery).collect();
+        let mut m = self.m();
+        for i in 0..2 {
+            if !rec[i] {
+                m.set_asset_raw_oracle_target_not_atomic(i, ps[i]).unwrap();
+                m.accrue_asset_to_not_atomic(i, slot, ps[i], 0, true).unwrap();
+            }
+        }
+    }
+    /// An ordinary permissionless refresh (a crank). A failed call is rolled back.
+    fn refresh(&mut self, i: usize) -> Result<(), V16Error> {
+        self.tx(i, |m, a| m.full_account_refresh_not_atomic(a).map(|_| ()))
+    }
+    fn recover(&mut self, asset: usize) {
+        let slot = self.slot;
+        self.m().force_asset_recovery_not_atomic(asset, slot).unwrap();
+    }
+    fn tx<R>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut MarketGroupV16ViewMut<'_, u64>, &mut PortfolioV16ViewMut<'_>) -> Result<R, V16Error>,
+    ) -> Result<R, V16Error> {
+        let saved = (self.header, self.markets.clone(), self.accounts.clone());
+        let r = {
+            let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+            f(&mut m, &mut PortfolioV16ViewMut::new(&mut self.accounts[i]))
+        };
+        if r.is_err() {
+            (self.header, self.markets, self.accounts) = saved;
+        }
+        r
+    }
+    fn close_leg(&mut self, asset: usize) -> Result<percolator::RecoveryLegCloseOutcomeV16, V16Error> {
+        self.tx(PB_L, |m, a| m.close_recovery_leg_at_mark_not_atomic(a, asset))
+    }
+    fn owner_forfeit(&mut self, asset: usize) -> Result<percolator::DeadLegForfeitOutcomeV16, V16Error> {
+        self.tx(PB_L, |m, a| m.forfeit_recovery_leg_not_atomic(a, asset, u64::MAX as u128))
+    }
+    fn liquidate(&mut self, asset: usize) -> Result<percolator::LiquidationOutcomeV16, V16Error> {
+        self.tx(PB_L, |m, a| {
+            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: asset })
+        })
+    }
+    fn eq(&self, i: usize) -> i128 {
+        self.accounts[i].capital.get() as i128 + self.accounts[i].pnl.get()
+    }
+    fn pnl(&self, i: usize) -> i128 {
+        self.accounts[i].pnl.get()
+    }
+    fn has_leg(&self, i: usize, asset: usize) -> bool {
+        self.accounts[i]
+            .legs
+            .iter()
+            .map(|l| l.try_to_runtime().unwrap())
+            .any(|l| l.active && l.asset_index == asset as u32 && l.basis_pos_q != 0)
+    }
+    /// What asset `a`'s loss domain for a bankrupt long can still pay / has booked.
+    fn domain(&self, a: usize) -> (u128, u128, u128) {
+        let m = MarketGroupV16ViewMut::new(
+            &mut self.header.clone(),
+            &mut self.markets.clone(),
+        )
+        .domain_insurance_budget_remaining(long_draw_domain(a))
+        .unwrap();
+        let s = self.asset(a);
+        (m, s.b_short_num, s.b_long_num)
+    }
+    fn conservation(&mut self, label: &str) {
+        let caps: u128 = self.accounts.iter().map(|a| a.capital.get()).sum();
+        assert_eq!(self.header.c_tot.get(), caps, "{label}: c_tot");
+        self.m().validate_shape().unwrap_or_else(|e| panic!("{label}: shape {e:?}"));
+    }
+}
+
+/// What the Recovery asset 0's loss domain looks like, plus the global insurance.
+fn a0_state(b: &ProvBook) -> ((u128, u128, u128), u128) {
+    (b.domain(0), b.header.insurance.get())
+}
+
+/// Risk r2 repro, order 1: L's asset-1 loss is realized (refresh) beyond its capital while L also
+/// holds asset 0; then asset 0 goes to Recovery and a stranger closes L's ASSET-0 leg (tag 130).
+/// On f9dec9a4 the 64,909 deficit was booked onto asset 0's B index (shorts S0 charged, ins 0) or
+/// drawn from asset 0's insurance (ins 1,000,000 -> 935,091). It must stay on the account, then
+/// the keeper's liquidation of the asset-1 leg charges asset 1 (S1, the real counterparty).
+#[test]
+fn k3_cross_asset_deficit_not_charged_to_recovery_asset() {
+    for ins0 in [0u128, 1_000_000] {
+        let label = format!("ins0={ins0}");
+        let mut b = ProvBook::new(200_000, [ins0, 0]);
+        for _ in 0..6 {
+            b.fall(1);
+        }
+        b.refresh(PB_L).unwrap();
+        let (lp, lcap) = (b.pnl(PB_L), b.accounts[PB_L].capital.get());
+        assert!(lp < 0 && lcap == 0, "{label}: L bankrupt on asset 1 (pnl {lp} cap {lcap})");
+        assert_eq!(b.accounts[PB_L].liquidation_lock, 1, "{label}: locked");
+        assert_eq!(b.accounts[PB_L].loss_provenance.get(), long_loss_record(1), "{label}: asset-1 loss on record");
+        b.recover(0);
+        let a0_before = a0_state(&b);
+        let s0_oi = b.asset(0).oi_eff_short_q;
+        let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: tag 130 {e:?}"));
+        eprintln!("{label}: {out:?} pnl {lp} -> {}", b.pnl(PB_L));
+        assert_eq!(
+            (out.insurance_used, out.residual_booked, out.explicit_loss),
+            (0, 0, 0),
+            "{label}: asset-1 deficit {lp} charged to asset 0: {out:?}"
+        );
+        assert_eq!(a0_state(&b), a0_before, "{label}: asset-0 insurance domain and B index untouched");
+        assert_eq!(b.pnl(PB_L), lp, "{label}: the deficit stays on the account");
+        assert_eq!(b.accounts[PB_L].liquidation_lock, 1, "{label}: still locked");
+        assert_eq!(b.accounts[PB_L].loss_provenance.get(), long_loss_record(1), "{label}: record kept");
+        assert!(out.position_closed && !b.has_leg(PB_L, 0), "{label}: the leg is closed (reduce-only)");
+        assert_eq!(b.asset(0).oi_eff_short_q, s0_oi, "{label}: opposite side untouched");
+        assert_eq!(b.asset(0).oi_eff_long_q, 0, "{label}: L's asset-0 OI removed");
+        assert!(b.has_leg(PB_L, 1), "{label}: the asset-1 leg is untouched");
+        b.conservation(&label);
+        // S0 is a bystander: no B stale, equity unchanged.
+        let s0 = b.eq(PB_S0);
+        b.refresh(PB_S0).unwrap_or_else(|e| panic!("{label}: S0 refresh {e:?}"));
+        assert_eq!(b.eq(PB_S0), s0, "{label}: S0 equity unchanged");
+        // The keeper liquidates L on asset 1: the deficit goes to asset 1's domain (S1).
+        let a1_before = b.domain(1);
+        let liq = b.liquidate(1).unwrap_or_else(|e| panic!("{label}: liquidate asset 1 {e:?}"));
+        eprintln!("{label}: then {liq:?}");
+        assert_eq!(
+            liq.insurance_used + liq.residual_booked + liq.explicit_loss,
+            lp.unsigned_abs(),
+            "{label}: asset 1 absorbs the whole deficit"
+        );
+        let _ = a1_before;
+        // Booked against asset 1's shorts (S1 must settle the B loss: BStale until cranked),
+        // never against asset 0's (S0 refreshes cleanly, equity unchanged).
+        assert_eq!(b.refresh(PB_S1), Err(V16Error::BStale), "{label}: S1 (asset-1 winner) charged");
+        b.refresh(PB_S0).unwrap_or_else(|e| panic!("{label}: S0 refresh after liquidation {e:?}"));
+        assert_eq!(b.eq(PB_S0), s0, "{label}: S0 still not charged");
+        assert!(b.pnl(PB_L) >= 0, "{label}: L resolved");
+        assert_eq!(a0_state(&b), a0_before, "{label}: asset 0 still untouched");
+        b.conservation(&label);
+    }
+}
+
+/// Risk r2 repro, order 2 (the realistic one): asset 0 is already in Recovery, then asset 1
+/// falls; S1 (the asset-1 short who would be charged) bundles [crank L, tag 130 on L's asset-0
+/// leg]. The asset-0 short S0 must not be charged and asset 0's insurance must not move.
+#[test]
+fn k3_beneficiary_cannot_move_its_haircut_to_the_recovery_asset() {
+    for ins0 in [0u128, 1_000_000] {
+        let label = format!("ins0={ins0}");
+        let mut b = ProvBook::new(200_000, [ins0, 0]);
+        b.recover(0);
+        for _ in 0..6 {
+            b.fall(1);
+        }
+        b.refresh(PB_S0).unwrap();
+        b.refresh(PB_S1).unwrap();
+        let (s0, s1) = (b.eq(PB_S0), b.eq(PB_S1));
+        let a0_before = a0_state(&b);
+        b.refresh(PB_L).unwrap();
+        let lp = b.pnl(PB_L);
+        assert!(lp < 0, "{label}: L bankrupt");
+        let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: tag 130 {e:?}"));
+        assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0), "{label}: {out:?}");
+        assert_eq!(a0_state(&b), a0_before, "{label}: asset 0 untouched");
+        assert_eq!(b.pnl(PB_L), lp, "{label}: deficit stays on L");
+        b.refresh(PB_S0).unwrap_or_else(|e| panic!("{label}: S0 refresh {e:?}"));
+        assert_eq!(b.eq(PB_S0), s0, "{label}: bystander S0 not charged");
+        b.refresh(PB_S1).unwrap();
+        assert_eq!(b.eq(PB_S1), s1, "{label}: S1 unchanged until L's asset-1 leg is liquidated");
+        b.conservation(&label);
+    }
+}
+
+/// The same cross-asset deficit through the owner's tag 43 (same engine body): the forfeit also
+/// must not charge asset 0 with an asset-1 loss.
+#[test]
+fn k3_owner_forfeit_cross_asset_deficit_not_charged_to_recovery_asset() {
+    for ins0 in [0u128, 1_000_000] {
+        let label = format!("ins0={ins0}");
+        let mut b = ProvBook::new(200_000, [ins0, 0]);
+        for _ in 0..6 {
+            b.fall(1);
+        }
+        b.refresh(PB_L).unwrap();
+        let lp = b.pnl(PB_L);
+        assert!(lp < 0);
+        b.recover(0);
+        let a0_before = a0_state(&b);
+        let out = b.owner_forfeit(0).unwrap_or_else(|e| panic!("{label}: tag 43 {e:?}"));
+        assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0), "{label}: {out:?}");
+        assert_eq!(a0_state(&b), a0_before, "{label}: asset 0 untouched");
+        assert_eq!(b.pnl(PB_L), lp, "{label}: deficit stays on L");
+        assert!(!b.has_leg(PB_L, 0), "{label}: leg gone");
+        b.conservation(&label);
+    }
+}
+
+/// Unattributable deficit: L's capital is exhausted by losses realized on BOTH assets in one
+/// refresh, so the record is `Unattributable`. Neither asset's insurance or B may be charged.
+/// (a) tag 130 while the asset-1 leg is still open: reduce-only, deficit stays on L; the keeper's
+///     liquidation of asset 1 is then the flat close and writes it off account-locally.
+/// (b) liquidation of asset 1 first (reduce-only), then tag 130 is the flat close: written off
+///     account-locally (liquidation's `ResolveFlat` with no recorded domain), not booked on asset 0.
+#[test]
+fn k3_unattributable_deficit_not_charged_to_recovery_asset() {
+    for (ins, tag130_first) in [([0u128, 0], true), ([1_000_000, 1_000_000], true), ([0, 0], false), ([1_000_000, 1_000_000], false)] {
+        let label = format!("ins={ins:?} tag130_first={tag130_first}");
+        let mut b = ProvBook::new(200_000, ins);
+        for _ in 0..3 {
+            b.fall(0);
+            b.fall(1);
+        }
+        b.fall(1);
+        b.refresh(PB_L).unwrap();
+        let lp = b.pnl(PB_L);
+        assert!(lp < 0 && b.accounts[PB_L].capital.get() == 0, "{label}: bankrupt ({lp})");
+        assert_eq!(
+            b.accounts[PB_L].loss_provenance.get(),
+            percolator::LOSS_PROVENANCE_UNATTRIBUTABLE,
+            "{label}: two loss domains on record"
+        );
+        b.recover(0);
+        let (a0_before, a1_before) = (a0_state(&b), b.domain(1));
+        if tag130_first {
+            let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: tag 130 {e:?}"));
+            eprintln!("{label}: {out:?}");
+            assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0), "{label}: {out:?}");
+            assert_eq!(b.pnl(PB_L), lp, "{label}: deficit stays on L");
+            assert!(!b.has_leg(PB_L, 0), "{label}: leg closed");
+            assert_eq!(a0_state(&b), a0_before, "{label}: asset 0 untouched");
+            let liq = b.liquidate(1).unwrap_or_else(|e| panic!("{label}: liquidate {e:?}"));
+            eprintln!("{label}: then {liq:?}");
+        } else {
+            let liq = b.liquidate(1).unwrap_or_else(|e| panic!("{label}: liquidate {e:?}"));
+            eprintln!("{label}: {liq:?}");
+            assert_eq!(b.pnl(PB_L), lp, "{label}: reduce-only liquidation keeps the deficit");
+            assert!(!b.has_leg(PB_L, 1));
+            let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: flat tag 130 {e:?}"));
+            eprintln!("{label}: then {out:?}");
+            assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0), "{label}: {out:?}");
+            assert!(out.position_closed, "{label}");
+        }
+        assert_eq!(a0_state(&b).0, a0_before.0, "{label}: asset-0 domain untouched");
+        assert_eq!(b.header.insurance.get(), a0_before.1, "{label}: no insurance drawn anywhere");
+        assert_eq!(b.domain(1), a1_before, "{label}: asset-1 domain untouched");
+        assert!(!b.has_leg(PB_L, 0) && !b.has_leg(PB_L, 1), "{label}: no open risk left");
+        // The closed asset-0 leg may stay attached as a zero-basis pending obligation (S0 still
+        // holds real legs): then the account is not flat yet and the deficit waits on it, still
+        // charged to nobody; once flat it is written off account-locally (`ResolveFlat`).
+        let obligation_left = b.accounts[PB_L].legs.iter().any(|l| l.try_to_runtime().unwrap().active);
+        eprintln!("{label}: obligation_left={obligation_left} pnl {}", b.pnl(PB_L));
+        if obligation_left {
+            assert_eq!(b.pnl(PB_L), lp, "{label}: deficit waits on the obligation, uncharged");
+        } else {
+            assert_eq!(b.pnl(PB_L), 0, "{label}: written off account-locally once flat");
+        }
+        b.refresh(PB_S0).unwrap_or_else(|e| panic!("{label}: S0 refresh {e:?}"));
+        b.conservation(&label);
+    }
+}
+
+/// Positive control (the gate is not over-broad): the deficit IS asset 0's own (asset 0 fell,
+/// asset 1 flat; L locked with asset 0's loss on record). Tag 130 on the asset-0 leg charges asset
+/// 0's domain as before: insurance first, then B on asset-0 shorts.
+#[test]
+fn k3_own_domain_deficit_still_charged_to_recovery_asset() {
+    for ins0 in [0u128, 1_000_000] {
+        let label = format!("ins0={ins0}");
+        let mut b = ProvBook::new(200_000, [ins0, 0]);
+        for _ in 0..6 {
+            b.fall(0);
+        }
+        b.refresh(PB_L).unwrap();
+        let lp = b.pnl(PB_L);
+        assert!(lp < 0, "{label}: bankrupt");
+        assert_eq!(b.accounts[PB_L].liquidation_lock, 1);
+        assert_eq!(b.accounts[PB_L].loss_provenance.get(), long_loss_record(0), "{label}: asset-0 loss on record");
+        b.recover(0);
+        let a0_before = a0_state(&b);
+        let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: tag 130 {e:?}"));
+        eprintln!("{label}: {out:?}");
+        assert_eq!(out.insurance_used + out.residual_booked + out.explicit_loss, lp.unsigned_abs(), "{label}: {out:?}");
+        if ins0 != 0 {
+            assert_eq!(out.insurance_used, lp.unsigned_abs(), "{label}");
+            assert_eq!(b.header.insurance.get(), a0_before.1 - lp.unsigned_abs());
+        } else {
+            assert_eq!(out.residual_booked, lp.unsigned_abs(), "{label}");
+            assert!(b.asset(0).b_short_num > a0_before.0 .1, "{label}: booked to asset-0 shorts");
+        }
+        assert_eq!(b.pnl(PB_L), 0, "{label}: resolved");
+        assert!(b.has_leg(PB_L, 1), "{label}: asset-1 leg untouched");
+        b.conservation(&label);
+    }
+}
+
+/// Unattributable deficit, the tag-130 exit that really leaves the account FLAT: S0 has already
+/// left asset 0 (its own tag 130, gain kept), the keeper's liquidation of L's asset-1 leg was
+/// reduce-only (no record to charge), so L's asset-0 leg detaches and the exit is liquidation's
+/// `ResolveFlat`: no recorded domain, so the deficit is written off account-locally. Neither
+/// asset's insurance nor B index moves.
+#[test]
+fn k3_unattributable_flat_exit_writes_off_locally() {
+    for ins in [[0u128, 0], [1_000_000, 1_000_000]] {
+        let label = format!("ins={ins:?}");
+        let mut b = ProvBook::new(200_000, ins);
+        for _ in 0..3 {
+            b.fall(0);
+            b.fall(1);
+        }
+        b.fall(1);
+        b.refresh(PB_L).unwrap();
+        let lp = b.pnl(PB_L);
+        assert!(lp < 0);
+        assert_eq!(b.accounts[PB_L].loss_provenance.get(), percolator::LOSS_PROVENANCE_UNATTRIBUTABLE);
+        b.recover(0);
+        let s0_close = b
+            .tx(PB_S0, |m, a| m.close_recovery_leg_at_mark_not_atomic(a, 0))
+            .unwrap_or_else(|e| panic!("{label}: S0 tag 130 {e:?}"));
+        assert!(s0_close.position_closed, "{label}: {s0_close:?}");
+        let liq = b.liquidate(1).unwrap_or_else(|e| panic!("{label}: liquidate {e:?}"));
+        assert_eq!(b.pnl(PB_L), lp, "{label}: reduce-only liquidation {liq:?}");
+        let (a0_before, a1_before, ins_before) = (b.domain(0), b.domain(1), b.header.insurance.get());
+        let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: flat tag 130 {e:?}"));
+        eprintln!("{label}: {out:?}");
+        assert!(out.position_closed && out.detached, "{label}: detached, flat {out:?}");
+        assert_eq!(
+            (out.insurance_used, out.residual_booked, out.explicit_loss, out.other_domain_charged),
+            (0, 0, 0, 0),
+            "{label}: {out:?}"
+        );
+        assert!(b.accounts[PB_L].legs.iter().all(|l| !l.try_to_runtime().unwrap().active), "{label}: flat");
+        assert_eq!(b.pnl(PB_L), 0, "{label}: written off account-locally");
+        assert_eq!((b.domain(0), b.domain(1), b.header.insurance.get()), (a0_before, a1_before, ins_before), "{label}: no domain charged");
+        b.conservation(&label);
     }
 }
