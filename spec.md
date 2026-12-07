@@ -1785,8 +1785,8 @@ and the remaining leg's owner was absent nothing permissionless made progress wh
 oracle fresh (percolator-prog #815). Toly percolator-lean d5d3ee75 deleted his pair close (Op 15) and made
 Op 13 close ANY single open leg in wind-down after the exit window, at the frozen mark, with no counterparty
 and no owner signature (`handleClearDeadLeg` Program.lean:1918-1960; README Promise 10).
-Now: `close_recovery_leg_at_mark_not_atomic` (wrapper tag 130, gated on `force_close_delay_slots` after the
-asset's last good oracle slot, the same gate as tag 64). The leg's K/F is settled the ordinary way: a gain is
+Now: `close_recovery_leg_at_mark_not_atomic` (wrapper tag 130, gated on `max(force_close_delay_slots, 10)`
+slots after the asset's last good oracle slot: tag 64's gate plus Toly's 10-slot exit-window floor). The leg's K/F is settled the ordinary way: a gain is
 credited as a source-attributed claim and **kept** (Toly `creditSatGain` :679; his leg keeps `posPnl` until
 `ClaimResolved` :2001-2033 pays it pro rata), never forfeited. A loss is the holder's own and takes the tag-43
 waterfall (B chunk at `PUBLIC_B_CHUNK_ATOMS`, principal, domain insurance, booked residual or CommitRecovery).
@@ -1796,16 +1796,29 @@ leg stays attached as a zero-basis pending obligation (it keeps its Recovery los
 once that side empties. Tag 64 is kept (same economics as two single-leg closes).
 **C-W-02 reversed.** We used to refuse any permissionless path that spends an owner's principal (C-W-02).
 Toly's Op 13 does exactly that for the leg's own loss at the frozen mark, and Khubair chose his rule.
-Trade-off: after the delay a stranger can crystallise an absent owner's mark-to-market loss (the owner cannot
-wait it out), but the mark is frozen, the caller chooses no price, size or budget, no fee is charged, and a gain
-is kept. Still NOT copied from Toly's Rust wrapper (`percolator-prog upstream/main:9771-9811`): its forfeit
-(positive PnL dropped) and its caller-sized B budget. Remaining departures for this path: **D9** a loss draws
-the whole portfolio's capital (Toly: free capital plus only this leg's locked MM; alternative: a per-leg MM
-firewall); **D8** bad debt hits the domain insurance first (Toly writes it off with `deficitMode`; alternative:
-skip insurance here); scope is one Recovery asset of a Live market, not a whole wind-down market; the delay has
-no 10-slot floor (Toly `MIN_EXIT_WINDOW`; alternative: floor `force_close_delay_slots` at 10); a close may take
-several bounded calls (B chunk, source expiry) where Toly takes one; an emptied Recovery asset is retired by the
-market authority (Toly resolves permissionlessly). Pinned by `tests/k3_recovery_single_leg_close.rs` and
+Trade-off: after the exit window a stranger can crystallise an absent owner's mark-to-market loss (the owner
+cannot wait it out), but the mark is frozen, the caller chooses no price, size or budget and is paid nothing,
+and a gain is kept. Still NOT copied from Toly's Rust wrapper (`percolator-prog upstream/main:9771-9811`): its
+forfeit (positive PnL dropped) and its caller-sized B budget.
+
+Departures that remain on this path (council 2026-12-07 round 1, finding 10), each with the spec-compliant
+alternative:
+
+| # | Toly d5d3ee75 | Ours | Spec-compliant alternative |
+|---|---|---|---|
+| D9 | a loss burns the leg's own `posPnl`, free capital, then only THIS leg's `lockedMm` (`settleFirewallLoss` :634-660) | the whole portfolio's capital (cross-margin) | a per-leg MM firewall |
+| D8 | bad debt is written off (`writeOffShortfall` :602-606, `deficitMode`) | the opposing domain's insurance first, then booked residual / CommitRecovery; the draw is sized by the account-wide negative pnl (`consume_domain_insurance_for_negative_pnl`, same as tag 43) | skip insurance here, or cap the draw at this leg's own loss |
+| scope | whole market in WINDDOWN | one Recovery asset of a Live market | none needed (market-wide Recovery/Resolved has its own close) |
+| window | `exitWindow >= MIN_EXIT_WINDOW = 10` (Layout.lean:24, :911) | tag 130 waits `max(force_close_delay_slots, 10)` slots after the asset's last good oracle slot (`MIN_EXIT_WINDOW_SLOTS`, wrapper); the CONFIG floor stays 1 (tag 64, CloseResolved and SHUTDOWN still use the configured value) | floor `ConfigurePermissionlessResolve.force_close_delay_slots` itself at 10 |
+| steps | one call | may take several bounded calls (B chunk, source expiry) | none (same liveness, more transactions) |
+| (i) after the last leg | anyone `ResolveMarket` (:1979-1999) | the emptied asset stays Recovery; every account withdraws, both sides reset/finalize permissionlessly; RETIRE of the empty slot is market-authority housekeeping and moves no funds | a permissionless retire of an empty Recovery asset |
+| (ii) leg slot | flattened and freed in the same call (`freeLegIfEmpty` :387-398, kept only while `posPnl > 0`) | while the opposite side still holds real legs or a loss barrier, the closed leg stays attached as a zero-basis pending obligation (keeps its Recovery loss weight), cleared by a later crank; OI and raw basis leave the side at once | detach immediately and move the loss weight to a side-level record |
+| (iii) gain payout | `realizeWinnerPnl` (:544-591) pays the gain into free capital at once when the pool fully backs all winners (`rPool >= totPnl`), else it waits for `ClaimResolved` | the gain stays a source-attributed pnl claim; it becomes capital by the normal Live conversion rules or at resolution | run the backing conversion inside the close when backing covers it |
+| (iv) fee | Op 13 charges nothing | the call itself charges nothing and pays the caller nothing, but the wrapper first crystallises the account's ACCRUED maintenance fee (owed anyway; same as tag 64, `collect_maintenance_fee_before_value_debit_view`) | skip the fee crystallisation in tag 130 |
+
+Pinned by `tests/k3_recovery_single_leg_close.rs` (incl. the bankrupt waterfall at insurance 0 / partial /
+full, zero equity, one atom short, two-asset D9, proptest), the wired Kani harnesses in
+`tests/proofs_k3_single_leg_close_wired.rs` (production close) and the kernel-only bounded checks in
 `tests/proofs_k3_single_leg_close.rs`; `tests/recovery_pair_zero_close_nonprogress.rs` still pins tag 64's
 refusal on the same state.
 

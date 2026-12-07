@@ -9551,6 +9551,9 @@ pub struct LiquidationOutcomeV16 {
 /// zero-basis pending obligation). `false` only for bounded-progress steps (a B chunk left, or the
 /// residual committed the market to Recovery); the caller repeats. Positive PnL is never forfeited:
 /// the leg's K/F gain is credited as an ordinary settlement (`kf_net_settled > 0`).
+/// `principal_used` is the account's total capital debit in this call (the ordinary settlement's
+/// loss netting plus the waterfall's principal step); `loss_settled` is the K/F loss plus any
+/// B-chunk loss settled in this call.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryLegCloseOutcomeV16 {
@@ -31691,12 +31694,23 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return Err(V16Error::InvalidLeg);
         }
+        let capital_before = account.header.capital.get();
         let (outcome, kf_net_settled) = self.recovery_leg_exit_not_atomic(
             account,
             asset_index,
             PUBLIC_B_CHUNK_ATOMS,
             RecoveryLegExitV16::CloseAtMark,
         )?;
+        // Council r1 finding 9: report what the call really took. The ordinary K/F settlement
+        // above already nets a loss against capital, so the waterfall's own principal step can
+        // see a zero pnl; `principal_used` is the account's whole capital debit in this call
+        // (a gain stays a pnl claim; saturating, so a capital credit would report 0). `loss_settled` includes
+        // the K/F loss on the fast path too.
+        let capital_after = account.header.capital.get();
+        let principal_used = capital_before.saturating_sub(capital_after);
+        let loss_settled = outcome
+            .loss_settled
+            .max(kf_net_settled.min(0).unsigned_abs());
         debug_assert_eq!(outcome.positive_pnl_forfeited, 0);
         if outcome.positive_pnl_forfeited != 0 {
             return Err(V16Error::InvalidLeg);
@@ -31706,8 +31720,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             position_closed: !after.active || after.basis_pos_q == 0,
             detached: outcome.detached,
             kf_net_settled,
-            loss_settled: outcome.loss_settled,
-            principal_used: outcome.principal_used,
+            loss_settled,
+            principal_used,
             insurance_used: outcome.insurance_used,
             residual_booked: outcome.residual_booked,
             explicit_loss: outcome.explicit_loss,

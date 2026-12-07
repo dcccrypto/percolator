@@ -855,3 +855,513 @@ proptest! {
         drain_by_single_leg_close(&mut book, raws.len(), &label);
     }
 }
+
+// ------------------------------------------------------------------------------------------
+// Council round 1 (2026-12-07) follow-ups: the bad-debt waterfall through the close
+// (ported from the Risk seat's scratch suite), the uncranked close, the engine-level lifecycle
+// gate and the zero-basis guard.
+// ------------------------------------------------------------------------------------------
+
+impl Book {
+    fn ins(&self) -> u128 {
+        self.header.insurance.get()
+    }
+}
+
+/// L long `q` with margin deposit `l_dep`, S rich short; three 5% falls (frozen loss
+/// 142.625 quote atoms per position atom), asset -> Recovery. Optional insurance on the
+/// SHORT domain (1), the domain a bankrupt long draws (D8).
+fn bankrupt_book(q: u128, l_dep: u128, insurance: u128) -> Book {
+    let mut book = Book::new(2);
+    book.deposit(LONG, l_dep);
+    book.deposit(SHORT, RICH);
+    book.trade(LONG, SHORT, q).expect("open pair");
+    if insurance != 0 {
+        book.market(|m| m.deposit_domain_insurance_not_atomic(1, insurance))
+            .unwrap();
+        book.deposited += insurance;
+    }
+    for _ in 0..3 {
+        book.mark_down_5pct();
+    }
+    book.force_recovery();
+    book.assert_conservation("bankrupt book");
+    book
+}
+
+/// Closes the (possibly bankrupt) long by tag-130 calls only, then the winner, and checks the
+/// waterfall: principal = min(capital, loss), insurance next and capped, the rest booked once;
+/// the winner's gain is haircut by at most the booked residual; the reported outcome matches
+/// the measured capital/insurance moves; everyone can withdraw.
+fn run_bankrupt(q: u128, l_dep: u128, insurance: u128, label: &str) {
+    let mut book = bankrupt_book(q, l_dep, insurance);
+    let ins0 = book.ins();
+    let eq_s0 = book.equity(SHORT);
+    let (mut calls, mut principal, mut ins_used, mut booked, mut expl, mut loss) =
+        (0, 0u128, 0u128, 0u128, 0u128, 0u128);
+    loop {
+        calls += 1;
+        assert!(calls <= 8, "{label}: no progress after 8 calls");
+        let cap_before = book.capital(LONG);
+        let ins_before = book.ins();
+        let out = book.close_leg_cranked(LONG).unwrap_or_else(|e| {
+            panic!("{label}: close call {calls}: {e:?} asset {:?}", book.asset())
+        });
+        // finding 9: the outcome reports what the call really took
+        assert_eq!(
+            out.principal_used,
+            cap_before - book.capital(LONG),
+            "{label}: principal_used == capital debit"
+        );
+        assert_eq!(out.insurance_used, ins_before - book.ins(), "{label}");
+        principal += out.principal_used;
+        ins_used += out.insurance_used;
+        booked += out.residual_booked;
+        expl += out.explicit_loss;
+        loss += out.loss_settled;
+        book.assert_conservation(&format!("{label} call {calls}"));
+        if out.position_closed {
+            break;
+        }
+        assert_eq!(book.header.mode, 0, "{label}: market committed to Recovery");
+    }
+    let frozen_loss = (q * 142_625).div_ceil(1000);
+    assert!(
+        loss + 1 >= frozen_loss && loss <= frozen_loss + 1,
+        "{label}: loss_settled {loss} == frozen loss {frozen_loss}"
+    );
+    assert_eq!(principal, l_dep - book.capital(LONG), "{label}");
+    assert_eq!(
+        principal,
+        l_dep.min(frozen_loss),
+        "{label}: principal takes min(capital, loss)"
+    );
+    assert!(book.pnl(LONG) >= 0, "{label}: no negative pnl left on a closed account");
+    assert_eq!(ins0 - book.ins(), ins_used, "{label}: insurance debit == reported");
+    let shortfall = frozen_loss.saturating_sub(l_dep);
+    assert_eq!(
+        ins_used,
+        shortfall.min(insurance),
+        "{label}: insurance next, capped"
+    );
+    let sourced = principal + ins_used + booked + expl;
+    assert!(
+        sourced + 1 >= frozen_loss && sourced <= frozen_loss + 1,
+        "{label}: loss sourced exactly once: {sourced} vs {frozen_loss}"
+    );
+    assert!(book.has_leg(SHORT));
+    assert_eq!(book.asset().oi_eff_short_q, q, "{label}: short OI untouched");
+    assert_eq!(book.asset().oi_eff_long_q, 0, "{label}: long OI gone");
+    // the winner: its gain is a claim haircut only by the booked residual
+    book.close_leg_cranked(SHORT)
+        .unwrap_or_else(|e| panic!("{label}: close S {e:?}"));
+    for i in [LONG, SHORT] {
+        for _ in 0..4 {
+            if !book.has_leg(i) {
+                break;
+            }
+            book.crank(i).unwrap();
+        }
+    }
+    assert_terminal_and_finalize(&mut book, label);
+    let gain_s = book.equity(SHORT) - eq_s0;
+    let gain = frozen_loss as i128;
+    assert!(gain_s <= gain + 1, "{label}: winner never gets more than the gain");
+    assert!(
+        gain_s + (booked + expl) as i128 + 2 >= gain,
+        "{label}: winner haircut <= booked residual"
+    );
+    let cap_s = book.capital(SHORT);
+    book.withdraw(SHORT, cap_s)
+        .unwrap_or_else(|e| panic!("{label}: S withdraw {cap_s}: {e:?}"));
+    let cap_l = book.capital(LONG);
+    if cap_l > 0 {
+        book.withdraw(LONG, cap_l)
+            .unwrap_or_else(|e| panic!("{label}: L withdraw {e:?}"));
+    }
+    book.assert_conservation(&format!("{label} after withdrawals"));
+}
+
+#[test]
+fn k3_bankrupt_close_empty_insurance() {
+    run_bankrupt(1_000, 100_000, 0, "bankrupt/ins0");
+}
+
+#[test]
+fn k3_bankrupt_close_partial_insurance() {
+    run_bankrupt(1_000, 100_000, 10_000, "bankrupt/ins10k");
+}
+
+#[test]
+fn k3_bankrupt_close_full_insurance() {
+    run_bankrupt(1_000, 100_000, 1_000_000, "bankrupt/insfull");
+}
+
+#[test]
+fn k3_close_at_exact_zero_equity() {
+    run_bankrupt(1_000, 142_625, 0, "zero-equity");
+}
+
+#[test]
+fn k3_close_one_atom_short_of_zero_equity() {
+    run_bankrupt(1_000, 142_624, 0, "minus1");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+    /// Margin deposit around the bankruptcy line, insurance none / dust / partial / full.
+    #[test]
+    fn k3_bankrupt_close_prop(
+        q in 1u128..=3_000,
+        extra in 0u128..=60_000,
+        ins in prop::sample::select(vec![0u128, 1, 7_777, 1_000_000_000]),
+    ) {
+        let l_dep = q * 100 + extra * q / 1000;
+        run_bankrupt(q, l_dep, ins, &format!("prop q {q} dep {l_dep} ins {ins}"));
+    }
+}
+
+/// Repeat-call safety: after a close a second call is refused and writes nothing; the gain
+/// is credited once (q * 50 at the frozen +5% mark) and kept.
+#[test]
+fn k3_second_close_refused_no_double_credit() {
+    let mut book = pair_book(1_000, true);
+    let out = book.close_leg_cranked(LONG).unwrap();
+    assert!(out.position_closed && out.kf_net_settled > 0, "{out:?}");
+    assert_eq!(out.kf_net_settled, 50_000, "gain at the frozen mark = q * 50");
+    let eq = book.equity(LONG);
+    let snap = book.snapshot();
+    let r = {
+        let mut m = MarketGroupV16ViewMut::new(&mut book.header, &mut book.markets);
+        m.close_recovery_leg_at_mark_not_atomic(
+            &mut PortfolioV16ViewMut::new(&mut book.accounts[LONG]),
+            0,
+        )
+    };
+    assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
+    assert_eq!(book.snapshot(), snap, "refused without rollback: nothing written");
+    assert_eq!(book.equity(LONG), eq);
+    assert!(book.pnl(LONG) >= 50_000, "gain kept as a pnl claim: {}", book.pnl(LONG));
+}
+
+/// Mutant M2 control (the close skips its own K/F settlement): a close with NO crank before it
+/// lands and settles the leg's nonzero K/F itself, both directions.
+#[test]
+fn k3_uncranked_close_settles_nonzero_kf_itself() {
+    for up in [true, false] {
+        let mut book = pair_book(1_000, up);
+        let cap0 = book.capital(LONG);
+        let out = book
+            .close_leg(LONG)
+            .unwrap_or_else(|e| panic!("up={up}: uncranked close {e:?}"));
+        assert!(out.position_closed, "up={up}: {out:?}");
+        let want = if up { 50_000 } else { -50_000 };
+        assert_eq!(out.kf_net_settled, want, "up={up}: the close settled K/F itself");
+        if up {
+            assert_eq!(book.pnl(LONG), 50_000, "gain kept");
+            assert_eq!(out.principal_used, 0);
+        } else {
+            assert_eq!(out.loss_settled, 50_000, "up={up}: loss reported on the fast path");
+            assert_eq!(out.principal_used, cap0 - book.capital(LONG));
+            assert_eq!(cap0 - book.capital(LONG), 50_000, "loss paid from capital");
+        }
+        book.assert_conservation(&format!("uncranked up={up}"));
+    }
+}
+
+/// Mutant M1 control (engine Recovery gate dropped): DrainOnly and Retired-path assets are
+/// refused at the ENGINE (LockActive) with nothing written, without relying on rollback.
+#[test]
+fn k3_engine_refuses_non_recovery_lifecycles() {
+    let mut book = Book::new(2);
+    book.deposit(LONG, RICH);
+    book.deposit(SHORT, RICH);
+    book.trade(LONG, SHORT, 1_000).unwrap();
+    book.market(|m| m.mark_asset_drain_only_not_atomic(0)).unwrap();
+    assert_eq!(book.asset().lifecycle, AssetLifecycleV16::DrainOnly);
+    for i in [LONG, SHORT] {
+        let before = book.snapshot();
+        let r = {
+            let mut m = MarketGroupV16ViewMut::new(&mut book.header, &mut book.markets);
+            m.close_recovery_leg_at_mark_not_atomic(
+                &mut PortfolioV16ViewMut::new(&mut book.accounts[i]),
+                0,
+            )
+        };
+        assert_eq!(r.map(|_| ()), Err(V16Error::LockActive), "DrainOnly account {i}");
+        assert_eq!(book.snapshot(), before, "DrainOnly: nothing written");
+    }
+}
+
+/// Skeptic mutB control (zero-basis / prior-reset obligation guard dropped): a retained
+/// obligation leg is refused InvalidLeg BEFORE any write, called without rollback, and it is
+/// still refused after the opposite leg has gone.
+#[test]
+fn k3_zero_basis_obligation_guard_refuses_before_any_write() {
+    for up in [true, false] {
+        let mut book = pair_book(1_000, up);
+        if book.owner_forfeit(SHORT).is_err() {
+            book.crank(SHORT).unwrap();
+            book.owner_forfeit(SHORT).unwrap();
+        }
+        assert!(book.has_leg(SHORT) && book.raw(SHORT) == 0, "up={up}: S retained");
+        for stage in ["L open", "L closed"] {
+            if stage == "L closed" {
+                book.close_leg_cranked(LONG).unwrap();
+            }
+            if !book.has_leg(SHORT) {
+                continue;
+            }
+            let before = book.snapshot();
+            let r = {
+                let mut m = MarketGroupV16ViewMut::new(&mut book.header, &mut book.markets);
+                m.close_recovery_leg_at_mark_not_atomic(
+                    &mut PortfolioV16ViewMut::new(&mut book.accounts[SHORT]),
+                    0,
+                )
+            };
+            assert_eq!(
+                r.map(|_| ()),
+                Err(V16Error::InvalidLeg),
+                "up={up} {stage}: obligation leg"
+            );
+            assert_eq!(book.snapshot(), before, "up={up} {stage}: nothing written");
+        }
+    }
+}
+
+// ---- two-asset portfolio: the other asset's leg is untouched (D9 whole-portfolio capital) ----
+
+struct TwoAssetBook {
+    header: MarketGroupV16HeaderAccount,
+    markets: Vec<Market<u64>>,
+    accounts: Vec<PortfolioAccountV16Account>,
+    slot: u64,
+}
+
+impl TwoAssetBook {
+    fn new() -> Self {
+        let mut cfg = V16Config::public_user_fund_with_market_slots(2, 2, 0, 10);
+        cfg.initial_margin_bps = MARGIN_BPS;
+        cfg.maintenance_margin_bps = MARGIN_BPS;
+        cfg.max_price_move_bps_per_slot = 500;
+        let mut header = MarketGroupV16HeaderAccount::new_dynamic([1; 32], cfg, 2, 0).unwrap();
+        let mut markets: Vec<Market<u64>> = (0..2u64)
+            .map(|i| Market::new(i, EngineAssetSlotV16Account::default()))
+            .collect();
+        for i in 0..2 {
+            header
+                .activate_empty_asset_slot_not_atomic(
+                    i as u32,
+                    &mut markets[i].engine,
+                    PRICE,
+                    1 + 2 * i as u64,
+                )
+                .unwrap();
+        }
+        let accounts = (0..2)
+            .map(|seed| {
+                let p = ProvenanceHeaderV16Account::from_runtime(&ProvenanceHeaderV16::new(
+                    [1; 32],
+                    [seed as u8 + 10; 32],
+                    [3; 32],
+                ));
+                let mut a = PortfolioAccountV16Account::default();
+                a.init_empty_in_place(p).unwrap();
+                a
+            })
+            .collect();
+        TwoAssetBook {
+            header,
+            markets,
+            accounts,
+            slot: 3,
+        }
+    }
+
+    fn m(&mut self) -> MarketGroupV16ViewMut<'_, u64> {
+        MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets)
+    }
+
+    fn asset(&self, i: usize) -> AssetStateV16 {
+        self.markets[i].engine.asset.try_to_runtime().unwrap()
+    }
+
+    fn leg_on(&self, account: usize, asset_index: u16) -> Option<PortfolioLegV16> {
+        self.accounts[account]
+            .legs
+            .iter()
+            .map(|l| l.try_to_runtime().unwrap())
+            .find(|l| l.active && l.asset_index == u32::from(asset_index))
+    }
+}
+
+/// L holds legs on two assets and shares one capital pool. Asset 0 falls 15% and goes to
+/// Recovery; asset 1 stays Active. Closing L's asset-0 leg moves nothing on asset 1 (state and
+/// leg byte-identical), removes only asset 0's long OI, and draws exactly that leg's frozen
+/// loss from the shared capital (D9: whole-portfolio capital, Toly: this leg's own MM).
+#[test]
+fn k3_two_asset_close_touches_only_the_recovery_asset() {
+    let mut b = TwoAssetBook::new();
+    {
+        let (h, mk, ac) = (&mut b.header, &mut b.markets, &mut b.accounts);
+        let mut m = MarketGroupV16ViewMut::new(h, mk);
+        let (l, s) = ac.split_at_mut(1);
+        let mut la = PortfolioV16ViewMut::new(&mut l[0]);
+        let mut sa = PortfolioV16ViewMut::new(&mut s[0]);
+        m.deposit_not_atomic(&mut la, 400_000).unwrap();
+        m.deposit_not_atomic(&mut sa, RICH).unwrap();
+        for asset_index in 0..2 {
+            m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                &mut la,
+                &mut sa,
+                TradeRequestV16 {
+                    asset_index,
+                    size_q: 1_000,
+                    exec_price: PRICE,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .unwrap();
+        }
+    }
+    let mut price = PRICE;
+    for _ in 0..3 {
+        price -= price * 500 / 10_000;
+        b.slot += 1;
+        let slot = b.slot;
+        let mut m = b.m();
+        m.set_asset_raw_oracle_target_not_atomic(0, price).unwrap();
+        m.accrue_asset_to_not_atomic(0, slot, price, 0, true).unwrap();
+        m.accrue_asset_to_not_atomic(1, slot, PRICE, 0, true).unwrap();
+    }
+    let slot = b.slot;
+    b.m().force_asset_recovery_not_atomic(0, slot).unwrap();
+    let a1_before = b.asset(1);
+    let a0_before = b.asset(0);
+    let leg1_before = b.leg_on(0, 1).unwrap();
+    let cap_before = b.accounts[0].capital.get();
+    let vault_before = b.header.vault.get();
+    let out = {
+        let (h, mk, ac) = (&mut b.header, &mut b.markets, &mut b.accounts);
+        let mut m = MarketGroupV16ViewMut::new(h, mk);
+        m.close_recovery_leg_at_mark_not_atomic(&mut PortfolioV16ViewMut::new(&mut ac[0]), 0)
+    }
+    .expect("close the asset-0 leg");
+    assert!(out.position_closed, "{out:?}");
+    assert_eq!(b.asset(1), a1_before, "asset 1 state byte-identical");
+    assert_eq!(b.leg_on(0, 1).unwrap(), leg1_before, "the asset-1 leg untouched");
+    let a0 = b.asset(0);
+    assert_eq!(a0.oi_eff_long_q, 0);
+    assert_eq!(a0.oi_eff_short_q, a0_before.oi_eff_short_q, "opposite side untouched");
+    assert_eq!(b.header.vault.get(), vault_before, "vault untouched");
+    let cap_after = b.accounts[0].capital.get();
+    assert_eq!(
+        cap_before - cap_after,
+        142_625,
+        "D9: exactly the leg's frozen loss is drawn from the shared capital"
+    );
+    assert_eq!(out.principal_used, 142_625, "reported == measured");
+    let caps: u128 = b.accounts.iter().map(|a| a.capital.get()).sum();
+    assert_eq!(b.header.c_tot.get(), caps);
+    b.m().validate_shape().unwrap();
+}
+
+/// The Recovery mark is frozen: an accrue at a different price does not move K.
+#[test]
+fn k3_recovery_mark_is_frozen() {
+    let mut book = pair_book(1_000, true);
+    let a0 = book.asset();
+    let slot = book.slot + 1;
+    let _ = book.market(|m| {
+        m.set_asset_raw_oracle_target_not_atomic(0, PRICE / 2)?;
+        m.accrue_asset_to_not_atomic(0, slot, PRICE / 2, 0, true)
+            .map(|_| ())
+    });
+    let a1 = book.asset();
+    assert_eq!(a1.k_long, a0.k_long, "K must not move on a Recovery asset");
+    assert_eq!(a1.k_short, a0.k_short, "K must not move on a Recovery asset");
+}
+
+// ---- Kani fixtures: concrete pre-states for `tests/proofs_k3_single_leg_close_wired.rs` ----
+
+/// Writes the pre-states the wired Kani harnesses load (`tests/fixtures/k3_kani/*.bin`): the
+/// market header, the asset slot and the account to close, as raw Pod bytes. Each state is
+/// built here with real public calls and NOT cranked, so the close settles the K/F itself.
+/// Regenerate with `cargo test --release --test k3_recovery_single_leg_close -- --ignored
+/// k3_write_kani_fixtures`; `k3_kani_fixtures_are_current` fails if a file is stale.
+fn k3_kani_fixture_states() -> Vec<(&'static str, Book, usize)> {
+    let mut out = Vec::new();
+    for (name, up, forfeit_short, close) in [
+        ("gain_one_sided", true, true, LONG),
+        ("loss_one_sided", false, true, LONG),
+        ("gain_opposite_open", false, false, SHORT),
+    ] {
+        let mut book = pair_book(1_000, up);
+        if forfeit_short {
+            if book.owner_forfeit(SHORT).is_err() {
+                book.crank(SHORT).unwrap();
+                book.owner_forfeit(SHORT).unwrap();
+            }
+        }
+        // NOT cranked: the close must settle the leg's K/F itself.
+        out.push((name, book, close));
+    }
+    out
+}
+
+fn k3_kani_fixture_bytes(book: &Book, close: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(bytemuck::bytes_of(&book.header));
+    assert_eq!(book.markets[0].wrapper, 0);
+    v.extend_from_slice(bytemuck::bytes_of(&book.markets[0].engine));
+    // The account in the Kani layout: under `cfg(kani)` `PORTFOLIO_SOURCE_DOMAIN_CAP` is 4, so
+    // keep only the first 4 source-domain slots and require the rest to be empty (lossless).
+    const KANI_SOURCE_DOMAIN_CAP: usize = 4;
+    let acc = bytemuck::bytes_of(&book.accounts[close]);
+    let off = core::mem::offset_of!(PortfolioAccountV16Account, source_domains);
+    let dom = core::mem::size_of::<percolator::PortfolioSourceDomainV16Account>();
+    let cap = book.accounts[close].source_domains.len();
+    let keep_end = off + KANI_SOURCE_DOMAIN_CAP * dom;
+    let arr_end = off + cap * dom;
+    assert!(
+        acc[keep_end..arr_end].iter().all(|b| *b == 0),
+        "fixture uses more than {KANI_SOURCE_DOMAIN_CAP} source domains"
+    );
+    v.extend_from_slice(&acc[..keep_end]);
+    v.extend_from_slice(&acc[arr_end..]);
+    v
+}
+
+fn k3_kani_fixture_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/k3_kani")
+        .join(format!("{name}.bin"))
+}
+
+#[test]
+#[ignore]
+fn k3_write_kani_fixtures() {
+    for (name, book, close) in k3_kani_fixture_states() {
+        let p = k3_kani_fixture_path(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, k3_kani_fixture_bytes(&book, close)).unwrap();
+    }
+}
+
+/// The committed Kani fixtures are exactly what the current engine builds, and the
+/// production close on each behaves as the wired harnesses assert (host replay).
+#[test]
+fn k3_kani_fixtures_are_current() {
+    for (name, mut book, close) in k3_kani_fixture_states() {
+        let want = k3_kani_fixture_bytes(&book, close);
+        let got = std::fs::read(k3_kani_fixture_path(name))
+            .unwrap_or_else(|e| panic!("{name}: fixture missing ({e}); run k3_write_kani_fixtures"));
+        assert!(got == want, "{name}: fixture stale; run k3_write_kani_fixtures");
+        let out = book.close_leg(close).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        eprintln!("{name}: {out:?} pnl {} cap {} asset oi L {} S {}", book.pnl(close), book.capital(close), book.asset().oi_eff_long_q, book.asset().oi_eff_short_q);
+        assert!(out.position_closed, "{name}");
+        assert_eq!(out.kf_net_settled.unsigned_abs(), 50_000, "{name}: the close settled K/F");
+    }
+}

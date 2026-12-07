@@ -1,26 +1,21 @@
 #![cfg(kani)]
-//! K3'' (sync d5d3ee7): bounded Kani harnesses for the money/OI invariants of the permissionless
-//! single-leg Recovery close (`close_recovery_leg_at_mark_not_atomic`, wrapper tag 130), the copy
-//! of Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN (`closeSingleLegSide` Program.lean:1899-1916).
+//! K3'' (sync d5d3ee7): KERNEL-ONLY bounded Kani checks for two kernels the permissionless
+//! single-leg Recovery close (`close_recovery_leg_at_mark_not_atomic`, wrapper tag 130) uses.
+//! Relabelled after council 2026-12-07 round 1 (finding 1): these harnesses do NOT call the
+//! production close and do not prove its wiring (which side is cleared, whether a gain is kept);
+//! that is `tests/proofs_k3_single_leg_close_wired.rs`, which runs the production close.
 //!
-//! The close is a composition of existing kernels; the harnesses prove the two steps that move
-//! state for this path:
+//! 1. `proof_k3_single_leg_close_side_accounting`: the kernels `kernel_clear_leg` (given a clear
+//!    amount `min(eff, oi_side)` computed HERE, not by production glue) and
+//!    `kernel_sync_side_adl_index` change only the given side: `oi' = oi - clear`,
+//!    `raw' = raw - |basis|`, `stored' = stored - 1`, the last leg takes the whole side OI, and
+//!    the opposite side fields are unchanged even when it holds only pending obligations.
+//! 2. `proof_k3_single_leg_close_principal_step_conserves`: `kernel_settle_principal` on a
+//!    NON-POSITIVE pnl moves capital and `c_tot` down by the same `paid = min(capital, |pnl|)` and
+//!    cures pnl by exactly `paid`. (The kernel itself would debit capital for a positive pnl too;
+//!    production only calls it on pnl < 0 -- that guard is checked by the wired harnesses.)
 //!
-//! 1. `proof_k3_single_leg_close_side_accounting`: the detach (`kernel_clear_leg` with
-//!    `min(eff, oi_side)`) followed by the A re-derivation (`kernel_sync_side_adl_index`)
-//!    changes ONLY the closed leg's side: `oi' = oi - min(eff, oi)`, `raw' = raw - |basis|`,
-//!    `stored' = stored - 1`; the last leg (`|basis| == raw`) takes the whole side OI (Toly
-//!    `rawB == r => oi`); the opposite side is byte-identical even when it holds only pending
-//!    obligations (#815). No money field of the asset moves.
-//! 2. `proof_k3_single_leg_close_principal_step_conserves`: the principal step of the close's
-//!    loss waterfall (`kernel_settle_principal`) moves capital and `c_tot` down by the same
-//!    `paid` and cures `pnl` by exactly `paid` (vault untouched: `C + rest = V` preserved), and a
-//!    non-negative pnl (a gain the close credited) is NEVER reduced: positive PnL is kept.
-//!
-//! Domains are u8-bounded (128-bit divides over the full range do not finish in CBMC); the full
-//! range is exercised by `tests/k3_recovery_single_leg_close.rs` (deterministic + proptest).
-//! A whole-market-view harness of the close was not attempted: the same view did not finish
-//! symbolic execution within 15 minutes for the pair close (`recovery_pair_zero_close_nonprogress.rs`).
+//! Domains are u8-bounded (128-bit divides over the full range do not finish in CBMC).
 
 use percolator::v16::{
     kani_adl_effective_quantity_ceil, kani_kernel_settle_principal, kani_side_adl_index,
@@ -96,7 +91,7 @@ fn proof_k3_single_leg_close_side_accounting() {
         ..PortfolioLegV16::EMPTY
     };
     let eff = kani_adl_effective_quantity_ceil(raw_leg, ADL_ONE, a_side).unwrap();
-    let clear = eff.min(oi); // `remaining_effective_oi_for_leg`
+    let clear = eff.min(oi); // restated here (kernel-only); production glue is in the wired file
     let before = asset;
     let cleared = MarketGroupV16ViewMut::<u64>::kani_kernel_clear_leg(leg, asset, clear).unwrap();
     let after = kani_sync_side_adl_index(cleared, side).unwrap();
@@ -188,12 +183,8 @@ fn proof_k3_single_leg_close_principal_step_conserves() {
     let c_tot = capital + rest;
     let vault = c_tot + u128::from(kani::any::<u8>()); // + insurance and the rest of V
     let pnl = i128::from(kani::any::<i8>());
-    if pnl > 0 {
-        // a gain the close credited is never touched by the principal step
-        // (`settle_negative_pnl_from_principal_not_atomic` only runs the kernel on pnl < 0)
-        kani::cover!(true, "positive pnl kept");
-        return;
-    }
+    // kernel-only: the production caller runs this kernel on a negative pnl only
+    kani::assume(pnl <= 0);
     let (paid, cap2, ctot2, pnl2) = kani_kernel_settle_principal(capital, c_tot, pnl).unwrap();
     kani::cover!(
         paid > 0 && pnl2 < 0,
