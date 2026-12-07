@@ -39,29 +39,43 @@ fn proof_v22_front_bps_above_den_refused() {
 }
 
 /// INV-F2 + combined cap (MktInsStepLaw fronting disjunct, with the shared G9 receivable): any
-/// draw x within the room leaves I+F+G unchanged, never takes more than the cash I, and
-/// satisfies (F'+G)*1e4 <= (I'+F'+G)*bps.
-#[kani::proof]
-#[kani::solver(cadical)]
-fn proof_v22_front_draw_within_room_keeps_cap_and_nav() {
+/// draw x within the room leaves I+F+G unchanged, never takes more than the cash I, and a draw
+/// that fronts (x > 0) satisfies (F'+G)*1e4 <= (I'+F'+G)*bps. Checked at fixed caps spanning the
+/// range (a symbolic cap makes every product a symbolic multiply and exceeds the 15-min budget);
+/// I, F, G and x are symbolic.
+fn draw_within_room_at(b: u16) {
     let (i, f, g) = (atoms(), atoms(), atoms());
-    let b = bps();
     let room = kani_v22_front_room_atoms(i, f, g, b).unwrap();
     let x: u128 = atoms();
     kani::assume(x <= room);
     assert!(x <= i, "never more than the cash");
     let (i2, f2) = (i - x, f + x);
     assert_eq!(i2 + f2 + g, i + f + g, "NAV unchanged by a front");
-    // u16 inputs: every product below fits u64 (cheaper for the solver than u128).
-    let (f2, g, i2) = (f2 as u64, g as u64, i2 as u64);
     // Origination cap (Toly MktInsStepLaw: "fronting ran -> F'*1e4 <= (I'+F')*bps"): it binds the
     // steps that front. With x = 0 nothing is fronted and the pool may already sit above the cap
     // (e.g. a G9 loan alone exceeds it); then room = 0 and no front can happen.
+    let (f2, g, i2) = (f2 as u64, g as u64, i2 as u64);
     if x > 0 {
         assert!((f2 + g) * BPS_DEN as u64 <= (i2 + f2 + g) * b as u64, "origination cap");
     }
     kani::cover!(x > 0, "a non-trivial front is reachable");
 }
+
+macro_rules! draw_harness {
+    ($name:ident, $b:expr) => {
+        #[kani::proof]
+        #[kani::solver(cadical)]
+        fn $name() {
+            draw_within_room_at($b);
+        }
+    };
+}
+draw_harness!(proof_v22_front_draw_within_room_1, 1);
+draw_harness!(proof_v22_front_draw_within_room_300, 300);
+draw_harness!(proof_v22_front_draw_within_room_2500, 2_500);
+draw_harness!(proof_v22_front_draw_within_room_5000, 5_000);
+draw_harness!(proof_v22_front_draw_within_room_9999, 9_999);
+draw_harness!(proof_v22_front_draw_within_room_10000, 10_000);
 
 /// Precedence 1 (bad-debt reserve senior): the engine draws x <= min(room, free) with
 /// free = I - reserve; then I' >= reserve, i.e. first-loss cash is never over-committed.

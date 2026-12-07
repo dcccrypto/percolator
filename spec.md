@@ -1889,4 +1889,6 @@ claim bound [same with exact claims]; F-D5 bad-debt reserve senior and one cap s
 alternative]; F-D6 the haircut part, not all of the domain's backing first, is taken from insurance, so the
 PotMutex holds in flow form only [R-first draw, which would cut other claimants' credit rate]; F-D7
 write-off at snapshot/retire [same moment in our lifecycle]; F-D9 a fronted bad debt is absorbed by the front
-at bankruptcy instead of ADL + write-off at resolve [D8 alternative].
+at bankruptcy instead of ADL + write-off at resolve [D8 alternative]. F-D10 the Resolved stranded-backing placement
+between twin domains is a reallocation, not a loser payment, and does not repay a front (it can only lower what
+insurance recovers) [treat it as repayment].
