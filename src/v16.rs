@@ -12061,6 +12061,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 .checked_sub(1)
                 .ok_or(V16Error::CounterUnderflow)?,
         );
+        // v22(d5d3ee7) fronting r2: dematerializing the last resolved portfolio completes the
+        // terminal claim-free state; write off any front no loser is left to repay.
+        if decode_market_mode(self.header.mode)? == MarketModeV16::Resolved {
+            self.sweep_terminal_fronted_insurance_not_atomic()?;
+        }
         self.validate_shape_audit_scan()
     }
 
@@ -13354,6 +13359,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<u128> {
         self.validate_shape()?;
         self.require_terminal_claim_free_state()?;
+        self.sweep_terminal_fronted_insurance_not_atomic()?;
         let recredited =
             self.recredit_terminal_claim_free_residual_for_asset_core_not_atomic(asset_index)?;
         self.validate_shape()?;
@@ -13384,6 +13390,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<TerminalSlabOutcomeV16> {
         self.validate_shape()?;
         self.require_terminal_claim_free_state()?;
+        // v22(d5d3ee7) fronting r2: terminal F == 0 before any cleanup step (Toly sweepResolvedDust).
+        self.sweep_terminal_fronted_insurance_not_atomic()?;
         self.advance_resolved_slot_not_atomic(authenticated_slot)?;
 
         let configured_assets = self.header.config.max_market_slots.get() as usize;
@@ -27902,6 +27910,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.header.c_tot = V16PodU128::new(c_tot);
         self.set_account_pnl_after_principal_settlement(account, new_pnl)?;
         Self::record_account_residual_crystallized_loss(account, paid)?;
+        // v22(d5d3ee7) fronting r2 (council veto 2): principal paid toward a loss is loser money;
+        // it repays outstanding insurance fronts FIRST (Toly `creditMarketFromLoser` on every
+        // `capDeb`). The rest stays in the junior pool exactly as before.
+        self.repay_fronted_insurance_from_principal_settlement_not_atomic(&account.as_view(), paid)?;
         // F-02 (ledger half): the debt an open close ledger is tracking just got
         // smaller by `paid`. Credit it before the hlock auto-clear below, so a
         // settlement that finishes the close releases
@@ -30209,6 +30221,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.header.vault.get(),
         )?
         .validate()?;
+        // v22(d5d3ee7) fronting r2 (council veto 1): the last close can complete the terminal
+        // claim-free state; no loser is left to repay a front then, so it is written off.
+        self.sweep_terminal_fronted_insurance_not_atomic()?;
         self.validate_shape()?;
         account.validate_with_market(&self.as_view())?;
         Ok(ResolvedCloseOutcomeV16::Closed { payout })

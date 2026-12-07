@@ -511,9 +511,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(converted)
     }
 
-    /// Senior repay (Toly `creditMarketFromLoser`): `paid` atoms of loser money bound for source
-    /// `domain` first repay its outstanding front to insurance. Returns the atoms left to book as
-    /// backing. No repay once the payout snapshot is captured (the front is written off then).
+    /// Senior repay (Toly `creditMarketFromLoser`, Program.lean:498-512): `paid` atoms of loser
+    /// money bound for source `domain` first repay the outstanding insurance front of the WHOLE
+    /// asset (Toly's market): `domain`'s own front first, then its twin's (the other side's
+    /// losers' domain) — a loser on either side of the asset repays (round 2, council finding 2).
+    /// Returns the atoms left to book as backing. No repay once the payout snapshot is captured
+    /// (every front is written off then).
     pub(super) fn repay_fronted_insurance_from_loss_not_atomic(
         &mut self,
         domain: usize,
@@ -522,14 +525,85 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if paid == 0 || decode_bool(self.header.payout_snapshot_captured)? {
             return Ok(paid);
         }
-        let fronted_num = self.insurance_reservation_for_domain(domain)?.consumed_insurance_num;
+        let rest = self.repay_fronted_insurance_for_domain_core_not_atomic(domain, paid)?;
+        self.repay_fronted_insurance_for_domain_core_not_atomic(domain ^ 1, rest)
+    }
+
+    /// Senior repay from a principal settlement (`settle_negative_pnl_from_principal_core_not_atomic`):
+    /// the account's capital paid `paid` atoms of its negative PnL into the junior pool (vault
+    /// beyond every senior claim). That is loser money: it repays outstanding fronts FIRST (Toly
+    /// `creditMarketFromLoser` on every `capDeb`). Our negative PnL is account-level, so the
+    /// assets are visited in attribution order: the open close ledger's asset, then the assets of
+    /// the account's legs (each starting at the leg's own loss domain `2*asset + side`), then
+    /// every configured asset. Returns the atoms repaid. Insurance rises by exactly that and the
+    /// junior pool falls by it (vault unchanged).
+    pub(super) fn repay_fronted_insurance_from_principal_settlement_not_atomic(
+        &mut self,
+        account: &PortfolioV16View<'_>,
+        paid: u128,
+    ) -> V16Result<u128> {
+        if paid == 0
+            || decode_bool(self.header.payout_snapshot_captured)?
+            || self.market_fronted_insurance_total_atoms()? == 0
+        {
+            return Ok(0);
+        }
+        let mut rest = paid;
+        let ledger = account.header.close_progress.try_to_runtime()?;
+        if ledger.active && !ledger.finalized && !ledger.canceled {
+            let d = (ledger.asset_index as usize)
+                .checked_mul(2)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            if d < self.configured_domain_count()? {
+                let side_off = usize::from(ledger.domain_side == SideV16::Short);
+                rest = self.repay_fronted_insurance_from_loss_not_atomic(d + side_off, rest)?;
+            }
+        }
+        let bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N && rest != 0 {
+            if active_bitmap_get(bitmap, slot) {
+                let leg = account.header.legs[slot].try_to_runtime()?;
+                let d = (leg.asset_index as usize)
+                    .checked_mul(2)
+                    .ok_or(V16Error::ArithmeticOverflow)?;
+                if leg.active && d < self.configured_domain_count()? {
+                    let side_off = usize::from(leg.side == SideV16::Short);
+                    rest = self.repay_fronted_insurance_from_loss_not_atomic(d + side_off, rest)?;
+                }
+            }
+            slot += 1;
+        }
+        let n = (self.header.config.max_market_slots.get() as usize).min(self.markets.len());
+        let mut asset = 0usize;
+        while asset < n && rest != 0 {
+            rest = self.repay_fronted_insurance_from_loss_not_atomic(asset * 2, rest)?;
+            asset += 1;
+        }
+        Ok(paid - rest)
+    }
+
+    /// One domain's share of the senior repay: `r = min(paid, fronted(front_domain))` goes back
+    /// to insurance (`I += r`, `F -= r`, the winners' insurance domain `W = front_domain ^ 1`
+    /// regains exactly `r` of remaining budget). Returns `paid - r`.
+    fn repay_fronted_insurance_for_domain_core_not_atomic(
+        &mut self,
+        front_domain: usize,
+        paid: u128,
+    ) -> V16Result<u128> {
+        if paid == 0 {
+            return Ok(0);
+        }
+        let fronted_num = self
+            .insurance_reservation_for_domain(front_domain)?
+            .consumed_insurance_num;
         let (repay, rest) = V16Core::kernel_fronted_repay_split(paid, fronted_num / BOUND_SCALE);
         if repay == 0 {
             return Ok(paid);
         }
         let vault = self.header.vault.get();
         self.set_fronted_insurance_num(
-            domain,
+            front_domain,
             fronted_num - V16Core::bound_num_from_amount(repay)?,
         )?;
         let next_insurance = self
@@ -540,7 +614,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             .ok_or(V16Error::ArithmeticOverflow)?;
         self.header.insurance = V16PodU128::new(next_insurance);
         // Restore the winners' insurance domain by exactly `repay` of remaining budget.
-        let w = domain ^ 1;
+        let w = front_domain ^ 1;
         let (budget, spent) = self.domain_insurance_budget_spent(w)?;
         let dec = repay.min(spent);
         if dec != 0 {
@@ -558,6 +632,23 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         TokenValueFlowProofV16::realized_loss_to_insurance_capital(repay, vault, vault)?
             .validate()?;
         Ok(rest)
+    }
+
+    /// Terminal write-off (Toly `sweepResolvedDust`, Program.lean:145-146: `insFronted := 0` once
+    /// RESOLVED with no positive PnL left). Ours fires at the terminal claim-free state
+    /// (`require_terminal_claim_free_state`: Resolved, no portfolio, `c_tot == 0`, no positive or
+    /// negative PnL, no claim bound, no blocker) — the point where no loser is left who could
+    /// still repay, so every reachable terminal state carries `F == 0` (round 2, council veto 1).
+    /// Idempotent; a no-op outside that state. Returns the atoms written off.
+    pub fn sweep_terminal_fronted_insurance_not_atomic(&mut self) -> V16Result<u128> {
+        if self.require_terminal_claim_free_state().is_err() {
+            return Ok(0);
+        }
+        let total = self.market_fronted_insurance_total_atoms()?;
+        if total != 0 {
+            self.write_off_all_fronted_insurance()?;
+        }
+        Ok(total)
     }
 
     /// Bad debt of `D`'s losers that insurance would cover is first netted against `D`'s
