@@ -99,7 +99,7 @@ fn world_with(ins_w: u128, ins_other: u128) -> World {
             true,
         )
         .expect("A long / B short");
-        m.accrue_asset_to_not_atomic(0, 2, new_price, 0, true)
+        m.accrue_asset_to_not_atomic(0, 3, new_price, 0, true)
             .expect("accrue");
         m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(new_price);
         refresh(&mut m, &mut a);
@@ -179,7 +179,7 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
         .expect("A long / B short");
         let mut slot = 1u64;
         for _ in 0..steps {
-            slot += 1;
+            slot += 2;
             price += price * 150 / 10_000;
             m.accrue_asset_to_not_atomic(0, slot, price, 0, true)
                 .expect("accrue");
@@ -219,7 +219,6 @@ fn policy(bps: u16) -> FrontPolicyV16 {
     FrontPolicyV16 {
         max_front_bps: bps,
         external_receivable_atoms: 0,
-        cooldown_clear: true,
     }
 }
 
@@ -343,7 +342,7 @@ fn site_twin_netting_transfer_repays_front() {
         .unwrap();
     trade(&mut m, &mut a, &mut b1, 0, 10, PRICE);
     trade(&mut m, &mut a2, &mut b2, 0, 10, PRICE);
-    move_price(&mut m, 0, 2, new_price);
+    move_price(&mut m, 0, 3, new_price);
     refresh(&mut m, &mut a);
     refresh(&mut m, &mut a2);
     refresh(&mut m, &mut b1); // B1 pays 150_000 into D1 (no front yet: plain backing)
@@ -365,7 +364,7 @@ fn site_twin_netting_transfer_repays_front() {
         .fresh_reserved_backing_num
         .get();
     // Reverse; only A2 is touched.
-    move_price(&mut m, 0, 4, PRICE);
+    move_price(&mut m, 0, 5, PRICE);
     refresh(&mut m, &mut a2);
     let f2 = m.market_fronted_insurance_total_atoms().unwrap();
     let i2 = m.header.insurance.get();
@@ -439,7 +438,7 @@ fn site_free_capital_loss_payment_repays_front() {
     trade(&mut m, &mut a, &mut b, 0, 10, PRICE);
     trade(&mut m, &mut x, &mut y1, 0, 5, PRICE);
     trade(&mut m, &mut x, &mut y2, 0, 5, PRICE);
-    move_price(&mut m, 0, 2, p1);
+    move_price(&mut m, 0, 3, p1);
     refresh(&mut m, &mut a);
     refresh(&mut m, &mut x);
     refresh(&mut m, &mut y1); // 75_000 of loser money behind 300_000 of claims on D1
@@ -452,7 +451,7 @@ fn site_free_capital_loss_payment_repays_front() {
     // X flips short (sells 20 to C), keeping its partially backed claim face on D1.
     trade(&mut m, &mut c, &mut x, 0, 20, p1);
     assert!(x.pnl.get() > 0, "fixture: X still holds claim face");
-    move_price(&mut m, 0, 4, p2);
+    move_price(&mut m, 0, 5, p2);
     let i1 = m.header.insurance.get();
     let x_cap0 = x.capital.get();
     let x_pnl0 = x.pnl.get();

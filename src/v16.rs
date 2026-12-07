@@ -7435,7 +7435,6 @@ pub struct InsuranceCreditReservationV16 {
     pub valid_liened_insurance_num: u128,
     pub impaired_liened_insurance_num: u128,
     pub consumed_insurance_num: u128,
-    pub source_credit_epoch: u64,
 }
 
 impl InsuranceCreditReservationV16 {
@@ -7444,7 +7443,6 @@ impl InsuranceCreditReservationV16 {
         valid_liened_insurance_num: 0,
         impaired_liened_insurance_num: 0,
         consumed_insurance_num: 0,
-        source_credit_epoch: 0,
     };
 }
 
@@ -10278,7 +10276,12 @@ pub struct InsuranceCreditReservationV16Account {
     pub valid_liened_insurance_num: V16PodU128,
     pub impaired_liened_insurance_num: V16PodU128,
     pub consumed_insurance_num: V16PodU128,
-    pub source_credit_epoch: V16PodU64,
+    /// v22(d5d3ee7) fronting r2 (F-D3; was the kani/fuzz-only `source_credit_epoch`, never written
+    /// in production): on the asset's LONG-domain reservation, Toly `lastRampSlot` of the asset —
+    /// the engine slot of its last saturated oracle move or bankruptcy event; 0 = never. The
+    /// short-domain word is reserved (0). Engine state, not value: the runtime reservation does not
+    /// carry it, so every reservation write preserves it and no emptiness check sees it.
+    pub front_last_ramp_slot: V16PodU64,
 }
 
 impl InsuranceCreditReservationV16Account {
@@ -10288,7 +10291,7 @@ impl InsuranceCreditReservationV16Account {
             valid_liened_insurance_num: V16PodU128::new(value.valid_liened_insurance_num),
             impaired_liened_insurance_num: V16PodU128::new(value.impaired_liened_insurance_num),
             consumed_insurance_num: V16PodU128::new(value.consumed_insurance_num),
-            source_credit_epoch: V16PodU64::new(value.source_credit_epoch),
+            front_last_ramp_slot: V16PodU64::new(0),
         }
     }
 
@@ -10298,7 +10301,6 @@ impl InsuranceCreditReservationV16Account {
             valid_liened_insurance_num: self.valid_liened_insurance_num.get(),
             impaired_liened_insurance_num: self.impaired_liened_insurance_num.get(),
             consumed_insurance_num: self.consumed_insurance_num.get(),
-            source_credit_epoch: self.source_credit_epoch.get(),
         };
         V16Core::validate_insurance_reservation_static(out)?;
         Ok(out)
@@ -10901,7 +10903,7 @@ impl EngineAssetSlotV16Account {
             && state.valid_liened_insurance_num.get() == 0
             && state.impaired_liened_insurance_num.get() == 0
             && state.consumed_insurance_num.get() == 0
-            && state.source_credit_epoch.get() == 0
+            && state.front_last_ramp_slot.get() == 0
     }
 
     #[cfg(any(test, kani, feature = "audit-scan"))]
@@ -14109,7 +14111,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut reservation = current_reservation;
         let mut source = self.source_credit_for_domain(domain)?;
         reservation.insurance_credit_reserved_num = new_reserved;
-        reservation.source_credit_epoch = source.credit_epoch;
         source.insurance_credit_reserved_num = source
             .insurance_credit_reserved_num
             .checked_add(amount)
@@ -15560,13 +15561,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let (asset_index, side) = self.domain_asset_side(domain)?;
         let slot = self.markets[asset_index].engine_slot_mut();
         match side {
+            // v22 F-D3: the stored `front_last_ramp_slot` is not part of the runtime value; keep it.
             SideV16::Long => {
+                let ramp = slot.insurance_reservation_long.front_last_ramp_slot;
                 slot.insurance_reservation_long =
-                    InsuranceCreditReservationV16Account::from_runtime(&reservation)
+                    InsuranceCreditReservationV16Account::from_runtime(&reservation);
+                slot.insurance_reservation_long.front_last_ramp_slot = ramp;
             }
             SideV16::Short => {
+                let ramp = slot.insurance_reservation_short.front_last_ramp_slot;
                 slot.insurance_reservation_short =
-                    InsuranceCreditReservationV16Account::from_runtime(&reservation)
+                    InsuranceCreditReservationV16Account::from_runtime(&reservation);
+                slot.insurance_reservation_short.front_last_ramp_slot = ramp;
             }
         }
         Ok(())
@@ -20851,6 +20857,33 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         rent_rate_short_e9: u64,
         protective_progress_committed: bool,
     ) -> V16Result<AccrueAssetOutcomeV16> {
+        // v22(d5d3ee7) fronting F-D3: stamp the asset's ramp slot when this accrual is a
+        // saturated move (Toly `diff >= maxAllowed / 2`, Program.lean:1044-1047).
+        let before = self.front_ramp_probe(asset_index);
+        let out = self.accrue_asset_to_with_rent_inner_not_atomic(
+            asset_index,
+            now_slot,
+            effective_price,
+            funding_rate_e9,
+            rent_rate_long_e9,
+            rent_rate_short_e9,
+            protective_progress_committed,
+        )?;
+        self.stamp_front_ramp_if_saturated(asset_index, before, None)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accrue_asset_to_with_rent_inner_not_atomic(
+        &mut self,
+        asset_index: usize,
+        now_slot: u64,
+        effective_price: u64,
+        funding_rate_e9: i128,
+        rent_rate_long_e9: u64,
+        rent_rate_short_e9: u64,
+        protective_progress_committed: bool,
+    ) -> V16Result<AccrueAssetOutcomeV16> {
         let config = self.header.config.try_to_runtime_shape()?;
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Err(V16Error::LockActive);
@@ -21164,6 +21197,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// The rates apply to every non-pinned step of the path.
     #[allow(clippy::too_many_arguments)]
     pub fn accrue_asset_path_with_rent_to_not_atomic(
+        &mut self,
+        asset_index: usize,
+        now_slot: u64,
+        raw_oracle_target_price: u64,
+        steps: &[AccrualStepV16],
+        rent_rate_long_e9: u64,
+        rent_rate_short_e9: u64,
+        protective_progress_committed: bool,
+    ) -> V16Result<AccrueAssetOutcomeV16> {
+        // v22(d5d3ee7) fronting F-D3: any saturated one-slot step stamps the asset's ramp slot.
+        let before = self.front_ramp_probe(asset_index);
+        let out = self.accrue_asset_path_with_rent_to_inner_not_atomic(
+            asset_index,
+            now_slot,
+            raw_oracle_target_price,
+            steps,
+            rent_rate_long_e9,
+            rent_rate_short_e9,
+            protective_progress_committed,
+        )?;
+        self.stamp_front_ramp_if_saturated(asset_index, before, Some(steps))?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accrue_asset_path_with_rent_to_inner_not_atomic(
         &mut self,
         asset_index: usize,
         now_slot: u64,
@@ -28185,6 +28244,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn mark_bankruptcy_hlock_event(&mut self, asset_index: usize, bankrupt_side: SideV16) {
+        // v22(d5d3ee7) fronting F-D3: Toly stamps `lastRampSlot` on every bankruptcy shortfall
+        // (Program.lean:684); the fronting cooldown of this asset starts now.
+        self.stamp_front_ramp_slot(asset_index);
         let wire = self.header.bankruptcy_hlock_active;
         let attributable = self.header.mode == encode_market_mode(MarketModeV16::Live)
             && self.bankruptcy_hlock_asset_is_sole_ever_activated(asset_index);
@@ -28199,6 +28261,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     }
 
     fn mark_bankruptcy_hlock_unattributed(&mut self) {
+        // v22 F-D3: an unattributed bankruptcy pauses fronting on every asset (conservative).
+        self.stamp_front_ramp_slot_all_assets();
         self.header.bankruptcy_hlock_active =
             bankruptcy_hlock_mark_unattributed(self.header.bankruptcy_hlock_active);
     }
@@ -33282,7 +33346,7 @@ pub fn kani_eq_insurance_credit_reservation_v16_account(
         && a.valid_liened_insurance_num.get() == b.valid_liened_insurance_num.get()
         && a.impaired_liened_insurance_num.get() == b.impaired_liened_insurance_num.get()
         && a.consumed_insurance_num.get() == b.consumed_insurance_num.get()
-        && a.source_credit_epoch.get() == b.source_credit_epoch.get()
+        && a.front_last_ramp_slot.get() == b.front_last_ramp_slot.get()
 }
 
 #[cfg(kani)]

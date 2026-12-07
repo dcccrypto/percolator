@@ -113,7 +113,7 @@ fn world_with(ins_w: u128, ins_other: u128) -> World {
             true,
         )
         .expect("A long / B short");
-        m.accrue_asset_to_not_atomic(0, 2, new_price, 0, true)
+        m.accrue_asset_to_not_atomic(0, 3, new_price, 0, true)
             .expect("accrue");
         m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(new_price);
         refresh(&mut m, &mut a);
@@ -193,7 +193,7 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
         .expect("A long / B short");
         let mut slot = 1u64;
         for _ in 0..steps {
-            slot += 1;
+            slot += 2;
             price += price * 150 / 10_000;
             m.accrue_asset_to_not_atomic(0, slot, price, 0, true)
                 .expect("accrue");
@@ -233,7 +233,6 @@ fn policy(bps: u16) -> FrontPolicyV16 {
     FrontPolicyV16 {
         max_front_bps: bps,
         external_receivable_atoms: 0,
-        cooldown_clear: true,
     }
 }
 

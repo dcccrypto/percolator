@@ -101,7 +101,7 @@ fn world_with(ins_w: u128, ins_other: u128) -> World {
             true,
         )
         .expect("A long / B short");
-        m.accrue_asset_to_not_atomic(0, 2, new_price, 0, true).expect("accrue");
+        m.accrue_asset_to_not_atomic(0, 3, new_price, 0, true).expect("accrue");
         m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(new_price);
         refresh(&mut m, &mut a);
         refresh(&mut m, &mut c);
@@ -154,7 +154,7 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
         .expect("A long / B short");
         let mut slot = 1u64;
         for _ in 0..steps {
-            slot += 1;
+            slot += 2;
             price += price * 150 / 10_000;
             m.accrue_asset_to_not_atomic(0, slot, price, 0, true).expect("accrue");
             m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(price);
@@ -175,7 +175,7 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
 }
 
 fn policy(bps: u16) -> FrontPolicyV16 {
-    FrontPolicyV16 { max_front_bps: bps, external_receivable_atoms: 0, cooldown_clear: true }
+    FrontPolicyV16 { max_front_bps: bps, external_receivable_atoms: 0 }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -287,20 +287,25 @@ fn front_origination_cap_holds_after_front() {
 #[test]
 fn front_shares_cap_with_external_receivable() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
-    let p = FrontPolicyV16 { max_front_bps: 2_500, external_receivable_atoms: 1_000_000, cooldown_clear: true };
+    let p = FrontPolicyV16 { max_front_bps: 2_500, external_receivable_atoms: 1_000_000 };
     // 25% of 6_000_000 = 1_500_000 - 1_000_000 = 500_000 >= 150_000: allowed.
     let mut w2 = world_winner_ahead_of_loser(5_000_000);
     assert_eq!(convert(&mut w2, p), Ok(GAIN));
-    let p_full = FrontPolicyV16 { max_front_bps: 2_500, external_receivable_atoms: 1_500_000, cooldown_clear: true };
+    let p_full = FrontPolicyV16 { max_front_bps: 2_500, external_receivable_atoms: 1_500_000 };
     assert_eq!(convert(&mut w, p_full), Err(V16Error::LockActive));
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// Wrapper-held ramp/bankruptcy cooldown not clear → no front.
+/// Engine-stamped ramp/bankruptcy cooldown (round 2, F-D3): a bankruptcy event on the asset
+/// pauses fronting for 150 slots even after its hlock clears. Here the stamp is set by a real
+/// event in a separate scenario (see v22_fronting_fd3.rs); this test pins the gate: a stamp at
+/// the current slot refuses the front.
 #[test]
 fn front_refused_inside_cooldown_window() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
-    let p = FrontPolicyV16 { max_front_bps: 10_000, external_receivable_atoms: 0, cooldown_clear: false };
+    let now = w.header.current_slot.get();
+    w.markets[0].engine.insurance_reservation_long.front_last_ramp_slot = V16PodU64::new(now);
+    let p = FrontPolicyV16 { max_front_bps: 10_000, external_receivable_atoms: 0 };
     assert_eq!(convert(&mut w, p), Err(V16Error::LockActive));
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
