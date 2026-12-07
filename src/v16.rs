@@ -683,6 +683,13 @@ pub fn liquidation_residual_charge(
 /// own waterfall even on the flat exit (liquidation's `ResolveFlat` only charges a
 /// live-reducible asset, and a Recovery asset never is; the domain is the same one either way).
 /// `Charge(d)` only ever names `closed_leg_loss_domain`. Pure, a Kani target.
+///
+/// This is liquidation's ATTRIBUTION rule (who may be charged), not its charge: on a locked
+/// `Charge(d)` liquidation charges `d` only up to one step of capacity, never declares Recovery
+/// and leaves the rest on the account; the Recovery-leg exit runs its full waterfall (principal,
+/// insurance, booked residual, else CommitRecovery). As in liquidation (accepted #299 timing), a
+/// crank that realizes this leg's own loss together with another domain's records it
+/// `Unattributable`, and the deficit is then written off account-locally on the flat exit.
 #[inline]
 pub fn recovery_leg_exit_residual_charge(
     locked: bool,
@@ -31715,7 +31722,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ///   forfeited, unlike the owner's tag-43 forfeit.
     /// * A loss is the holder's own: B chunk (engine budget `PUBLIC_B_CHUNK_ATOMS`, never caller
     ///   input), principal, the domain insurance (D8), then booked residual or CommitRecovery --
-    ///   the waterfall of `forfeit_recovery_leg_not_atomic`.
+    ///   the waterfall of `forfeit_recovery_leg_not_atomic`. Only a deficit that is this leg's own
+    ///   is charged here (liquidation's attribution rule, `recovery_leg_exit_residual_charge`);
+    ///   the amount is NOT liquidation's: a locked liquidation charges its recorded domain one
+    ///   step of capacity and never declares Recovery, while this exit runs the full waterfall.
+    ///   Any other deficit stays on the account (reduce-only; written off account-locally once
+    ///   flat). If the leg is retained as an obligation, the account's deficit waits on it until
+    ///   the permissionless auto-crank's released-obligation step clears it (a plain refresh
+    ///   does not).
     /// * Only the leg's own side loses OI (`min(eff, oi_side)`, Toly `closeSingleLegSide`
     ///   :1899-1916); the leg detaches (or, while the opposite side still holds real legs or a
     ///   loss barrier, is retained as a zero-basis pending obligation). Both paths re-derive A
@@ -31979,8 +31993,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
         // Council r2 veto (Risk, finding 11): the deficit left after principal may be charged to
         // THIS asset's insurance domain and B index only when it is this leg's own loss, by the
-        // rule the liquidation body applies (`liquidation_residual_charge`, #299 / spec req 5 +
-        // 27: no invented attribution). The account PnL is cross-margin: a loss realized on
+        // attribution rule the liquidation body applies (`liquidation_residual_charge`, #299 /
+        // spec req 5 + 27: no invented attribution). Only the attribution is shared: unlike
+        // liquidation's locked charge (one step of capacity, never Recovery), an own-domain
+        // deficit here runs the full waterfall below, CommitRecovery included. The account PnL is cross-margin: a loss realized on
         // another asset (or by more than one loss domain) is not this leg's to pay, and booking
         // it here would charge this asset's opposite side for a loss it never had PnL against.
         // Toly's Op 13 (`handleClearDeadLeg`) only settles the closed leg (`settleAndRefreshLeg`)

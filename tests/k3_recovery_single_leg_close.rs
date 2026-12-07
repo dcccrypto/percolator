@@ -1077,10 +1077,9 @@ fn k3_uncranked_close_settles_nonzero_kf_itself() {
 /// error, by the dead-leg classifier (`leg_is_dead_for_forfeit`) inside the shared exit body, so
 /// it passes with or without that gate (council r2 finding 6 / J1). The only non-Recovery states
 /// the classifier admits (zero-OI DrainOnly / Retired with a DrainOnly or ResetPending side, a
-/// leg with basis but exhausted effective OI) are not reachable from this fixture. M1 stays
-/// unkilled by engine tests and is caught by the wrapper: tag 130's handler checks
-/// `lifecycle == RECOVERY` before calling the engine (`v16_program.rs` tag-130 handler, wrapper
-/// tests `k3_tag130_*`), and the engine gate stays in the code as defense in depth.
+/// leg with basis but exhausted effective OI) are not reachable from this fixture. M1 is killed
+/// by the `k3_m1_*` controls below (fffu); the wrapper's tag-130 handler also checks
+/// `lifecycle == RECOVERY` before calling the engine.
 #[test]
 fn k3_drain_only_leg_with_live_counterparty_is_refused() {
     let mut book = Book::new(2);
@@ -1379,9 +1378,10 @@ fn k3_kani_fixtures_are_current() {
 // ---- council r2 veto (Risk, finding 11): loss provenance on the recovery-leg exit ----
 //
 // Tag 130 (and the owner's tag 43, same engine body) may charge THIS asset's insurance domain and
-// B index only with the loss this leg's domain is on record as having realized: the same rule the
-// liquidation body applies (`liquidation_residual_charge`, #299 / spec req 5 + 27: no invented
-// attribution). A deficit realized on another asset, or by more than one loss domain, stays on
+// B index only with the loss this leg's domain is on record as having realized: the attribution
+// rule the liquidation body applies (`liquidation_residual_charge`, #299 / spec req 5 + 27: no
+// invented attribution; the AMOUNT differs: a locked liquidation charges one step of capacity and
+// never declares Recovery, this exit runs the full waterfall). A deficit realized on another asset, or by more than one loss domain, stays on
 // the account (reduce-only) while other legs remain, and on the close that leaves the account
 // flat is resolved as liquidation's `ResolveFlat` does (recorded live domain, else account-local
 // write-off). Toly's Op 13 (`handleClearDeadLeg`) only settles the closed leg
@@ -1811,4 +1811,214 @@ fn k3_unattributable_flat_exit_writes_off_locally() {
         assert_eq!((b.domain(0), b.domain(1), b.header.insurance.get()), (a0_before, a1_before, ins_before), "{label}: no domain charged");
         b.conservation(&label);
     }
+}
+
+// ---- council r3 must-fix-later (fffu): liveness of the retained-obligation deficit ----
+
+impl ProvBook {
+    /// The permissionless auto-crank (`permissionless_auto_crank_not_atomic`, the keeper's
+    /// account crank). A failed call is rolled back.
+    fn auto_crank(&mut self, i: usize) -> Result<(), V16Error> {
+        self.tx(i, |m, a| {
+            let now_slot = m.header.current_slot.get();
+            m.permissionless_auto_crank_not_atomic(
+                a,
+                AutoCrankWorkV16 { now_slot, observations: &[], resolved_close_fee_rate_per_slot: 0 },
+            )
+            .map(|_| ())
+        })
+    }
+    fn any_active_leg(&self, i: usize) -> bool {
+        self.accounts[i].legs.iter().any(|l| l.try_to_runtime().unwrap().active)
+    }
+}
+
+/// Council r3 finding 1 (must-fix-later): a tag-130 close that takes the reduce-only branch while
+/// asset 0's other side still holds real legs RETAINS L's asset-0 leg as a zero-basis pending
+/// obligation, and L's unattributable deficit waits on the account. Pins the eventual
+/// resolution:
+/// * `full_account_refresh_not_atomic` alone (any number of times, before and after asset 0's
+///   other side has left and its side resets were attempted) never clears it: the deficit stays
+///   on L, uncharged, and L is still counted negative;
+/// * the permissionless auto-crank does: the obligation leg clears, the account is flat, and the
+///   deficit is written off account-locally (`ResolveFlat`, no recorded domain), with neither
+///   asset's insurance domain, the global insurance, or either B index moved, and conservation
+///   holding.
+/// Both orders the council ran are covered: finalize-then-crank (convener
+/// `conv_finalize_then_crank_liveness`) and crank-then-finalize (Risk C3b).
+#[test]
+fn k3_retained_obligation_deficit_cleared_by_auto_crank_not_by_refresh() {
+    for (ins, finalize_first) in [
+        ([0u128, 0], true),
+        ([0, 0], false),
+        ([1_000_000, 1_000_000], true),
+        ([1_000_000, 1_000_000], false),
+    ] {
+        let label = format!("ins={ins:?} finalize_first={finalize_first}");
+        let mut b = ProvBook::new(200_000, ins);
+        for _ in 0..3 {
+            b.fall(0);
+            b.fall(1);
+        }
+        b.fall(1);
+        b.refresh(PB_L).unwrap();
+        let lp = b.pnl(PB_L);
+        assert!(lp < 0 && b.accounts[PB_L].capital.get() == 0, "{label}: bankrupt ({lp})");
+        assert_eq!(b.accounts[PB_L].loss_provenance.get(), percolator::LOSS_PROVENANCE_UNATTRIBUTABLE);
+        b.recover(0);
+        let (d0, d1, ins_g) = (b.domain(0), b.domain(1), b.header.insurance.get());
+
+        // Tag 130 while L's asset-1 leg is open (reduce-only), then the keeper's liquidation of
+        // asset 1 (reduce-only: nothing on record to charge).
+        let out = b.close_leg(0).unwrap_or_else(|e| panic!("{label}: tag 130 {e:?}"));
+        assert!(out.position_closed && !out.detached, "{label}: retained as obligation {out:?}");
+        b.liquidate(1).unwrap_or_else(|e| panic!("{label}: liquidate a1 {e:?}"));
+        assert!(!b.has_leg(PB_L, 0) && !b.has_leg(PB_L, 1), "{label}: no open risk");
+        assert!(b.any_active_leg(PB_L), "{label}: the zero-basis obligation leg is retained");
+        assert_eq!(b.pnl(PB_L), lp, "{label}: the deficit waits on the obligation");
+
+        // Asset 0's other side leaves (S0's own tag 130, gain kept); optionally the side resets
+        // are attempted before any crank.
+        let s0 = b
+            .tx(PB_S0, |m, a| m.close_recovery_leg_at_mark_not_atomic(a, 0))
+            .unwrap_or_else(|e| panic!("{label}: S0 tag 130 {e:?}"));
+        assert!(s0.position_closed, "{label}: {s0:?}");
+        let finalize = |b: &mut ProvBook| {
+            for side in [SideV16::Long, SideV16::Short] {
+                let _ = b.m().finalize_side_reset_not_atomic(0, side);
+            }
+        };
+        if finalize_first {
+            finalize(&mut b);
+        }
+
+        // Refresh only: never clears it.
+        for _ in 0..3 {
+            for i in [PB_L, PB_S0, PB_S1] {
+                let _ = b.refresh(i);
+            }
+            assert_eq!(b.pnl(PB_L), lp, "{label}: refresh alone cleared the deficit");
+        }
+        assert!(b.any_active_leg(PB_L), "{label}: refresh alone cleared the obligation");
+        assert!(b.header.negative_pnl_account_count.get() >= 1, "{label}: L still counted negative");
+
+        // The permissionless auto-crank does.
+        b.auto_crank(PB_L).unwrap_or_else(|e| panic!("{label}: auto-crank L {e:?}"));
+        if !finalize_first {
+            finalize(&mut b);
+            let _ = b.auto_crank(PB_L);
+        }
+        assert!(!b.any_active_leg(PB_L), "{label}: obligation leg cleared by the auto-crank");
+        assert_eq!(b.pnl(PB_L), 0, "{label}: deficit resolved by the auto-crank (was {lp})");
+        assert_eq!(b.header.negative_pnl_account_count.get(), 0, "{label}: neg count");
+        assert_eq!(
+            (b.domain(0).0, b.domain(1).0, b.header.insurance.get()),
+            (d0.0, d1.0, ins_g),
+            "{label}: written off account-locally, no insurance drawn"
+        );
+        assert_eq!((b.domain(0).1, b.domain(1).1), (d0.1, d1.1), "{label}: no B booked on the shorts");
+        b.conservation(&label);
+    }
+}
+
+// ---- council r3 must-fix-later (fffu): M1 control ----
+
+/// M1 control (council r1-6 / r3 n3): the engine's `lifecycle != Recovery` gate in
+/// `close_recovery_leg_at_mark_not_atomic` is load-bearing on its own, without the wrapper's
+/// RECOVERY check. State built with real calls only: asset 0 is DrainOnly (admin wind-down),
+/// the long side was liquidated away with no counterparty (L1 deep enough to push the short
+/// side's A below `MIN_A_SIDE` -> side DrainOnly, then L2), so BOTH effective OI are 0, the short
+/// side is ResetPending and S still holds its raw basis. The shared exit body admits this leg:
+/// the owner's tag-43 forfeit lands on the identical state (`leg_is_dead_for_forfeit`'s
+/// DrainOnly wind-down disjunct). Tag 130 must refuse it at the lifecycle gate with LockActive
+/// and write nothing. With the gate dropped (mutant M1) the call falls through to the leg
+/// checks and returns InvalidLeg, so this test is red on the mutant.
+#[test]
+fn k3_m1_close_refuses_non_recovery_wind_down_leg_at_the_lifecycle_gate() {
+    for l2 in [50u128, 5] {
+        let label = format!("l2={l2}");
+        const L1: usize = 0;
+        const L2: usize = 1;
+        const S: usize = 2;
+        let mut book = Book::new(3);
+        book.deposit(S, RICH);
+        book.deposit(L1, (1_000 - l2) * 100);
+        book.deposit(L2, l2 * 100);
+        book.trade(L1, S, 1_000 - l2).unwrap();
+        book.trade(L2, S, l2).unwrap();
+        book.market(|m| m.mark_asset_drain_only_not_atomic(0)).unwrap();
+        for _ in 0..3 {
+            book.mark_down_5pct();
+        }
+        for l in [L1, L2] {
+            book.with(l, |m, a| m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 }))
+                .unwrap_or_else(|e| panic!("{label}: liquidate {l} {e:?}"));
+        }
+        let a = book.asset();
+        assert_eq!(a.lifecycle, AssetLifecycleV16::DrainOnly, "{label}");
+        assert_eq!((a.oi_eff_long_q, a.oi_eff_short_q), (0, 0), "{label}: both OI 0");
+        assert_eq!(a.mode_short, SideModeV16::ResetPending, "{label}");
+        assert!(book.has_leg(S) && book.raw(S) == 1_000, "{label}: S keeps its basis");
+
+        let before = book.snapshot();
+        let r = {
+            let mut m = MarketGroupV16ViewMut::new(&mut book.header, &mut book.markets);
+            m.close_recovery_leg_at_mark_not_atomic(&mut PortfolioV16ViewMut::new(&mut book.accounts[S]), 0)
+        };
+        assert_eq!(r.map(|_| ()), Err(V16Error::LockActive), "{label}: refused at the Recovery gate");
+        assert_eq!(book.snapshot(), before, "{label}: nothing written");
+
+        // The shared exit body would take this leg: the owner forfeit lands on the same state.
+        let forfeit = book
+            .with(S, |m, a| m.forfeit_recovery_leg_not_atomic(a, 0, u64::MAX as u128))
+            .unwrap_or_else(|e| panic!("{label}: tag 43 on the same state {e:?}"));
+        assert!(forfeit.detached, "{label}: {forfeit:?}");
+    }
+}
+
+/// M1 control, engine-level state the wrapper can never present (direct state write, as
+/// `gh290_recovery_leg_rounding_gap.rs` does): the same DrainOnly / both-OI-0 wind-down, but the
+/// short side's reset is not begun yet, so S's leg is a CURRENT-epoch leg with basis on a
+/// DrainOnly side. Every check after the lifecycle gate admits it (nonzero basis, not a
+/// prior-reset obligation, `leg_is_dead_for_forfeit`'s DrainOnly zero-OI disjunct), so with the
+/// gate dropped (M1) tag 130 would run the whole exit on a non-Recovery asset. Must be
+/// LockActive with nothing written.
+#[test]
+fn k3_m1_close_refuses_current_epoch_drain_only_leg_at_the_lifecycle_gate() {
+    const L1: usize = 0;
+    const L2: usize = 1;
+    const S: usize = 2;
+    let mut book = Book::new(3);
+    book.deposit(S, RICH);
+    book.deposit(L1, 950 * 100);
+    book.deposit(L2, 50 * 100);
+    book.trade(L1, S, 950).unwrap();
+    book.trade(L2, S, 50).unwrap();
+    book.market(|m| m.mark_asset_drain_only_not_atomic(0)).unwrap();
+    for _ in 0..3 {
+        book.mark_down_5pct();
+    }
+    for l in [L1, L2] {
+        book.with(l, |m, a| m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 }))
+            .unwrap();
+    }
+    // Undo only the short side's reset begin: side DrainOnly (it was, after L1), epoch back to
+    // S's snapshot. OI stays 0 / 0 and S keeps its stored basis.
+    let mut a = book.asset();
+    assert_eq!((a.mode_short, a.epoch_short), (SideModeV16::ResetPending, book.leg(S).epoch_snap + 1));
+    a.mode_short = SideModeV16::DrainOnly;
+    a.epoch_short = book.leg(S).epoch_snap;
+    book.markets[0].engine.asset = percolator::AssetStateV16Account::from_runtime(&a);
+    let a = book.asset();
+    assert_eq!(a.lifecycle, AssetLifecycleV16::DrainOnly);
+    assert_eq!((a.oi_eff_long_q, a.oi_eff_short_q), (0, 0));
+    assert!(book.has_leg(S) && book.raw(S) == 1_000 && book.leg(S).epoch_snap == a.epoch_short);
+
+    let before = book.snapshot();
+    let r = {
+        let mut m = MarketGroupV16ViewMut::new(&mut book.header, &mut book.markets);
+        m.close_recovery_leg_at_mark_not_atomic(&mut PortfolioV16ViewMut::new(&mut book.accounts[S]), 0)
+    };
+    assert_eq!(r.map(|_| ()), Err(V16Error::LockActive), "refused at the Recovery gate");
+    assert_eq!(book.snapshot(), before, "nothing written");
 }
