@@ -29556,6 +29556,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // A-6: clear the stress envelope on resolution (fork 9cee487) — restore accumulator +
         // sentinels to the no-envelope-open state BEFORE validate_shape so the pairing invariant holds.
         self.clear_stress_envelope_v16();
+        // v22(d5d3ee7) fronting r3 (Toly #24, handleResolveMarket `insFronted := 0`,
+        // Program.lean:1919 @06b4f17): the unrepaid front is written off AT resolve. The cash
+        // left insurance when it was fronted; only the counter is zeroed. Losers settling after
+        // this pay the resolved pot, never a front (repay finds F == 0). Resolved => F == 0.
+        self.write_off_all_fronted_insurance()?;
         self.validate_shape()
     }
 

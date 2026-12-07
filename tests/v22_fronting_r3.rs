@@ -370,3 +370,52 @@ fn r3_mid_ramp_still_refuses() {
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
+/// Toly #24 / port-plan amend A: resolve writes the unrepaid front off. The loser B never paid,
+/// A was fronted 150_000; ResolveMarket => fronted == 0 at once (not at the payout snapshot).
+#[test]
+fn r3_resolve_writes_off_unrepaid_front() {
+    let mut w = world_winner_ahead_of_loser(5_000_000);
+    assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
+    assert_eq!(snap(&view(&mut w)).fronted, GAIN, "fixture: a front is outstanding");
+    let ins_before = w.header.insurance.get();
+    {
+        let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+        let slot = m.header.current_slot.get() + 1;
+        m.resolve_market_not_atomic(slot).expect("resolve");
+    }
+    let s = snap(&view(&mut w));
+    assert_eq!(s.fronted, 0, "resolved => insFronted == 0 (Toly #24)");
+    assert_eq!(s.insurance, ins_before, "write-off zeroes the counter only; no cash moves");
+    assert_conserved(&view(&mut w));
+}
+
+/// Property: for every bps and every loser-payment fraction before resolve, resolved => F == 0,
+/// and a loser settling AFTER resolve pays the pot, not the (written-off) front.
+#[test]
+fn r3_resolved_implies_no_front_property() {
+    for bps in [1u16, 2_500, 5_000, 10_000] {
+        for pay_loser_first in [false, true] {
+            let mut w = world_winner_ahead_of_loser(5_000_000);
+            let _ = convert(&mut w, policy(bps));
+            if pay_loser_first {
+                let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+                refresh(&mut m, &mut w.b);
+            }
+            let ins_mid = w.header.insurance.get();
+            {
+                let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+                let slot = m.header.current_slot.get() + 1;
+                m.resolve_market_not_atomic(slot).expect("resolve");
+            }
+            assert_eq!(snap(&view(&mut w)).fronted, 0, "bps {bps} pay_first {pay_loser_first}");
+            // Settle the loser after resolve: insurance must not rise (no repay of a dead front).
+            {
+                let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+                let _ = m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0);
+            }
+            assert!(w.header.insurance.get() <= ins_mid, "bps {bps}: no repay after resolve");
+            assert_eq!(snap(&view(&mut w)).fronted, 0);
+            assert_conserved(&view(&mut w));
+        }
+    }
+}
