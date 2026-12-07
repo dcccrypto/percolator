@@ -135,6 +135,38 @@ pub fn kani_v22_front_admissible(
     V16Core::kernel_front_admissible(gap0, gap1, free0, free1, room)
 }
 
+/// Kani: the production haircut-equity kernel (the certificate's equity).
+#[cfg(kani)]
+pub fn kani_v22_haircut_equity(
+    capital: u128,
+    pnl: i128,
+    fee_credits: i128,
+    positive_support: u128,
+) -> V16Result<i128> {
+    V16Core::kernel_haircut_equity(capital, pnl, fee_credits, positive_support)
+}
+
+/// Kani: the production released-PnL conversion partition (what a front debits from PnL).
+#[cfg(kani)]
+pub fn kani_v22_conversion_partition(
+    positive_face: u128,
+    converted: u128,
+    source_face_burn: u128,
+) -> V16Result<(u128, u128)> {
+    V16Core::kernel_released_pnl_conversion_partition(positive_face, converted, source_face_burn, false)
+}
+
+/// Kani: the production rated support of `claim_num` at `rate_num` (the backed part of a front,
+/// `front_domain_split`'s `cp_take` before the `min(full)`).
+#[cfg(kani)]
+pub fn kani_v22_support_at_rate(
+    state: SourceCreditStateV16,
+    claim_num: u128,
+    rate_num: u128,
+) -> V16Result<u128> {
+    V16Core::source_credit_state_realizable_support_for_claim_num_at_rate(state, claim_num, rate_num)
+}
+
 #[cfg(kani)]
 pub fn kani_v22_front_domain_gap_atoms(state: SourceCreditStateV16) -> V16Result<u128> {
     V16Core::kernel_front_domain_gap_atoms(state)
