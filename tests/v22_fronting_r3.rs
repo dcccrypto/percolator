@@ -1,9 +1,10 @@
-//! v22(d5d3ee7) fronting r2 F-D3 (seat frr2): the ramp/bankruptcy cooldown is ENGINE state, stamped per
-//! asset at the event (Toly `lastRampSlot`, Program.lean:684 bankruptcy shortfall, :1044-1047 saturated
-//! oracle move `diff >= maxAllowed/2`; gate `lastRampSlot == 0 || cur < last || cur - last > 150`).
-//! Run: cargo test --features fork-facade --test v22_fronting_fd3
-//! Run: cargo test --features fork-facade --test v22_fronting_r2
-
+//! v22(d5d3ee7) fronting round 3 (seat frontes, 2026-12-07), part 1: Toly tip 06b4f17 semantics.
+//! - The 150-slot ramp/bankruptcy cooldown (F-D3, Toly `RAMP_FRONT_COOLDOWN`) is GONE: Toly deleted it
+//!   at 06b4f17 (`realizeWinnerPnl` gates on `status == ACTIVE` only). We keep ADL == ONE, Normal sides
+//!   and not-mid-ramp (`effective == raw target`).
+//! - Resolve writes the unrepaid front off (Toly `handleResolveMarket` `insFronted := 0`,
+//!   Program.lean:1919 @06b4f17; percolator-lean #24): resolved => fronted == 0.
+//! Run: cargo test --features fork-facade --test v22_fronting_r3
 use percolator::{
     EngineAssetSlotV16Account, FrontPolicyV16, Market, MarketGroupV16HeaderAccount,
     MarketGroupV16ViewMut, PortfolioAccountV16Account, PortfolioV16ViewMut, ProvenanceHeaderV16,
@@ -347,114 +348,25 @@ fn idle(w: &mut World, slots: u64) {
     refresh(&mut m, &mut w.a);
 }
 
-/// A saturated one-slot move stamps the engine cooldown: no front for 150 slots after it (the
-/// winner gets the plain conversion), then fronting resumes. No wrapper input is involved: the
-/// policy says "cooldown clear" and the engine still refuses.
+
+/// A saturated one-slot move (150 bps against a 200 bps/slot cap) no longer pauses fronting: the
+/// winner is fronted at once (round 2 refused for 150 slots).
 #[test]
-fn fd3_saturated_move_pauses_fronting_for_150_slots() {
+fn r3_saturated_move_does_not_pause_fronting() {
     let mut w = world_saturated(5_000_000);
-    let stamped = w.header.current_slot.get();
-    let _ = convert(&mut w, policy(10_000));
-    assert_eq!(
-        snap(&view(&mut w)).fronted,
-        0,
-        "inside the cooldown: no front"
-    );
-    idle(&mut w, 148);
-    let _ = convert(&mut w, policy(10_000));
-    assert_eq!(
-        snap(&view(&mut w)).fronted,
-        0,
-        "slot {} <= stamp {stamped} + 150",
-        w.header.current_slot.get()
-    );
-    idle(&mut w, 4);
-    assert!(w.header.current_slot.get() > stamped + 150);
     let r = convert(&mut w, policy(10_000));
-    assert_eq!(r, Ok(GAIN), "after the cooldown the front runs");
+    assert_eq!(r, Ok(GAIN), "no cooldown after a saturated move (Toly 06b4f17)");
     assert_eq!(snap(&view(&mut w)).fronted, GAIN);
+    assert_conserved(&view(&mut w));
 }
 
-/// The stamp is engine state, per asset, set at the event: a saturated move stamps the moved
-/// asset's `last_ramp_slot` to the accrual slot; a non-saturated move does not.
+/// Still kept: a price mid-ramp (effective != raw target) refuses the front.
 #[test]
-fn fd3_engine_stamps_last_ramp_slot_at_saturated_move_only() {
-    let w = world_saturated(5_000_000);
-    let mut w = w;
-    assert_eq!(
-        view(&mut w).asset_front_last_ramp_slot(0),
-        Ok(2),
-        "saturated move at slot 2"
-    );
-    let mut calm = world_winner_ahead_of_loser(5_000_000); // 150 bps over 2 slots: not saturated
-    assert_eq!(view(&mut calm).asset_front_last_ramp_slot(0), Ok(0));
+fn r3_mid_ramp_still_refuses() {
+    let mut w = world_winner_ahead_of_loser(5_000_000);
+    let target = w.new_price * 2;
+    w.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(target);
+    assert_eq!(convert(&mut w, policy(10_000)), Err(V16Error::LockActive));
+    assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// A bankruptcy event stamps the asset's cooldown at the engine slot of the event, and the stamp
-/// stays after the debt is cured (Toly stamps `lastRampSlot` on every bankruptcy shortfall); the
-/// gate then refuses fronts until 150 slots after it (see the saturated-move test for the timing).
-#[test]
-fn fd3_bankruptcy_event_stamps_last_ramp_slot() {
-    let (mut w, _gain) = world_bankrupt_loser(20_000_000, 1_100_000, 8);
-    assert_eq!(
-        view(&mut w).asset_front_last_ramp_slot(0),
-        Ok(0),
-        "fixture: calm moves"
-    );
-    let slot = w.header.current_slot.get();
-    {
-        let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
-        refresh(&mut m, &mut w.b); // B's loss exceeds its capital: bankruptcy event
-    }
-    assert_ne!(w.header.bankruptcy_hlock_active, 0, "fixture: bankruptcy");
-    assert_eq!(view(&mut w).asset_front_last_ramp_slot(0), Ok(slot));
-    {
-        let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
-        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 20_000_000)
-            .unwrap();
-        refresh(&mut m, &mut w.b);
-    }
-    assert!(w.b.pnl.get() >= 0, "fixture: B paid its debt");
-    assert_eq!(
-        view(&mut w).asset_front_last_ramp_slot(0),
-        Ok(slot),
-        "stamp persists after the cure"
-    );
-}
-
-/// Per asset: a saturated move on asset 1 stamps asset 1 only; asset 0 keeps fronting.
-#[test]
-fn fd3_cooldown_is_per_asset() {
-    let mut cfg = V16Config::public_user_fund_with_market_slots(2, 2, 0, 6_480_000);
-    cfg.max_abs_funding_e9_per_slot = 10_000;
-    cfg.max_price_move_bps_per_slot = 200;
-    cfg.initial_margin_bps = 1_000;
-    cfg.maintenance_margin_bps = 500;
-    cfg.max_accrual_dt_slots = 2;
-    cfg.min_funding_lifetime_slots = 10_000_000;
-    let mut header =
-        MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg, 2, 0).unwrap();
-    let mut markets = (0..2)
-        .map(|i| Market::new(i as u64, EngineAssetSlotV16Account::default()))
-        .collect::<Vec<_>>();
-    for i in 0..2usize {
-        header
-            .activate_empty_asset_slot_not_atomic(
-                i as u32,
-                &mut markets[i].engine,
-                PRICE,
-                (i + 1) as u64,
-            )
-            .unwrap();
-    }
-    let mut m = MarketGroupV16ViewMut::new(&mut header, &mut markets);
-    m.accrue_asset_to_not_atomic(0, 3, PRICE, 0, true).unwrap();
-    m.accrue_asset_to_not_atomic(1, 3, PRICE + PRICE * 150 / 10_000, 0, true)
-        .unwrap();
-    assert_eq!(
-        m.asset_front_last_ramp_slot(1),
-        Ok(3),
-        "asset 1 saturated move stamped"
-    );
-    assert_eq!(m.asset_front_last_ramp_slot(0), Ok(0), "asset 0 untouched");
-}

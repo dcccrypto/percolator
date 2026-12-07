@@ -296,20 +296,6 @@ fn front_shares_cap_with_external_receivable() {
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// Engine-stamped ramp/bankruptcy cooldown (round 2, F-D3): a bankruptcy event on the asset
-/// pauses fronting for 150 slots even after its hlock clears. Here the stamp is set by a real
-/// event in a separate scenario (see v22_fronting_fd3.rs); this test pins the gate: a stamp at
-/// the current slot refuses the front.
-#[test]
-fn front_refused_inside_cooldown_window() {
-    let mut w = world_winner_ahead_of_loser(5_000_000);
-    let now = w.header.current_slot.get();
-    w.markets[0].engine.insurance_reservation_long.front_last_ramp_slot = V16PodU64::new(now);
-    let p = FrontPolicyV16 { max_front_bps: 10_000, external_receivable_atoms: 0 };
-    assert_eq!(convert(&mut w, p), Err(V16Error::LockActive));
-    assert_eq!(snap(&view(&mut w)).fronted, 0);
-}
-
 /// Ramp state (T3): effective price still catching up with the raw target → no front.
 #[test]
 fn front_refused_while_price_ramping() {

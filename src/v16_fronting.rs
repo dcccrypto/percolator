@@ -4,7 +4,7 @@
 //! - `realizeWinnerPnl` branch 3 (L:572-592) + `realizeFrontedPnl` (L:515-532): when the realized
 //!   pool `R_m` cannot pay every winner, insurance `I_m` pays the difference into the winner's
 //!   capital, up to `maxFrontBps` of `I_m + insFronted`, all-or-nothing over the market's winners,
-//!   only while the market is healthy (no deficit, no ADL, ACTIVE, outside the ramp window).
+//!   only while the market is healthy (no deficit, no ADL, ACTIVE; the d5d3ee75 ramp window was deleted at 06b4f17).
 //! - `creditMarketFromLoser` (L:498-512): every loser payment repays `insFronted` FIRST.
 //! - `sweepResolvedDust` (L:146): the unpaid front is written off at resolve.
 //!
@@ -18,12 +18,6 @@
 //! their visibility.
 
 use super::*;
-
-/// Toly `RAMP_FRONT_COOLDOWN` (Layout.lean:27): slots after a saturated ramp / bankruptcy during
-/// which no new front is made. Round 2 (F-D3): the engine stamps the asset's
-/// `front_last_ramp_slot` itself at the event (saturated accrual step, bankruptcy mark) and the
-/// gate reads it per asset; the wrapper supplies no timer.
-pub const FRONT_RAMP_COOLDOWN_SLOTS: u64 = 150;
 
 /// Per-call fronting policy, supplied by the wrapper from its birth-frozen market config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,10 +217,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(budgets.min(global))
     }
 
-    /// Toly's fronting gate (Program.lean:572-580), mapped: the market is Live and healthy, the
-    /// asset is Active with no ADL (`A == ADL_ONE`, both sides Normal), no loss is being booked
-    /// or socialised on it, the price is not mid-ramp (`effective == raw target`), and the asset's
-    /// own engine-stamped cooldown has elapsed (Toly `notRamping`, Program.lean:575).
+    /// Toly's fronting gate (Program.lean:572-580 at d5d3ee75; at 06b4f17 only `status ==
+    /// ACTIVE` is left), mapped and kept conservative: the market is Live and healthy, the asset
+    /// is Active with no ADL (`A == ADL_ONE`, both sides Normal), no loss is being booked or
+    /// socialised on it, and the price is not mid-ramp (`effective == raw target`). The 150-slot
+    /// ramp/bankruptcy cooldown (F-D3) is gone: Toly deleted `RAMP_FRONT_COOLDOWN` at 06b4f17.
     fn front_gate_open_for_asset(&self, asset_index: usize) -> V16Result<bool> {
         let asset = self.asset_state(asset_index)?;
         Ok(asset.lifecycle == AssetLifecycleV16::Active
@@ -237,7 +232,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             && asset.explicit_unallocated_loss_long == 0
             && asset.explicit_unallocated_loss_short == 0
             && asset.effective_price == asset.raw_oracle_target_price
-            && self.front_cooldown_clear_for_asset(asset_index)?
             && !self.has_pending_domain_loss_barrier(asset_index, SideV16::Long)?
             && !self.has_pending_domain_loss_barrier(asset_index, SideV16::Short)?)
     }
@@ -708,102 +702,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(absorb)
     }
 
-    /// The asset's engine-stamped ramp slot (Toly `lastRampSlot`); 0 = never stamped.
-    pub fn asset_front_last_ramp_slot(&self, asset_index: usize) -> V16Result<u64> {
-        if asset_index >= self.markets.len() {
-            return Err(V16Error::InvalidLeg);
-        }
-        Ok(self.markets[asset_index]
-            .engine
-            .insurance_reservation_long
-            .front_last_ramp_slot
-            .get())
-    }
-
-    /// Toly `notRamping := lastRampSlot == 0 || cur < lastRampSlot || cur - lastRampSlot > 150`.
-    fn front_cooldown_clear_for_asset(&self, asset_index: usize) -> V16Result<bool> {
-        let last = self.asset_front_last_ramp_slot(asset_index)?;
-        let cur = self.header.current_slot.get();
-        Ok(last == 0 || cur < last || cur - last > FRONT_RAMP_COOLDOWN_SLOTS)
-    }
-
-    /// Stamp the asset's ramp slot at the engine's current slot (never 0, so a stamp is visible).
-    pub(super) fn stamp_front_ramp_slot(&mut self, asset_index: usize) {
-        if asset_index < self.markets.len() {
-            let now = self.header.current_slot.get().max(1);
-            self.markets[asset_index]
-                .engine_slot_mut()
-                .insurance_reservation_long
-                .front_last_ramp_slot = V16PodU64::new(now);
-        }
-    }
-
-    pub(super) fn stamp_front_ramp_slot_all_assets(&mut self) {
-        let n = (self.header.config.max_market_slots.get() as usize).min(self.markets.len());
-        let mut asset = 0usize;
-        while asset < n {
-            self.stamp_front_ramp_slot(asset);
-            asset += 1;
-        }
-    }
-
-    /// `(effective_price, slot_last)` of an asset before an accrual, for the saturation test.
-    pub(super) fn front_ramp_probe(&self, asset_index: usize) -> Option<(u64, u64)> {
-        let asset = self.markets.get(asset_index)?.engine.asset;
-        Some((asset.effective_price.get(), asset.slot_last.get()))
-    }
-
-    /// Toly saturated tick (Program.lean:1044-1047, `diff >= maxAllowed / 2`), mapped onto our cap
-    /// `|dP| * 1e4 <= maxBps * dt * P_old`: a move is saturated iff
-    /// `2 * |dP| * 1e4 >= maxBps * dt * P_old` (and `dP != 0`). The single-segment accrual is one
-    /// move over `dt` slots; a path accrual is checked step by step (one slot each).
-    pub(super) fn stamp_front_ramp_if_saturated(
-        &mut self,
-        asset_index: usize,
-        before: Option<(u64, u64)>,
-        steps: Option<&[AccrualStepV16]>,
-    ) -> V16Result<()> {
-        let Some((old_price, old_slot)) = before else {
-            return Ok(());
-        };
-        let max_bps = u128::from(self.header.config.max_price_move_bps_per_slot.get());
-        let saturated = |from: u64, to: u64, dt: u64| -> bool {
-            let diff = u128::from(from.abs_diff(to));
-            diff != 0
-                && dt != 0
-                && diff.saturating_mul(2 * MAX_MARGIN_BPS as u128)
-                    >= max_bps
-                        .saturating_mul(u128::from(dt))
-                        .saturating_mul(u128::from(from))
-        };
-        let hit = match steps {
-            Some(steps) => {
-                let mut prev = old_price;
-                let mut any = false;
-                for step in steps {
-                    if saturated(prev, step.effective_price, 1) {
-                        any = true;
-                    }
-                    prev = step.effective_price;
-                }
-                any
-            }
-            None => {
-                let asset = self.markets[asset_index].engine.asset;
-                let dt = asset.slot_last.get().saturating_sub(old_slot);
-                saturated(old_price, asset.effective_price.get(), dt)
-            }
-        };
-        if hit {
-            let at = self.markets[asset_index].engine.asset.slot_last.get().max(1);
-            self.markets[asset_index]
-                .engine_slot_mut()
-                .insurance_reservation_long
-                .front_last_ramp_slot = V16PodU64::new(at);
-        }
-        Ok(())
-    }
-
     /// Write-off (Toly `sweepResolvedDust`, Program.lean:146): the counter is zeroed; the cash
     /// already left insurance when it was fronted.
     pub(super) fn write_off_fronted_insurance_for_asset(&mut self, asset_index: usize) -> V16Result<()> {
@@ -812,13 +710,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if self.insurance_reservation_for_domain(domain)?.consumed_insurance_num != 0 {
                 self.set_fronted_insurance_num(domain, 0)?;
             }
-        }
-        // F-D3: no fronting after resolution / retirement; a retired slot starts clean.
-        if asset_index < self.markets.len() {
-            self.markets[asset_index]
-                .engine_slot_mut()
-                .insurance_reservation_long
-                .front_last_ramp_slot = V16PodU64::new(0);
         }
         Ok(())
     }
