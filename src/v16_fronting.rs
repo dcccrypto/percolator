@@ -92,6 +92,21 @@ impl V16Core {
         (repay, paid - repay)
     }
 
+    /// PRODUCTION KERNEL (all-or-nothing + precedence, DESIGN §3): an asset is fronted only if
+    /// each source domain's gap fits what its winners' insurance domain may lend (`gap(D) <=
+    /// free(D ^ 1)`, where `free` already excludes the bad-debt reserve) AND both gaps together fit
+    /// the origination room. `gap0`/`gap1` are domains `2a`/`2a+1`; `free0`/`free1` likewise.
+    pub(crate) fn kernel_front_admissible(
+        gap0: u128,
+        gap1: u128,
+        free0: u128,
+        free1: u128,
+        room: u128,
+    ) -> V16Result<bool> {
+        let need = gap0.checked_add(gap1).ok_or(V16Error::ArithmeticOverflow)?;
+        Ok(gap0 <= free1 && gap1 <= free0 && need <= room)
+    }
+
     /// PRODUCTION KERNEL (all-or-nothing, Toly `R + availIns >= P+`, Program.lean:517): insurance
     /// that the source domain needs so that every unliened claim on it is backed in full,
     /// `ceil(max(0, unliened_claim_bound - available_backing) / BOUND_SCALE)` atoms.
@@ -114,6 +129,17 @@ pub fn kani_v22_front_room_atoms(i: u128, f: u128, g: u128, bps: u16) -> V16Resu
 #[cfg(kani)]
 pub fn kani_v22_fronted_repay_split(paid: u128, fronted: u128) -> (u128, u128) {
     V16Core::kernel_fronted_repay_split(paid, fronted)
+}
+
+#[cfg(kani)]
+pub fn kani_v22_front_admissible(
+    gap0: u128,
+    gap1: u128,
+    free0: u128,
+    free1: u128,
+    room: u128,
+) -> V16Result<bool> {
+    V16Core::kernel_front_admissible(gap0, gap1, free0, free1, room)
 }
 
 #[cfg(kani)]
@@ -293,19 +319,19 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 V16Core::kernel_front_domain_gap_atoms(self.source_credit_for_domain(d0 + 1)?)?;
             // Bad-debt reserve first (DESIGN §3 precedence 1): a domain's gap is drawn from the
             // winners' insurance domain W = D ^ 1, and only from what it may lend.
-            if gap0 > self.domain_insurance_withdraw_capacity(d0 + 1)?
-                || gap1 > self.domain_insurance_withdraw_capacity(d0)?
-            {
-                return Ok(None);
-            }
             let room = V16Core::kernel_front_room_atoms(
                 self.asset_insurance_gross_atoms(asset_index)?,
                 self.asset_fronted_insurance_atoms(asset_index)?,
                 policy.external_receivable_atoms,
                 policy.max_front_bps,
             )?;
-            let need = gap0.checked_add(gap1).ok_or(V16Error::ArithmeticOverflow)?;
-            if need > room {
+            if !V16Core::kernel_front_admissible(
+                gap0,
+                gap1,
+                self.domain_insurance_withdraw_capacity(d0)?,
+                self.domain_insurance_withdraw_capacity(d0 + 1)?,
+                room,
+            )? {
                 return Ok(None);
             }
             i += 1;
@@ -649,6 +675,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.write_off_all_fronted_insurance()?;
         }
         Ok(total)
+    }
+
+    /// Kani/fuzz hook: the production senior repay of `paid` atoms of loser money bound for
+    /// `domain` (the exact function every loser-payment site calls).
+    #[cfg(any(kani, feature = "fuzz"))]
+    pub fn kani_v22_repay_fronted_insurance_from_loss(
+        &mut self,
+        domain: usize,
+        paid: u128,
+    ) -> V16Result<u128> {
+        self.repay_fronted_insurance_from_loss_not_atomic(domain, paid)
     }
 
     /// Bad debt of `D`'s losers that insurance would cover is first netted against `D`'s

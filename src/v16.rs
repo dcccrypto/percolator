@@ -1203,7 +1203,8 @@ mod fronting;
 pub use self::fronting::{FrontPolicyV16, FRONT_RAMP_COOLDOWN_SLOTS};
 #[cfg(kani)]
 pub use self::fronting::{
-    kani_v22_front_domain_gap_atoms, kani_v22_front_room_atoms, kani_v22_fronted_repay_split,
+    kani_v22_front_admissible, kani_v22_front_domain_gap_atoms, kani_v22_front_room_atoms,
+    kani_v22_fronted_repay_split,
 };
 
 impl V16Core {
