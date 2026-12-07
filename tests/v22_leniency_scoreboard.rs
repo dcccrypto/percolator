@@ -682,11 +682,24 @@ impl World {
 struct Score {
     lost: Vec<(String, i128)>,
     avoidable_liquidations: u32,
+    /// Keeper refreshes the engine refused (S8b, S10). Not atoms, so not in the atom total,
+    /// but pinned exactly by `GOLDEN_REFUSED_REFRESHES` so a change cannot pass silently.
+    refused_refreshes: u32,
+    /// Spec-rounding deltas that are reported but not counted as lost atoms (S8b cadence,
+    /// S10 crank order). Pinned exactly by `GOLDEN_INFO` for the same reason.
+    info: Vec<(&'static str, i128)>,
 }
 
 impl Score {
     fn lose(&mut self, name: &str, atoms: i128) {
         self.lost.push((name.to_string(), atoms));
+    }
+    fn refused(&mut self, name: &str, n: u32) {
+        self.refused_refreshes += n;
+        self.lost.push((format!("{name} [REFUSED REFRESHES {n}]"), 0));
+    }
+    fn info(&mut self, key: &'static str, atoms: i128) {
+        self.info.push((key, atoms));
     }
     fn avoidable(&mut self, name: &str) {
         self.avoidable_liquidations += 1;
@@ -940,9 +953,9 @@ fn fee_and_funding_rounding(score: &mut Score) {
         refused += w.keeper_slot(&[W1, L], 0);
         values.push((w.value(W1), w.value(L)));
         if refused != 0 {
-            score.lose(
-                &format!("S8b refreshes refused (every_slot={every_slot}): {refused}"),
-                0,
+            score.refused(
+                &format!("S8b refreshes refused (every_slot={every_slot})"),
+                refused,
             );
         }
         if !every_slot {
@@ -958,7 +971,10 @@ fn fee_and_funding_rounding(score: &mut Score) {
         s.0 < 10_000 && s.1 > 10_000,
         "S8b funding must have moved value"
     );
-    // §5.2 floors each touch, so a cadence difference is spec rounding: reported, not counted.
+    // §5.2 floors each touch, so a cadence difference is spec rounding: reported, not counted
+    // in the atom total, but pinned in GOLDEN_INFO.
+    score.info("S8b cadence W1", s.0 - f.0);
+    score.info("S8b cadence L", s.1 - f.1);
     score.lose(
         &format!(
             "S8b info: funding cadence every-slot vs once moves W1 {} / L {} (not counted)",
@@ -1045,10 +1061,7 @@ fn crank_order(score: &mut Score) {
             refused += w.keeper_slot(&order, FUNDING_E9 as i128);
         }
         if refused != 0 {
-            score.lose(
-                &format!("S10 refreshes refused, order {:?}: {refused}", order),
-                0,
-            );
+            score.refused(&format!("S10 refreshes refused, order {:?}", order), refused);
         }
         for i in [W1, W2, L] {
             let _ = w.refresh(i);
@@ -1060,7 +1073,9 @@ fn crank_order(score: &mut Score) {
         .map(|k| (values[0][k] - values[1][k]).abs())
         .sum::<i128>()
         / 2;
-    // A per-touch floor difference would be §5.2 rounding: reported, not counted.
+    // A per-touch floor difference would be §5.2 rounding: reported, not counted in the atom
+    // total, but pinned in GOLDEN_INFO so a crank-order regression fails the test.
+    score.info("S10 crank order moved", moved);
     score.lose(
         &format!("S10 info: crank order moves {moved} atom(s) (not counted)"),
         0,
@@ -1172,6 +1187,12 @@ const SOLVENT_TWO_LEG_RENT: u128 = 72;
 /// in the same PR, so a scenario that silently stops measuring cannot pass as an improvement.
 const CEILING_ATOMS: i128 = 192;
 const CEILING_AVOIDABLE: u32 = 1;
+/// Signed sum of every entry (negative entries included), same baseline as above.
+const GOLDEN_SIGNED_ATOMS: i128 = 179;
+/// Keeper refreshes refused in S8b + S10 (the engine still refuses some with the crank in place).
+const GOLDEN_REFUSED_REFRESHES: u32 = 4;
+/// Reported-not-counted deltas: S8b funding cadence (every slot vs once) and S10 crank order.
+const GOLDEN_INFO: &[(&str, i128)] = &[("S8b cadence W1", 0), ("S8b cadence L", 0), ("S10 crank order moved", 0)];
 
 #[test]
 fn leniency_scoreboard() {
@@ -1197,4 +1218,21 @@ fn leniency_scoreboard() {
         "honest_atoms_lost changed: update the golden value"
     );
     assert_eq!(score.avoidable_liquidations, CEILING_AVOIDABLE);
+    // Entries are clamped at 0 in the total above; the signed sum catches a setup drift that
+    // over-credits one entry while another goes negative.
+    let signed: i128 = score.lost.iter().map(|(_, v)| *v).sum();
+    println!(
+        "LENIENCY_EXTRA signed_total={signed} refused_refreshes={} info={:?}",
+        score.refused_refreshes, score.info
+    );
+    assert_eq!(signed, GOLDEN_SIGNED_ATOMS, "signed atom total changed: update the golden");
+    assert_eq!(
+        score.refused_refreshes, GOLDEN_REFUSED_REFRESHES,
+        "keeper refreshes refused changed: update the golden"
+    );
+    assert_eq!(
+        score.info.as_slice(),
+        GOLDEN_INFO,
+        "a reported-not-counted delta (cadence, crank order) changed: update the golden"
+    );
 }
