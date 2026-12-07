@@ -211,11 +211,23 @@ fn census_anchor_advances_only_in_the_accrual_gate() {
     let gate = fn_body(src, "fn band_prepare_accrual(");
     assert!(gate.contains("V16Core::kernel_band_reanchor("));
     assert!(gate.contains("kernel_band_reanchor_ready("));
-    // Both accrual entry points run the gate before mutating.
-    for entry in [
-        "pub fn accrue_asset_to_with_rent_not_atomic(",
-        "pub fn accrue_asset_path_with_rent_to_not_atomic(",
+    // Both accrual bodies run the gate before mutating. (v22 fronting r2 F-D3: the bodies moved
+    // into `*_inner_not_atomic`; the pub entries only probe the pre-state, delegate to the inner
+    // body, and stamp the fronting ramp slot after it returns — asserted below.)
+    for (entry, inner) in [
+        (
+            "pub fn accrue_asset_to_with_rent_not_atomic(",
+            "accrue_asset_to_with_rent_inner_not_atomic(",
+        ),
+        (
+            "pub fn accrue_asset_path_with_rent_to_not_atomic(",
+            "accrue_asset_path_with_rent_to_inner_not_atomic(",
+        ),
     ] {
+        let outer = fn_body(src, entry);
+        assert!(outer.contains(inner), "{entry} delegates to {inner}");
+        assert!(!outer.contains("add_non_min_i128("), "{entry}: no K/F mutation outside the gated body");
+        let entry = &*format!("fn {inner}");
         let body = fn_body(src, entry);
         let g = body
             .find("band_prepare_accrual(")
