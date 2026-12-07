@@ -674,6 +674,45 @@ pub fn liquidation_residual_charge(
     }
 }
 
+/// Council r2 veto (K3'' tag 130 / tag 43): who pays a Recovery-leg exit's bankruptcy residual.
+/// The exit removes the whole leg, so this is `liquidation_residual_charge` with
+/// `closes_leg_fully = true`: unlocked (a single-leg history) -> the leg's own domain; locked
+/// with THIS leg's domain on record -> this domain; any other locked record (another domain,
+/// unattributable, none) -> `ReduceOnly`, or `ResolveFlat` on the exit that leaves the account
+/// flat. One difference: a locked record naming this leg's own domain is charged by the exit's
+/// own waterfall even on the flat exit (liquidation's `ResolveFlat` only charges a
+/// live-reducible asset, and a Recovery asset never is; the domain is the same one either way).
+/// `Charge(d)` only ever names `closed_leg_loss_domain`. Pure, a Kani target.
+///
+/// This is liquidation's ATTRIBUTION rule (who may be charged), not its charge: on a locked
+/// `Charge(d)` liquidation charges `d` only up to one step of capacity, never declares Recovery
+/// and leaves the rest on the account; the Recovery-leg exit runs its full waterfall (principal,
+/// insurance, booked residual, else CommitRecovery). As in liquidation (accepted #299 timing), a
+/// crank that realizes this leg's own loss together with another domain's records it
+/// `Unattributable`, and the deficit is then written off account-locally on the flat exit.
+#[inline]
+pub fn recovery_leg_exit_residual_charge(
+    locked: bool,
+    provenance: LossProvenanceV16,
+    closed_leg_loss_domain: usize,
+    flat_after_exit: bool,
+) -> LiquidationResidualChargeV16 {
+    match liquidation_residual_charge(
+        locked,
+        provenance,
+        closed_leg_loss_domain,
+        true,
+        flat_after_exit,
+    ) {
+        LiquidationResidualChargeV16::ResolveFlat
+            if provenance == LossProvenanceV16::Domain(closed_leg_loss_domain) =>
+        {
+            LiquidationResidualChargeV16::Charge(closed_leg_loss_domain)
+        }
+        c => c,
+    }
+}
+
 /// b-prime-2: how a flat, locked, zero-capital deficit is resolved. Pure, a Kani target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlatDeficitRouteV16 {
@@ -713,6 +752,16 @@ pub fn kani_liquidation_residual_charge(
         closes_leg_fully,
         flat_after_close,
     )
+}
+
+#[cfg(kani)]
+pub fn kani_recovery_leg_exit_residual_charge(
+    locked: bool,
+    provenance: LossProvenanceV16,
+    closed_leg_loss_domain: usize,
+    flat_after_exit: bool,
+) -> LiquidationResidualChargeV16 {
+    recovery_leg_exit_residual_charge(locked, provenance, closed_leg_loss_domain, flat_after_exit)
 }
 
 #[cfg(kani)]
@@ -9552,6 +9601,43 @@ pub struct LiquidationOutcomeV16 {
     pub fee_charged: u128,
 }
 
+/// K3'' (sync d5d3ee7): outcome of `close_recovery_leg_at_mark_not_atomic`, the permissionless
+/// single-leg Recovery close at the frozen mark (Toly percolator-lean d5d3ee75 Op 13 in WINDDOWN).
+/// `position_closed`: the leg no longer holds basis on its side (detached, or retained as a
+/// zero-basis pending obligation). `false` only for bounded-progress steps (a B chunk left, or the
+/// residual committed the market to Recovery); the caller repeats. Positive PnL is never forfeited:
+/// the leg's K/F gain is credited as an ordinary settlement (`kf_net_settled > 0`).
+/// `principal_used` is the account's total capital debit in this call (the ordinary settlement's
+/// loss netting plus the waterfall's principal step); `loss_settled` is the K/F loss plus any
+/// B-chunk loss settled in this call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryLegCloseOutcomeV16 {
+    pub position_closed: bool,
+    pub detached: bool,
+    pub kf_net_settled: i128,
+    pub loss_settled: u128,
+    pub principal_used: u128,
+    /// `insurance_used` / `residual_booked` / `explicit_loss` are charged to THIS asset's loss
+    /// domain, and only for a deficit on record as this leg's own (council r2 veto).
+    pub insurance_used: u128,
+    pub residual_booked: u128,
+    pub explicit_loss: u128,
+    /// The close left the account flat with a deficit realized by ANOTHER loss domain: what that
+    /// recorded domain absorbed (insurance + booked + explicit; liquidation's `ResolveFlat`).
+    pub other_domain_charged: u128,
+}
+
+/// Which exit `recovery_leg_exit_not_atomic` runs (K3'' sync d5d3ee7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryLegExitV16 {
+    /// Owner-signed tag 43: positive K/F is forfeited (dropped).
+    Forfeit,
+    /// Permissionless tag 130: the leg's K/F is settled like any settlement first, so a gain
+    /// is credited and kept; nothing is forfeited.
+    CloseAtMark,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeadLegForfeitOutcomeV16 {
@@ -9564,6 +9650,8 @@ pub struct DeadLegForfeitOutcomeV16 {
     pub insurance_used: u128,
     pub residual_booked: u128,
     pub explicit_loss: u128,
+    /// See `RecoveryLegCloseOutcomeV16::other_domain_charged`.
+    pub other_domain_charged: u128,
 }
 
 /// R1: context of a K/F loss netting for `consume_validated_account_source_credit_for_loss_not_atomic`.
@@ -31752,6 +31840,178 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         asset_index: usize,
         b_loss_atom_budget: u128,
     ) -> V16Result<DeadLegForfeitOutcomeV16> {
+        self.recovery_leg_exit_not_atomic(
+            account,
+            asset_index,
+            b_loss_atom_budget,
+            RecoveryLegExitV16::Forfeit,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// K3'' (sync d5d3ee7, Khubair decision 4): permissionless single-leg close of a Recovery
+    /// asset's leg at the frozen mark, copied from Toly percolator-lean d5d3ee75 Op 13 in
+    /// WINDDOWN (`handleClearDeadLeg` Program.lean:1918-1960). No counterparty and no owner
+    /// signature (the wrapper gates it on the force-close delay, Toly's exit window).
+    ///
+    /// * The leg's K/F is settled like any settlement (Toly `settleAndRefreshLeg` :666-694):
+    ///   a gain is credited to PnL as a source-attributed claim and KEPT (Toly `creditSatGain`
+    ///   :679; the leg keeps `posPnl` until resolve, `freeLegIfEmpty` :395). Nothing is
+    ///   forfeited, unlike the owner's tag-43 forfeit.
+    /// * A loss is the holder's own: B chunk (engine budget `PUBLIC_B_CHUNK_ATOMS`, never caller
+    ///   input), principal, the domain insurance (D8), then booked residual or CommitRecovery --
+    ///   the waterfall of `forfeit_recovery_leg_not_atomic`. Only a deficit that is this leg's own
+    ///   is charged here (liquidation's attribution rule, `recovery_leg_exit_residual_charge`);
+    ///   the amount is NOT liquidation's: a locked liquidation charges its recorded domain one
+    ///   step of capacity and never declares Recovery, while this exit runs the full waterfall.
+    ///   Any other deficit stays on the account (reduce-only; written off account-locally once
+    ///   flat). If the leg is retained as an obligation, the account's deficit waits on it until
+    ///   the permissionless auto-crank's released-obligation step clears it (a plain refresh
+    ///   does not).
+    /// * Only the leg's own side loses OI (`min(eff, oi_side)`, Toly `closeSingleLegSide`
+    ///   :1899-1916); the leg detaches (or, while the opposite side still holds real legs or a
+    ///   loss barrier, is retained as a zero-basis pending obligation). Both paths re-derive A
+    ///   through `sync_side_adl_index`, which bumps `risk_epoch` (F2).
+    ///
+    /// Preconditions: market Live, asset lifecycle Recovery, an active leg with nonzero basis
+    /// (a retained obligation leg is `InvalidLeg`, Toly's `invalidSide`).
+    pub fn close_recovery_leg_at_mark_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+    ) -> V16Result<RecoveryLegCloseOutcomeV16> {
+        account.validate_with_market(&self.as_view())?;
+        if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
+            return Err(V16Error::LockActive);
+        }
+        self.validate_configured_asset_index(asset_index)?;
+        if self.asset_state(asset_index)?.lifecycle != AssetLifecycleV16::Recovery {
+            return Err(V16Error::LockActive);
+        }
+        let leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
+        if !leg.active
+            || leg.basis_pos_q == 0
+            || Self::leg_is_prior_reset_obligation(self.asset_state(asset_index)?, leg)
+        {
+            return Err(V16Error::InvalidLeg);
+        }
+        let capital_before = account.header.capital.get();
+        let (outcome, kf_net_settled) = self.recovery_leg_exit_not_atomic(
+            account,
+            asset_index,
+            PUBLIC_B_CHUNK_ATOMS,
+            RecoveryLegExitV16::CloseAtMark,
+        )?;
+        // Council r1 finding 9: report what the call really took. The ordinary K/F settlement
+        // above already nets a loss against capital, so the waterfall's own principal step can
+        // see a zero pnl; `principal_used` is the account's whole capital debit in this call
+        // (a gain stays a pnl claim; saturating, so a capital credit would report 0). `loss_settled` includes
+        // the K/F loss on the fast path too.
+        let capital_after = account.header.capital.get();
+        let principal_used = capital_before.saturating_sub(capital_after);
+        let loss_settled = outcome
+            .loss_settled
+            .max(kf_net_settled.min(0).unsigned_abs());
+        debug_assert_eq!(outcome.positive_pnl_forfeited, 0);
+        if outcome.positive_pnl_forfeited != 0 {
+            return Err(V16Error::InvalidLeg);
+        }
+        let after = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
+        Ok(RecoveryLegCloseOutcomeV16 {
+            position_closed: !after.active || after.basis_pos_q == 0,
+            detached: outcome.detached,
+            kf_net_settled,
+            loss_settled,
+            principal_used,
+            insurance_used: outcome.insurance_used,
+            residual_booked: outcome.residual_booked,
+            explicit_loss: outcome.explicit_loss,
+            other_domain_charged: outcome.other_domain_charged,
+        })
+    }
+
+    /// Council r2 veto: the recovery-leg exit when the account's deficit is NOT this leg's own
+    /// (`recovery_leg_exit_residual_charge` is `ReduceOnly` or `ResolveFlat`). Mirrors the
+    /// liquidation body's arms of the same name:
+    /// * this asset's insurance and B index are never touched;
+    /// * this leg's own junior support (already netted into its loss) closes its ledger exactly as
+    ///   a no-residual exit does;
+    /// * the leg leaves (detached, or retained as a zero-basis pending obligation as on every
+    ///   other exit) with the deficit still on the account (`ReduceOnly`);
+    /// * on the exit that leaves the account flat (`ResolveFlat`): the recorded loss domain is
+    ///   charged as far as it can absorb (if its asset is live-reducible) and the rest is written
+    ///   off account-locally (`resolve_flat_unattributed_deficit_locally`), never this asset.
+    /// A pending close-progress residual (another close's ledger) keeps the leg in place and
+    /// charges nothing.
+    fn recovery_leg_exit_leaving_foreign_deficit(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+        leg_side: SideV16,
+        residual_charge: LiquidationResidualChargeV16,
+        mut outcome: DeadLegForfeitOutcomeV16,
+        kf_net_settled: i128,
+    ) -> V16Result<(DeadLegForfeitOutcomeV16, i128)> {
+        debug_assert!(account.header.pnl.get() < 0);
+        if matches!(residual_charge, LiquidationResidualChargeV16::Charge(_)) {
+            return Err(V16Error::InvalidLeg);
+        }
+        if outcome.support_consumed != 0 {
+            self.begin_close_progress_ledger(
+                account,
+                asset_index,
+                opposite_side(leg_side),
+                outcome.support_consumed,
+            )?;
+            self.advance_close_progress_ledger(
+                account,
+                outcome.support_consumed,
+                outcome.junior_face_burned,
+                0,
+                0,
+                0,
+            )?;
+        }
+        if !account
+            .header
+            .close_progress
+            .try_to_runtime()?
+            .has_pending_residual()
+        {
+            let refreshed = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
+            if self.retain_recovery_loss_weight_before_detach(asset_index, refreshed)? {
+                self.retain_leg_as_pending_obligation(account, asset_index)?;
+            } else {
+                self.clear_forfeited_leg(account, asset_index)?;
+                self.begin_zero_oi_residue_resets(asset_index)?;
+                outcome.detached = true;
+            }
+            if residual_charge == LiquidationResidualChargeV16::ResolveFlat {
+                let mut charged = (0u128, 0u128, 0u128);
+                self.resolve_flat_unattributed_deficit_locally(account, &mut charged)?;
+                outcome.other_domain_charged = charged
+                    .0
+                    .checked_add(charged.1)
+                    .and_then(|v| v.checked_add(charged.2))
+                    .ok_or(V16Error::ArithmeticOverflow)?;
+            }
+        }
+        account.header.health_cert.valid = 0;
+        self.validate_shape()?;
+        account.validate_with_market(&self.as_view())?;
+        Ok((outcome, kf_net_settled))
+    }
+
+    /// Shared body of the owner forfeit (tag 43) and the permissionless close at mark (tag 130).
+    /// Returns the forfeit outcome and, for `CloseAtMark`, the K/F net the ordinary settlement
+    /// applied (0 for `Forfeit`).
+    fn recovery_leg_exit_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+        b_loss_atom_budget: u128,
+        exit: RecoveryLegExitV16,
+    ) -> V16Result<(DeadLegForfeitOutcomeV16, i128)> {
         account.validate_with_market(&self.as_view())?;
         if asset_index >= self.header.config.max_market_slots.get() as usize
             || asset_index >= self.markets.len()
@@ -31765,6 +32025,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         if !self.leg_is_dead_for_forfeit(asset_index, leg.side)? {
             return Err(V16Error::LockActive);
+        }
+        let mut kf_net_settled = 0i128;
+        if exit == RecoveryLegExitV16::CloseAtMark {
+            // Ordinary K/F (and rent) settlement of THIS leg only, as a crank would do it:
+            // a gain becomes a source-attributed claim, a loss is netted/realized. After this the
+            // leg is K/F-current, so the forfeit step below has nothing left to drop.
+            self.reconcile_account_impaired_counterparty_liens_not_atomic(account)?;
+            let leg_slot =
+                Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+            let (entry, prepared) =
+                self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
+            kf_net_settled = prepared.net;
+            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8)?;
+            leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
             && !account
@@ -31802,7 +32076,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 self.clear_forfeited_leg(account, asset_index)?;
                 self.begin_zero_oi_residue_resets(asset_index)?;
             }
-            return Ok(DeadLegForfeitOutcomeV16 {
+            return Ok((DeadLegForfeitOutcomeV16 {
                 detached: !retain,
                 positive_pnl_forfeited: 0,
                 loss_settled: 0,
@@ -31812,11 +32086,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 insurance_used: 0,
                 residual_booked: 0,
                 explicit_loss: 0,
-            });
+                other_domain_charged: 0,
+            }, kf_net_settled));
         }
 
         let (loss_settled, positive_pnl_forfeited, support_consumed, junior_face_burned) =
-            self.settle_forfeited_leg_kf_effects(account, asset_index)?;
+            match exit {
+                RecoveryLegExitV16::Forfeit => {
+                    self.settle_forfeited_leg_kf_effects(account, asset_index)?
+                }
+                // K/F was settled the ordinary way above; nothing to forfeit.
+                RecoveryLegExitV16::CloseAtMark => {
+                    (kf_net_settled.min(0).unsigned_abs(), 0, 0, 0)
+                }
+            };
 
         let mut total_loss_settled = loss_settled;
         let refreshed = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
@@ -31829,7 +32112,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if chunk.remaining_after != 0 {
                 self.validate_shape()?;
                 account.validate_with_market(&self.as_view())?;
-                return Ok(DeadLegForfeitOutcomeV16 {
+                return Ok((DeadLegForfeitOutcomeV16 {
                     detached: false,
                     positive_pnl_forfeited,
                     loss_settled: total_loss_settled,
@@ -31839,11 +32122,62 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     insurance_used: 0,
                     residual_booked: 0,
                     explicit_loss: 0,
-                });
+                    other_domain_charged: 0,
+                }, kf_net_settled));
             }
         }
 
         let principal_used = self.settle_negative_pnl_from_principal_not_atomic(account)?;
+
+        // Council r2 veto (Risk, finding 11): the deficit left after principal may be charged to
+        // THIS asset's insurance domain and B index only when it is this leg's own loss, by the
+        // attribution rule the liquidation body applies (`liquidation_residual_charge`, #299 /
+        // spec req 5 + 27: no invented attribution). Only the attribution is shared: unlike
+        // liquidation's locked charge (one step of capacity, never Recovery), an own-domain
+        // deficit here runs the full waterfall below, CommitRecovery included. The account PnL is cross-margin: a loss realized on
+        // another asset (or by more than one loss domain) is not this leg's to pay, and booking
+        // it here would charge this asset's opposite side for a loss it never had PnL against.
+        // Toly's Op 13 (`handleClearDeadLeg`) only settles the closed leg (`settleAndRefreshLeg`)
+        // and books nothing else.
+        let closed_leg_loss_domain = self.insurance_domain_index(asset_index, leg.side)?;
+        if account.header.pnl.get() < 0 {
+            let exit_slot =
+                Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+            let flat_after_exit = active_bitmap_is_empty(active_bitmap_with_cleared(
+                account.header.active_bitmap.map(V16PodU64::get),
+                exit_slot,
+            )?);
+            let residual_charge = recovery_leg_exit_residual_charge(
+                decode_bool(account.header.liquidation_lock)?,
+                effective_loss_provenance(
+                    decode_loss_provenance(account.header.loss_provenance.get())?,
+                    account.header.pnl.get(),
+                ),
+                closed_leg_loss_domain,
+                flat_after_exit,
+            );
+            if residual_charge != LiquidationResidualChargeV16::Charge(closed_leg_loss_domain) {
+                return self.recovery_leg_exit_leaving_foreign_deficit(
+                    account,
+                    asset_index,
+                    leg.side,
+                    residual_charge,
+                    DeadLegForfeitOutcomeV16 {
+                        detached: false,
+                        positive_pnl_forfeited,
+                        loss_settled: total_loss_settled,
+                        support_consumed,
+                        junior_face_burned,
+                        principal_used,
+                        insurance_used: 0,
+                        residual_booked: 0,
+                        explicit_loss: 0,
+                        other_domain_charged: 0,
+                    },
+                    kf_net_settled,
+                );
+            }
+        }
         let bankruptcy_residual_after_principal = if account.header.pnl.get() < 0 {
             account.header.pnl.get().unsigned_abs()
         } else {
@@ -31901,7 +32235,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 )?;
                 self.validate_shape()?;
                 account.validate_with_market(&self.as_view())?;
-                return Ok(DeadLegForfeitOutcomeV16 {
+                return Ok((DeadLegForfeitOutcomeV16 {
                     detached: false,
                     positive_pnl_forfeited,
                     loss_settled: total_loss_settled,
@@ -31911,7 +32245,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     insurance_used,
                     residual_booked: 0,
                     explicit_loss: 0,
-                });
+                    other_domain_charged: 0,
+                }, kf_net_settled));
             }
             ForfeitResidualStepV16::Book => {
                 let outcome = self.book_bankruptcy_residual_chunk_for_account_core(
@@ -31957,7 +32292,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.validate_shape()?;
         account.validate_with_market(&self.as_view())?;
 
-        Ok(DeadLegForfeitOutcomeV16 {
+        Ok((DeadLegForfeitOutcomeV16 {
             detached,
             positive_pnl_forfeited,
             loss_settled: total_loss_settled,
@@ -31967,7 +32302,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             insurance_used,
             residual_booked,
             explicit_loss,
-        })
+            other_domain_charged: 0,
+        }, kf_net_settled))
     }
 }
 

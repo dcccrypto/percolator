@@ -78,7 +78,8 @@ pub use v16::{
     v16_domain_pair_for_asset_index, validate_bankruptcy_hlock_wire, AccrualStepV16,
     // #299 (2b) loss provenance wire + attribution rules
     decode_loss_provenance, effective_loss_provenance, encode_loss_provenance,
-    liquidation_residual_charge, loss_provenance_after_pnl, LiquidationResidualChargeV16,
+    liquidation_residual_charge, loss_provenance_after_pnl, recovery_leg_exit_residual_charge,
+    LiquidationResidualChargeV16,
     LossProvenanceV16, LOSS_PROVENANCE_NONE, LOSS_PROVENANCE_UNATTRIBUTABLE,
     AccrueAssetOutcomeV16, ActionableSummaryV16, AdlWindDownBoundV16, AdlWindDownOutcomeV16,
     AdlWindDownRequestV16, KfDriftSideV16, KfDriftSideV16Account, AssetLifecycleV16, AssetStateV16, AssetStateV16Account,
@@ -86,6 +87,7 @@ pub use v16::{
     AutoCrankWorkV16, BackingBucketStatusV16, BackingBucketV16, BackingBucketV16Account,
     BackingDomainFeeSplitV16, BandStepContextV16, BatchTradeOutcomeV16, CloseProgressLedgerV16,
     CloseProgressLedgerV16Account, DeadLegForfeitOutcomeV16, EngineAssetSlotV16Account,
+    RecoveryLegCloseOutcomeV16,
     HealthCertV16, HealthCertV16Account, InsuranceCreditReservationV16,
     InsuranceCreditReservationV16Account, LiquidationOutcomeV16, LiquidationRequestV16, Market,
     MarketGroupV16HeaderAccount, MarketGroupV16View, MarketGroupV16ViewMut, MarketModeV16,

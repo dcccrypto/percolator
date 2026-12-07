@@ -7,6 +7,7 @@
 use percolator::v16::{
     decode_loss_provenance, effective_loss_provenance, encode_loss_provenance,
     kani_liquidation_residual_charge, kani_loss_provenance_after_pnl,
+    kani_recovery_leg_exit_residual_charge,
     LiquidationResidualChargeV16, LossProvenanceV16,
 };
 
@@ -221,4 +222,38 @@ fn proof_gh292_resolve_flat_iff_locked_and_flat() {
         }
     }
     kani::cover!(out == LiquidationResidualChargeV16::ResolveFlat, "resolve-flat reachable");
+}
+
+/// Council r2 veto (K3'' tag 130 / tag 43): a Recovery-leg exit charges THIS asset's domain only
+/// with a deficit that is this leg's own. A charge always names the closed leg's domain; when the
+/// account is locked (a multi-leg loss history) it requires the record to name exactly that
+/// domain; any other record (another domain, unattributable, none) is reduce-only, or resolved
+/// as liquidation's `ResolveFlat` on the exit that leaves the account flat. Otherwise the
+/// decision equals liquidation's at a full close.
+#[kani::proof]
+fn proof_k3_recovery_exit_charges_only_its_own_recorded_loss() {
+    let locked: bool = kani::any();
+    let rec = any_record();
+    let flat: bool = kani::any();
+    let closed_domain = kani::any::<u8>() as usize;
+    let out = kani_recovery_leg_exit_residual_charge(locked, rec, closed_domain, flat);
+    let liq = kani_liquidation_residual_charge(locked, rec, closed_domain, true, flat);
+    if let LiquidationResidualChargeV16::Charge(c) = out {
+        assert_eq!(c, closed_domain);
+        if locked {
+            assert_eq!(rec, LossProvenanceV16::Domain(closed_domain));
+        }
+    }
+    if locked && rec != LossProvenanceV16::Domain(closed_domain) {
+        assert_eq!(
+            out,
+            if flat { LiquidationResidualChargeV16::ResolveFlat } else { LiquidationResidualChargeV16::ReduceOnly }
+        );
+    }
+    if !(locked && flat && rec == LossProvenanceV16::Domain(closed_domain)) {
+        assert_eq!(out, liq);
+    }
+    kani::cover!(locked && out == LiquidationResidualChargeV16::ReduceOnly, "foreign deficit, reduce-only");
+    kani::cover!(locked && out == LiquidationResidualChargeV16::ResolveFlat, "foreign deficit, flat");
+    kani::cover!(locked && out == LiquidationResidualChargeV16::Charge(closed_domain), "own recorded deficit charged");
 }
