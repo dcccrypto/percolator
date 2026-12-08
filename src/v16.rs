@@ -20166,13 +20166,30 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // order's result, Lean `settleFirewallLoss` :656-677), and only what capital
                 // cannot pay nets against that claim, routed (below) while its losers are in
                 // flight.
-                let cross_claim =
-                    self.kf_cross_asset_claim_domain(&account.as_view(), source_domain)?;
-                let capital_first = if cross_claim.is_some() {
-                    self.pay_kf_loss_from_free_capital_not_atomic(account, source_domain, loss_abs)?
-                } else {
-                    0
-                };
+                // Only when that claim cannot pay at par now (its losers are still in flight and
+                // its realizable support is below the face): a fully backed claim nets first as
+                // upstream does (its backing moves to the loss domain; value-identical, spec
+                // §11.1 D24).
+                let face_now = account.header.pnl.get().max(0) as u128;
+                let capital_first =
+                    match self.kf_cross_asset_claim_domain(&account.as_view(), source_domain)? {
+                        Some(claim_domain)
+                            if self
+                                .kf_receivable_dest(claim_domain, Some(source_domain))?
+                                .is_some()
+                                && self.account_source_realizable_support(
+                                    &account.as_view(),
+                                    face_now,
+                                )? < face_now =>
+                        {
+                            self.pay_kf_loss_from_free_capital_not_atomic(
+                                account,
+                                source_domain,
+                                loss_abs,
+                            )?
+                        }
+                        _ => 0,
+                    };
                 let netted = capital_first
                     .checked_add(
                         self.settle_kf_loss_before_support_not_atomic(
@@ -28684,12 +28701,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if pnl >= 0 {
             return Ok(0);
         }
-        // fix429 r4 (council gainfix429r3 M-new-1, trader TR2/TR5): read before the PnL write
-        // below, which clears the record once the debt is paid.
-        let provenance = effective_loss_provenance(
-            decode_loss_provenance(account.header.loss_provenance.get())?,
-            pnl,
-        );
         // PRODUCTION KERNEL: principal-settlement core (exact paid + conservation).
         let (paid, capital, c_tot, new_pnl) = V16Core::kernel_settle_principal(
             account.header.capital.get(),
@@ -28712,26 +28723,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.header.c_tot = V16PodU128::new(c_tot);
         self.set_account_pnl_after_principal_settlement(account, new_pnl)?;
         Self::record_account_residual_crystallized_loss(account, paid)?;
-        // fix429 r4: principal that pays a debt the #299 provenance attributes to one loss domain
-        // is that domain's money (its winners' claims were credited for the whole loss), exactly
-        // as the same loss paid from capital at settlement is (`reserve_new_capital_backed_loss_
-        // for_source_domain_not_atomic`); it no longer lapses into the junior residual. Live,
-        // before any payout snapshot, with no close ledger tracking this debt, and only when the
-        // domain's bucket can take a booking now (else unchanged: junior residual). The booking
-        // passes the domain's routed receivables first like every loser payment.
-        if let LossProvenanceV16::Domain(loss_domain) = provenance {
-            if decode_market_mode(self.header.mode)? == MarketModeV16::Live
-                && !decode_bool(self.header.payout_snapshot_captured)?
-                && !account
-                    .header
-                    .close_progress
-                    .try_to_runtime()?
-                    .has_pending_residual()
-                && self.loss_domain_accepts_realized_backing(loss_domain)?
-            {
-                self.book_realized_loss_backing_for_domain_not_atomic(loss_domain, paid)?;
-            }
-        }
         // F-02 (ledger half): the debt an open close ledger is tracking just got
         // smaller by `paid`. Credit it before the hlock auto-clear below, so a
         // settlement that finishes the close releases

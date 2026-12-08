@@ -292,24 +292,19 @@ impl World {
                 funding_rate_e9: 0,
             })
             .collect();
-        for step in 0..32 {
-            let result = match self.op(|m, a| {
-                m.permissionless_auto_crank_not_atomic(
-                    &mut a[i],
-                    AutoCrankWorkV16 {
-                        now_slot,
-                        observations: &observations,
-                        resolved_close_fee_rate_per_slot: 0,
-                    },
-                )
-            }) {
-                // fix429: a refresh leaves a K/F gain that cannot yet pay the account's
-                // cross-asset debt at par unsettled while its losers have not paid in; the
-                // planner still sees the leg as stale, so the next refresh step changes
-                // nothing. That is the account's fixpoint until a loser is cranked.
-                Err(V16Error::NonProgress) if step > 0 => return,
-                r => r.unwrap_or_else(|e| panic!("crank of account {i}: {e:?}")),
-            };
+        for _ in 0..32 {
+            let result = self
+                .op(|m, a| {
+                    m.permissionless_auto_crank_not_atomic(
+                        &mut a[i],
+                        AutoCrankWorkV16 {
+                            now_slot,
+                            observations: &observations,
+                            resolved_close_fee_rate_per_slot: 0,
+                        },
+                    )
+                })
+                .unwrap_or_else(|e| panic!("crank of account {i}: {e:?}"));
             if result.selected == AutoCrankPlanV16::NoAction {
                 return;
             }

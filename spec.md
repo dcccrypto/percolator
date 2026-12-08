@@ -1707,7 +1707,7 @@ Implementations and public wrappers MUST test at least:
 
 These are the places where this engine knowingly differs from Toly's spec. The v2.2 launch line
 tracks percolator-lean `08abab6` (decision 8 Dec 2026); §11.1 at the end re-checks every entry
-against it and adds the new departures D10-D23. The entries themselves were written against
+against it and adds the new departures D10-D24. The entries themselves were written against
 `d5d3ee75` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`).
 First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee75`. The `d5d3ee75`
 delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
@@ -1983,12 +1983,14 @@ dependence was a window of that wait) with the following:
   (`source_domain_prospective_support_for_face`, ported verbatim); the backing it draws is booked to
   Y (fork rule, Lean `creditMarketFromLoser`); never spent below par while routed
   (`kernel_kf_routed_spend_allowed`: the whole netted face is routed instead).
-- *Loss against a claim on another asset* (site 1, an account touched between the two moves): free
-  capital pays first (the honest order's form: losses settle before gains in one refresh; Lean's
-  loss never touches another leg's `posPnl`), only what capital cannot pay nets against the claim,
-  routed, and backing the burned face had behind it is routed at once
-  (`route_kf_receivable_surplus_not_atomic`). Applies when the account's whole positive PnL is an
-  unliened claim on one source domain of another asset.
+- *Loss against a claim on another asset* (site 1, an account touched between the two moves), when
+  that claim cannot pay at par now (its losers are in flight and its realizable support is below its
+  face): free capital pays first (the honest order's form: losses settle before gains in one
+  refresh; Lean's loss never touches another leg's `posPnl`), only what capital cannot pay nets
+  against the claim, routed, nothing of the claim is spent below par, and backing the burned face
+  had behind it is routed at once (`route_kf_receivable_surplus_not_atomic`). Applies when the
+  account's whole positive PnL is an unliened claim on one source domain of another asset. A FULLY
+  backed claim nets first as upstream does (D24).
 - *What still nets without a receivable (remaining departures)*: (a) a same-asset debt (the price
   path reversing: the twin's losers net to a gain and never pay in; 9a681a69, #127; gw21; exact) and
   an UNATTRIBUTABLE debt (two or more loss domains: no domain to route to; the netted face's
@@ -2007,8 +2009,11 @@ at any step, a deposit, a touch between the moves, a second winner and partial p
 `posPnl` 1:1 only when the pool covers ALL pending gains (`R_m >= totPnl`), else fronts it from
 insurance within `maxFrontBps` or leaves it pending. Here a claim is registered at face and paid at
 the domain's credit rate (`available / claims`, at most 1) when converted. While losers are in flight
-nothing is spent below par (D16); once none is, the support that exists is spent at the stored rate
-(adf5cb64). Spec-compliant alternative: refuse conversion below rate 1 (pending), with D1's insurance
+nothing is spent below par when a gain cures a cross-asset debt or a cross-asset loss reaches a claim
+(D16; this changes upstream's pinned site-1 spend at the stored rate,
+`tests/v16_kf_loss_domain_attribution.rs` `live_loss_beyond_free_capital...`, restated: 4M of
+half-backed face is no longer burned for 2M of support; the loss domain still receives the whole loss
+once the losers pay); once none is in flight, the support that exists is spent at the stored rate (adf5cb64). Spec-compliant alternative: refuse conversion below rate 1 (pending), with D1's insurance
 front. **NEEDS KHUBAIR** (keep).
 
 **D18. (Round 3's tag-130 wait: REMOVED in round 4.)** Tag 130 settles every leg of the account first
@@ -2044,13 +2049,19 @@ upstream's expiry).
 not recorded (the netting proceeds as in (a): no receivable). It needs five loss domains of other
 assets netting unbacked face of one source domain in one stale cycle.
 
-**D22. Principal paying a debt books to the debt's loss domain.** A deposit (or any principal
-settlement) that pays a debt the #299 provenance attributes to one loss domain books the payment to
-that domain's backing (Live, no payout snapshot, no close ledger, bucket open), as the same loss paid
-from capital at settlement does; before it reached the junior residual R (council gainfix429r3
-M-new-1, trader TR2/TR5; gw26). A deposit made before a loss settles is free capital that loss
-consumes (as in Lean before `RefreshLeg`), so the owner's deposit timing can change the FORM of their
-equity (capital vs claim), never its value or anyone else's.
+**D22. Principal paying a plain debt (upstream rule, unchanged).** A deposit that pays a debt the
+account owes goes to the junior residual R, not to the debt's loss domain (upstream; trader TR5).
+Round 4 does not change it: the council's case (a deposit while the gain WAITED, TR2) is gone with the
+wait (gw26: exact honest result), and changing the generic rule would move upstream's provider and
+Resolved flows. **NEEDS KHUBAIR** (alternative: book principal paying a single-domain debt to that
+domain).
+
+**D24. A fully backed claim nets before capital (upstream rule).** When the claim a cross-asset
+loss reaches is already fully backed (or its losers are done), the loss nets against it first, as
+upstream does: its backing moves to the loss domain and the account keeps the same value as capital
+instead of as an equally backed claim. Only the form of that one account's equity depends on whether
+its claim was registered before the loss settled; every balance's value, every domain's backing
+against its claims, insurance and R are identical in every order (gw2, gw23, prop_r4 `same_value`).
 
 **D23. Layout.** `EngineAssetSlotV16Account` grows by 160 bytes per asset slot (the receivables,
 appended last). The wrapper needs a market migration like `migrate_market_4107` before an engine with

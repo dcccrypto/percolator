@@ -267,11 +267,11 @@ fn v16_burned_gain_backing_stays_out_of_the_provider_exit_opposite_winners() {
     }
 }
 
-/// Live, every position settled after the winner was cranked first. fix429 r3 (council
-/// gainfix429r2 H1'): the auto-crank no longer liquidates the underwater winner while its gain is
-/// pending (its losers have not paid), so the loser's payment is no longer stranded in the domain
-/// under no claim: it backs the winner's 852,131 claim (1 atom short: the claim is the floor of
-/// the face, the payment the loser's rounded loss). The provider exit still refuses everything
+/// Live, every position settled after the winner was cranked first. fix429 (r4: the gain is never
+/// burned; what its losers had not paid yet is routed to the loss domain it cured and their
+/// payment pays it), so the loser's payment is no longer stranded in the domain under no claim:
+/// it backs the winner's 852,131 claim (1 atom short: the claim is the floor of the face, the
+/// payment the loser's rounded loss). The provider exit still refuses everything
 /// past what no claim needs, before it touches a byte; with a provider, its principal less the
 /// one atom of rounding the claim needs is what it can take out.
 #[test]
@@ -313,10 +313,9 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
     }
 }
 
-/// fix429 liveness: two insolvent accounts whose gains are each other's debts (`mutual`). A plain
-/// refresh leaves a gain pending only while its source domain's losers still have stale legs;
-/// once the other account has settled, nothing more can arrive, so the next refresh settles the
-/// gain (no deadlock). Every order of plain refreshes ends with both accounts' legs K/F-current.
+/// fix429 liveness: two insolvent accounts whose gains are each other's debts (`mutual`). Nothing
+/// waits since r4 (round 3 held a gain while its losers were stale; this pinned that the hold
+/// never deadlocked), so every plain refresh settles every leg. Every order of plain refreshes ends with both accounts' legs K/F-current.
 #[test]
 fn v16_fix429_mutual_insolvency_does_not_deadlock_plain_refreshes() {
     for backing in [Backing::None, Backing::Live(300_000)] {

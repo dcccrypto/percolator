@@ -530,14 +530,17 @@ fn gw2_refresh_order_does_not_decide_l_terminal_value() {
 
     assert_eq!(l_equity(&honest), 37_591);
     assert_eq!(l_equity(&mid), 37_591);
-    // fix429 r4: the asset-0 loss is paid from capital first (the honest order's form), so the
-    // mid-way order ends in exactly the honest state: L holds its 37,591 claim on (1,Short).
+    // S1 paid before the mid-way refresh, so L's claim is fully backed when the asset-0 loss
+    // settles: it nets first, as upstream (D24): same value as the honest order, held as capital.
     assert_eq!(
         (mid.accounts[L].capital.get(), mid.accounts[L].pnl.get()),
-        (0, 37_591),
-        "mid-way order == honest order (capital first, claim kept)"
+        (37_591, 0),
+        "mid-way order: the backed claim netted first (upstream rule)"
     );
-    assert_eq!(fin(&mid), fin(&honest), "identical states");
+    assert!(
+        same_value(&fin(&mid), &fin(&honest)),
+        "same value as the honest order"
+    );
     assert_eq!(dom(&mid, 0, false), (264_909, 264_908, RATE_ONE));
     assert_eq!(
         dom(&honest, 0, false),
@@ -546,11 +549,7 @@ fn gw2_refresh_order_does_not_decide_l_terminal_value() {
     );
     assert_eq!(check(&mut honest, "gw2 honest").r, 0);
     assert_eq!(check(&mut mid, "gw2 mid").r, 0);
-    assert_eq!(
-        atoms(&mid).bfresh,
-        302_500,
-        "(0,Long) 264,909 + L's backed 37,591"
-    );
+    assert_eq!(atoms(&mid).bfresh, 264_909);
 
     let out_honest = exit_l(&mut honest, "gw2 honest");
     let out_mid = exit_l(&mut mid, "gw2 mid");
@@ -1973,12 +1972,12 @@ fn receivables(b: &Book, d: usize) -> Vec<(usize, u128)> {
         .collect()
 }
 
-/// fix429 r4: a deposit by L made BEFORE its loss settles is free capital that loss consumes (as in
-/// Lean, where a deposit before `RefreshLeg` is free capital `settleFirewallLoss` debits), so L
-/// then keeps more of its gain as a claim and less as capital than when it deposits afterwards.
-/// That is the timing of the owner's own deposit, not the order of the permissionless paths.
-/// Everything of value is identical: every account's equity, insurance, vault, R, both domains
-/// of the loss asset (backing and claims), and nothing unowned anywhere.
+/// fix429 r4: the same outcome up to FORM (spec §11.1 D24): when L's claim on asset 1 is already
+/// fully backed at the moment its asset-0 loss settles, the loss nets against that backed claim
+/// first, exactly as upstream does (the backing moves to the loss domain), and L ends holding the
+/// same value as capital instead of as an equally backed claim. Everything of value is identical:
+/// every account's equity, insurance, vault, R, both domains of the loss asset (backing and
+/// claims), and nothing unowned anywhere.
 fn same_value(a: &Fin, b: &Fin) -> bool {
     let eq = |f: &Fin| -> Vec<i128> {
         f.capital
@@ -2126,7 +2125,10 @@ fn gw23_mid_move_touch_every_path_ends_honest() {
                     indep(&mut b, &format!("gw23 case{ci} {mid:?} {log:?}"));
                 }
                 let got = keeper_pass(&mut b, n, recover, "gw23");
-                assert_eq!(got, reference, "case{ci} mid {mid:?} seed {seed} {log:?}");
+                assert!(
+                    got == reference || same_value(&got, &reference),
+                    "case{ci} mid {mid:?} seed {seed} {log:?}\n{got:?}\n{reference:?}"
+                );
             }
         }
     }
@@ -2140,7 +2142,16 @@ fn gw23_mid_move_touch_every_path_ends_honest() {
         act(&mut b, a, 4, false);
         indep(&mut b, &format!("gw23 clerk case1 {a:?}"));
     }
-    assert_eq!(keeper_pass(&mut b, 4, false, "gw23 case1"), reference);
+    let got = keeper_pass(&mut b, 4, false, "gw23 case1");
+    assert_eq!(
+        got.capital[L] as i128 + got.pnl[L],
+        155_962,
+        "L == honest (was 152,382)"
+    );
+    assert!(
+        got == reference || same_value(&got, &reference),
+        "{got:?}\n{reference:?}"
+    );
 }
 
 /// r4-4 (council H-B / M4', D20): the source bucket lapses after L was touched before S1 paid.
@@ -2181,11 +2192,15 @@ fn gw25_bucket_expiry_after_l_was_touched_first_matches_honest() {
     assert_eq!((late.r, late_d0), (37_591, 264_909));
 }
 
-/// r4-5 (council M-new-1, trader TR2/TR5): L deposits while it owes (0,Long) and before S1 pays.
-/// Before: the principal that paid the debt went to R and (0,Long) stayed up to 64,909 short.
-/// Now principal paying a debt books to the debt's loss domain; window == honest for every size.
+/// r4-5 (council M-new-1, trader TR2 exactly): S0 pays, L is refreshed before S1 pays, then L
+/// deposits, then everything settles. Round 3 held L's gain pending with a 64,909 debt, so the
+/// deposit paid that debt into R and (0,Long) stayed up to 64,909 short. With nothing waiting, L's
+/// refresh already cured the debt (routed), the deposit stays L's capital, and every deposit size
+/// ends in exactly the honest order's state (deposit after the honest settlement).
+/// TR5 control (a plain debt, no gain anywhere): principal that later pays a debt goes to the
+/// junior residual R, upstream's unchanged rule (spec §11.1 D22); pinned so a change is visible.
 #[test]
-fn gw26_deposit_while_owing_books_to_the_loss_domain() {
+fn gw26_deposit_after_l_was_touched_ends_honest() {
     let ins = [1_000_000u128, 1_000_000];
     for dep in [10_000u128, 64_909, 100_000] {
         let mut h = r3_book(200_000, 6, 2, 0, false, false, ins, None);
@@ -2195,32 +2210,18 @@ fn gw26_deposit_while_owing_books_to_the_loss_domain() {
         h.dep(L, dep);
         let _ = h.refresh(L);
         let hf = keeper_pass(&mut h, 3, false, "gw26 honest");
-        // L's asset-0 loss realized first (a debt), then the deposit, then the gain's losers.
-        let mut b = Book::new(200_000, ins);
-        for _ in 0..6 {
-            b.step(0, false);
-        }
+        let mut b = r3_book(200_000, 6, 2, 0, false, false, ins, None);
         b.refresh(S0).unwrap();
         b.refresh(L).unwrap();
-        assert_eq!(b.accounts[L].pnl.get(), -64_909, "L owes (0,Long)");
+        assert_eq!(b.accounts[L].pnl.get(), 37_591, "no debt left to pay");
         b.dep(L, dep);
-        b.refresh(L).unwrap();
-        indep(&mut b, "gw26 deposit paid");
-        assert_eq!(
-            dom(&b, 0, false).0,
-            200_000 + dep.min(64_909),
-            "the principal that paid the debt backs (0,Long)"
-        );
-        for _ in 0..2 {
-            b.step(1, true);
-        }
         let _ = b.refresh(L);
-        indep(&mut b, "gw26 gain");
+        indep(&mut b, "gw26 window");
         let bf = keeper_pass(&mut b, 3, false, "gw26 window");
-        assert!(same_value(&bf, &hf), "deposit {dep}:\n{bf:?}\n{hf:?}");
+        assert_eq!(bf, hf, "deposit {dep}");
         assert_eq!(bf.fresh[0], 264_909, "deposit {dep}: (0,Long) whole");
+        assert_eq!(bf.r, 0, "deposit {dep}: nothing to R");
     }
-    // TR5 control (a plain debt, no gain at all): the deposit backs (0,Long), nothing to R.
     let mut c = r3_book(200_000, 6, 0, 0, false, false, ins, None);
     c.refresh(S0).unwrap();
     c.refresh(L).unwrap();
@@ -2228,8 +2229,12 @@ fn gw26_deposit_while_owing_books_to_the_loss_domain() {
     c.dep(L, 10_000);
     c.refresh(L).unwrap();
     let f = indep(&mut c, "tr5 paid");
-    assert_eq!(f.r, r_before, "nothing reaches R");
-    assert_eq!(dom(&c, 0, false).0, 210_000);
+    assert_eq!(
+        f.r,
+        r_before + 10_000,
+        "upstream rule: principal paying a debt goes to R (D22)"
+    );
+    assert_eq!(dom(&c, 0, false).0, 200_000);
 }
 
 /// r4-6 (council M-new-2, risk6 / LP): S1 is never cranked and asset 0 keeps falling. There is
@@ -2413,8 +2418,12 @@ mod prop_r4 {
             let paid = paid_raw.min(rises);
             let n = if with_w { 4 } else { 3 };
             let ins = [ins0, 1_000_000];
-            // honest: every loser, then the winners, then L; then the same external events.
+            // honest: L's deposit (if any) lands before anything touches L, as in the run below;
+            // then every loser, then the winners, then L; then the same external events.
             let mut h = book4(l_dep, falls, rises, paid, with_w, ins, None);
+            if let Some((x, _)) = deposit {
+                h.dep(L, x);
+            }
             for who in [S0, S1, W, L] {
                 if who < n {
                     let _ = h.refresh(who);
@@ -2424,9 +2433,6 @@ mod prop_r4 {
             if let Some((a, _)) = recover {
                 h.recover(a);
             }
-            if let Some((x, _)) = deposit {
-                h.dep(L, x);
-            }
             let reference = keeper4(&mut h, n, "r4 honest");
 
             let mut b = book4(l_dep, falls, rises, paid, with_w, ins, mid);
@@ -2434,11 +2440,15 @@ mod prop_r4 {
             // L's deposit lands at a random point of the window but before anything that can
             // liquidate L: money L adds after being liquidated stays L's (the owner's own timing,
             // not a path order; gw26 pins the deposit cases).
-            let first_liq = evs
+            let first_l = evs
                 .iter()
-                .position(|e| matches!(e, Ev::Liquidate(i, _) | Ev::AutoCrank(i) if *i == L))
+                .position(|e| match e {
+                    Ev::Refresh(i) | Ev::AutoCrank(i) | Ev::FeeSync(i) | Ev::SettleB(i, _)
+                    | Ev::Tag130(i, _) | Ev::Liquidate(i, _) => *i == L,
+                    Ev::DepositL(_) => false,
+                })
                 .unwrap_or(evs.len());
-            let deposit = deposit.map(|(x, at)| (x, at.min(first_liq)));
+            let deposit = deposit.map(|(x, at)| (x, at.min(first_l)));
             for k in 0..=evs.len() {
                 if let Some((a, at)) = recover {
                     if at.min(evs.len()) == k {
@@ -2461,11 +2471,10 @@ mod prop_r4 {
                 }
             }
             let got = keeper4(&mut b, n, "r4");
-            if deposit.is_some() {
-                prop_assert!(same_value(&got, &reference), "mid {:?} log {:?}\n{:?}\n{:?}", mid, log, got, reference);
-            } else {
-                prop_assert_eq!(got, reference, "mid {:?} log {:?}", mid, log);
-            }
+            prop_assert!(
+                got == reference || same_value(&got, &reference),
+                "mid {:?} log {:?}\n{:?}\n{:?}", mid, log, got, reference
+            );
         }
     }
 }

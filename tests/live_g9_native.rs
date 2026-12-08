@@ -367,33 +367,6 @@ struct World2 {
     m: Markets,
     t: PortfolioAccountV16Account,
     s2: PortfolioAccountV16Account,
-    cp: PortfolioAccountV16Account,
-}
-
-/// fix429 r3 (percolator#429, spec §11.1 D19). T's asset-0 gain is sourced from (0,Short), whose
-/// loser CP has not been cranked since asset 0 rallied, and T owes a debt realized on asset 1: the
-/// shared pending-gain resolver keeps the gain pending, and liquidation of T waits for its losers
-/// (crediting the gain unbacked would strand CP's payment; Lean writes the shortfall off to the
-/// buffer instead, an order-dependent result). The public crank on T is refused with
-/// `NonProgress` and, as the SVM rolls a failed instruction back, changes nothing; once CP is
-/// cranked (pays into (0,Short)), T's gain is credited at par and the crank liquidates T exactly
-/// as before this change.
-fn crank_t_waits_then_pay_its_losers(
-    h: &mut Header,
-    m: &mut Markets,
-    t: &mut PortfolioAccountV16Account,
-    cp: &mut PortfolioAccountV16Account,
-) {
-    let snapshot = (*h, m.clone(), *t);
-    let r = auto_crank(h, m, t);
-    assert_eq!(
-        r.map(|x| x.selected),
-        Err(V16Error::NonProgress),
-        "liquidation waits for T's losers"
-    );
-    (*h, *m, *t) = snapshot; // the SVM rollback of the refused instruction
-    refresh(h, m, cp, 0).expect("crank T's loser CP");
-    refresh(h, m, t, 0).expect("T's gain is credited");
 }
 
 /// Two assets. Target T: long on asset 0 (leg slot 0) and long on asset 1 (slot 1). A bankrupt
@@ -439,7 +412,7 @@ fn r1_world_with(asset1_drops: usize) -> World2 {
         tick(&mut h, &mut m, &[p0, p1]).unwrap();
     }
     refresh(&mut h, &mut m, &mut t, 0).unwrap();
-    World2 { h, m, t, s2, cp }
+    World2 { h, m, t, s2 }
 }
 
 #[test]
@@ -457,7 +430,6 @@ fn g9_r1_barrier_on_the_first_leg_no_longer_blocks_the_crank_when_another_leg_is
     // Liquidate { asset 0 } and is refused.
     // Liquidate { asset 0 } was refused (LockActive) on 1c96c22f. Since F-LIVE-1 (v22live) the
     // selector prefers the first liquidatable leg NOT behind a barrier: Liquidate { asset 1 }.
-    crank_t_waits_then_pay_its_losers(&mut w.h, &mut w.m, &mut w.t, &mut w.cp);
     let snapshot = (w.h, w.m.clone(), w.t);
     let r = auto_crank(&mut w.h, &mut w.m, &mut w.t);
     eprintln!("R1 auto-crank: {r:?}");
@@ -520,8 +492,6 @@ fn g9_r1_control_without_barrier_the_crank_liquidates() {
         tick(&mut h, &mut m, &[p0, p1]).unwrap();
     }
     refresh(&mut h, &mut m, &mut t, 0).unwrap();
-    assert!(cert(&t).certified_liq_deficit != 0);
-    crank_t_waits_then_pay_its_losers(&mut h, &mut m, &mut t, &mut cp);
     assert!(cert(&t).certified_liq_deficit != 0);
     let before = abs_basis_total(&t);
     let r = auto_crank(&mut h, &mut m, &mut t).expect("crank liquidates");
@@ -626,8 +596,6 @@ fn g9_e7_native_twin_of_the_kani_fixture() {
 fn g9_f_live_1_red_crank_liquidates_a_below_maintenance_account_with_a_liquidatable_leg() {
     let mut w = r1_world();
     assert!(cert(&w.t).certified_liq_deficit != 0, "precondition: below maintenance");
-    crank_t_waits_then_pay_its_losers(&mut w.h, &mut w.m, &mut w.t, &mut w.cp);
-    assert!(cert(&w.t).certified_liq_deficit != 0, "still below maintenance");
     let before = abs_basis_total(&w.t);
     let r = auto_crank(&mut w.h, &mut w.m, &mut w.t);
     assert!(
@@ -858,8 +826,6 @@ fn g9_livefix_r4_bankrupt_account_with_barrier_leg_is_reduced_on_its_unblocked_l
     eprintln!("R4 cert: equity={} mm={} deficit={} capital={} pnl={} lock={}", c0.certified_equity, c0.certified_maintenance_req, c0.certified_liq_deficit, w.t.capital.get(), w.t.pnl.get(), w.t.liquidation_lock);
     assert!(c0.valid && c0.certified_equity < 0, "T must be bankrupt");
     assert_eq!(w.m[0].engine.pending_domain_loss_barrier_long.get(), 1, "barrier still pending");
-    crank_t_waits_then_pay_its_losers(&mut w.h, &mut w.m, &mut w.t, &mut w.cp);
-    assert!(cert(&w.t).certified_equity < 0, "T is still bankrupt");
     let basis0 = leg_basis_for_asset(&w.t, 0);
     let basis1 = leg_basis_for_asset(&w.t, 1);
     let insurance_before = w.h.insurance.get();
