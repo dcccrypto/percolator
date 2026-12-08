@@ -16,8 +16,9 @@
 //! What the losers paid for a burned gain stays in the domain and lapses into the junior pool;
 //! with no claim left short it is retired at the terminal close.
 //!
-//! Open (rule B): the winner's own result still depends on the order (with a 50,000 bucket it is
-//! paid 852,131 when its loser is cranked first and nothing otherwise).
+//! Rule B (the winner's own result depended on the order: with a 50,000 bucket it was paid
+//! 852,131 when its loser was cranked first and nothing otherwise) is closed by fix429: the
+//! winner keeps 852,131 in every order (see `v16_live_provider_exit_after_a_burned_gain_...`).
 //!
 //! Written from the engine source and `tests/kf_world`.
 
@@ -278,10 +279,17 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
         }
         let d = World::loss_domain(0, false);
         let (claims, held) = w.domain(d);
+        // fix429 (council gainfix429 H1): the winner's gain is no longer burned in any crank
+        // order (this file's "open rule B" is closed: the winner keeps 852,131 whichever account
+        // is cranked first). Here the winner is cranked first while underwater, so the auto-crank
+        // liquidates it (a forced settlement): its unsupported face nets 1:1 against its debt
+        // and the rest stays its claim, and the loser's later payment for the netted part sits
+        // in the domain under no claim (spec §11.1 D16). The provider exit below is unchanged.
         assert_eq!(
-            claims, 0,
-            "{backing:?}: the burned gain left no claim on the domain"
+            claims, 852_131,
+            "{backing:?}: the winner keeps its claim on the domain"
         );
+        assert_eq!(w.engine_equity(1), 852_131, "{backing:?}: winner");
         assert!(
             held > principal + 800_000,
             "{backing:?}: the loser's payment sits in the domain: {held}"
@@ -298,7 +306,8 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
         if principal != 0 {
             w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, principal))
                 .expect("a provider takes out what it put in");
-            assert_eq!(w.domain(d), (0, held - principal));
+            assert_eq!(w.domain(d), (852_131, held - principal));
         }
     }
 }
+

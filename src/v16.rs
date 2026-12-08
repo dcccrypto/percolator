@@ -2610,23 +2610,30 @@ impl V16Core {
     /// much of a new gain's face is kept and what the account's PnL becomes, once
     /// the support the gain could draw has been applied to the old loss
     /// (`support_consumed <= old_loss`, `remaining_loss = old_loss -
-    /// support_consumed`). The face burned is `burn_candidate`, or, when
-    /// `burn_all` (a Live gain without a source domain) or any loss still
-    /// remains, the support-matched face plus the part of the REST of the face
-    /// above `remaining_loss` (fork rule: the unsupported part that nets against
-    /// the loss is the counterparty's loss realized against a debt already owed
-    /// and needs no source backing; upstream burns the whole face here). A burn
-    /// above the new face is an error. The PnL becomes the kept face less the
-    /// remaining loss. Pure scalar; `apply_signed_kf_delta_to_pnl` calls exactly
-    /// this for the arithmetic.
+    /// support_consumed`). The PnL becomes the kept face less the remaining loss.
+    /// Pure scalar; `apply_signed_kf_delta_to_pnl` calls exactly this for the
+    /// arithmetic. A burn above the new face is an error.
     ///
-    /// A1-38 (gain-wipe fix): before, the remaining-loss branch burned only
-    /// `new_face_support - old_loss`, i.e. it kept the support-matched face as
-    /// well as spending its support on the loss. Unreachable while a first
-    /// claim was always valued at 0 support, that double count credited
-    /// `support_consumed` twice once support is real (0 < support < old_loss).
-    /// With `burn_candidate == 0` (every case the old code could reach with
-    /// zero support) the result is unchanged.
+    /// * Source-attributed gain (`!burn_all`): only the support-matched face
+    ///   (`burn_candidate`, the face the consumed support stands for) is burned.
+    ///   The unsupported face is KEPT: it nets 1:1 against the remaining loss
+    ///   (fork rule 9a681a69: the counterparty's loss realized against a debt
+    ///   already owed; spec §11.1 D16) and any face above that loss stays the
+    ///   account's claim on its source domain, pending until the domain's losers
+    ///   pay in (Lean 08abab6 `realizeWinnerPnl`, Program.lean:604-608: "leave
+    ///   posPnl pending until losers settle into R_m"; nothing is burned).
+    /// * `burn_all` (a Live gain without a source domain, which cannot be held as
+    ///   a sourceless claim in Live): the support-matched face plus the part of the
+    ///   rest above `remaining_loss` is burned (unchanged).
+    ///
+    /// History. Upstream burns the whole face while any loss remains (and, since
+    /// adf5cb64, values the support with `source_domain_prospective_support_for_face`).
+    /// 9a681a69 (fork) burned only `face - old_loss`; with real support (0 < support <
+    /// old_loss) that kept the support-matched face as well as spending its support
+    /// (a double count, reachable on the base: gw6 failed there, L credited 99,999
+    /// against a cap of 837). A1-38 (#429 r1) removed the double count but burned the
+    /// unsupported face above the remaining loss (the refresh-order gain wipe, council
+    /// gainfix429 H1); fix429 keeps it.
     #[inline(always)]
     pub(crate) fn kernel_gain_against_loss_after_support(
         new_face_support: u128,
@@ -2635,11 +2642,11 @@ impl V16Core {
         old_loss: u128,
         remaining_loss: u128,
     ) -> V16Result<(u128, i128)> {
-        // `old_loss` is kept in the signature (callers and proofs pass it); the burn only
-        // needs `remaining_loss = old_loss - support_consumed`.
-        let _ = old_loss;
+        if remaining_loss > old_loss {
+            return Err(V16Error::ArithmeticOverflow);
+        }
         let mut junior_face_burned = burn_candidate;
-        if burn_all || remaining_loss != 0 {
+        if burn_all {
             let support_matched_face = burn_candidate.min(new_face_support);
             let unsupported_face = new_face_support - support_matched_face;
             junior_face_burned = support_matched_face
@@ -2660,6 +2667,43 @@ impl V16Core {
             .checked_sub(remaining_i128)
             .ok_or(V16Error::ArithmeticOverflow)?;
         Ok((junior_face_burned, new_pnl))
+    }
+
+    /// PRODUCTION KERNEL (fix429, refresh-order gain wipe): whether a plain refresh must leave
+    /// a K/F gain of `face` UNSETTLED in its leg because it cannot yet pay the account's debt
+    /// at par. `debt_cross_asset`: the debt was realized in a single loss domain of ANOTHER asset
+    /// than the gain's source domain (#299 provenance). Only then do the gain's losers still owe
+    /// their payment into the source domain; a debt realized on the same asset's opposite side
+    /// is the same price path reversing (the twin's losers net to a gain and never pay in, so
+    /// the 1:1 netting is exact and waiting would freeze the account, 9a681a69 / issue #127), and
+    /// an unattributable debt keeps the existing netting. `losers_in_flight`: the source
+    /// domain's loser side still has stale legs (K/F not yet settled), i.e. a payment into the
+    /// domain can still arrive; with none left, waiting cannot change the outcome and would only
+    /// freeze the account (two insolvent accounts whose gains are each other's debts), so the
+    /// gain settles now. `debt` is the account's outstanding loss (0: no debt, never wait),
+    /// `support` the
+    /// fresh counterparty backing the gain can draw now
+    /// (`source_domain_prospective_support_for_face`), `rate_num` and `claims_num` the source
+    /// domain's stored credit rate and registered claims. The gain waits iff it would pay the
+    /// debt with less than `min(face, debt)` of real backing, or at a rate below par while the
+    /// domain carries claims (its losers have not all paid in: spending the gain at that
+    /// transient rate burns face worth more once they have). This is Lean 08abab6
+    /// `realizeWinnerPnl` (Program.lean:592-608): a gain the pool cannot cover stays pending
+    /// until the losers settle into R_m. Pure scalar; Kani target.
+    #[inline(always)]
+    pub(crate) fn kernel_kf_gain_waits_for_backing(
+        debt_cross_asset: bool,
+        losers_in_flight: bool,
+        face: u128,
+        debt: u128,
+        support: u128,
+        rate_num: u128,
+        claims_num: u128,
+    ) -> bool {
+        if !debt_cross_asset || !losers_in_flight || face == 0 || debt == 0 {
+            return false;
+        }
+        support < face.min(debt) || (claims_num != 0 && rate_num < CREDIT_RATE_SCALE)
     }
 
     /// PRODUCTION KERNEL (K/F settlement, a newly realized loss backed by
@@ -5459,30 +5503,6 @@ impl V16Core {
             .min(Self::available_backing_num_for_source_credit_state(state)? / BOUND_SCALE))
     }
 
-    /// A1-38 gain-wipe fix (Lean 08abab6 `realizeWinnerPnl`, Program.lean:585-590): the support
-    /// a NEW K/F gain of `claim_num` has in its source domain when it arrives at an account that
-    /// still owes a loss. It is valued exactly as a registered claim of the same size would be
-    /// (stored rate, capped by the domain's available backing), including when it is the
-    /// domain's FIRST claim. `source_credit_state_realizable_support_for_claim_num` returns 0
-    /// for a domain with no registered claim, which valued such a gain at zero even when its
-    /// losers had already paid in, so the netting burned it (gain wipe). With
-    /// `positive_claim_bound_num != 0` this is exactly that function. Pure; Kani target.
-    pub(crate) fn source_credit_state_new_gain_support_for_claim_num(
-        state: SourceCreditStateV16,
-        claim_num: u128,
-    ) -> V16Result<u128> {
-        if claim_num == 0 {
-            return Ok(0);
-        }
-        if state.positive_claim_bound_num != 0 {
-            return Self::source_credit_state_realizable_support_for_claim_num(state, claim_num);
-        }
-        let credited_num =
-            Self::mul_div_floor_u128_or_wide(claim_num, state.credit_rate_num, CREDIT_RATE_SCALE)?;
-        Ok((credited_num / BOUND_SCALE)
-            .min(Self::available_backing_num_for_source_credit_state(state)? / BOUND_SCALE))
-    }
-
     /// Haircut-order fix B (docs/fixes/haircut-order-B.md): the support a claim of `claim_num`
     /// reaches once the losers whose K/F loss is still IN FLIGHT have settled and paid.
     /// `pending_num` is the domain's `kf_pending_credit` (claims credited to winners minus loss
@@ -5613,19 +5633,6 @@ impl V16Core {
             CREDIT_RATE_SCALE,
             core::cmp::max(state.credit_rate_num, rate),
         ))
-    }
-
-    // A1-38: its only production caller (the K/F gain netting) now uses
-    // `source_credit_state_new_gain_support_for_claim_num`; kept for the Kani proofs.
-    #[cfg_attr(not(kani), allow(dead_code))]
-    fn source_credit_state_realizable_support_for_face(
-        state: SourceCreditStateV16,
-        face_claim: u128,
-    ) -> V16Result<u128> {
-        Self::source_credit_state_realizable_support_for_claim_num(
-            state,
-            Self::bound_num_from_amount(face_claim)?,
-        )
     }
 
     fn target_effective_lag_loss_penalty(
@@ -6304,7 +6311,12 @@ pub fn kani_source_credit_state_realizable_support_for_face(
     state: SourceCreditStateV16,
     face_claim: u128,
 ) -> V16Result<u128> {
-    V16Core::source_credit_state_realizable_support_for_face(state, face_claim)
+    // The production `_for_face` wrapper was removed with the prospective-support
+    // rework (issue #172, upstream adf5cb64); the proofs still exercise this composition directly.
+    V16Core::source_credit_state_realizable_support_for_claim_num(
+        state,
+        V16Core::bound_num_from_amount(face_claim)?,
+    )
 }
 
 /// Haircut-order fix B: the liquidation-only in-flight support kernel.
@@ -15365,9 +15377,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.burn_account_source_claim_bound_num(account, fallback_burn_num, None)
     }
 
-    /// A1-38: `V16Core::source_credit_state_new_gain_support_for_claim_num` for a domain (the
-    /// support a new gain arriving at an account that owes a loss has, first claim included).
-    fn source_domain_new_gain_support_for_face(
+    /// Support a gain that is about to become a claim in `domain` could realize: the incoming
+    /// face at the domain's current credit rate, capped by available backing. Unlike
+    /// `source_domain_realizable_support_for_face`, this does not require the domain to already
+    /// carry registered claims. A gain arriving at an account with an outstanding loss is such
+    /// a prospective claim; treating it as unsupported whenever the domain had no other claims
+    /// burned backed gains in full and ratcheted the loss (issue #172, site 2).
+    ///
+    /// fix429: ported verbatim from upstream adf5cb64 (aeyakovenko/percolator, issue #172); it
+    /// replaces this fork's own A1-38 helper (`source_credit_state_new_gain_support_for_claim_num`).
+    fn source_domain_prospective_support_for_face(
         &self,
         domain: usize,
         face_claim: u128,
@@ -15376,10 +15395,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(0);
         }
         self.validate_source_domain_ledger_current(domain)?;
-        V16Core::source_credit_state_new_gain_support_for_claim_num(
-            self.source_credit_for_domain(domain)?,
+        let state = self.source_credit_for_domain(domain)?;
+        // Only fresh, unexpired counterparty backing may cure a loss here. Consuming it records
+        // the matching provider receivable; insurance-backed credit is not drawn by this path.
+        let bucket = self.backing_bucket_for_domain(domain)?;
+        if bucket.status != BackingBucketStatusV16::Fresh
+            || bucket.expiry_slot <= self.header.current_slot.get()
+        {
+            return Ok(0);
+        }
+        let fresh_num = bucket
+            .fresh_unliened_backing_num
+            .min(V16Core::available_backing_num_for_source_credit_state(state)?);
+        // Credit on the incoming face at the domain's rate, bounded by the fresh backing it
+        // consumes one atom per atom of credit.
+        let face_limited = V16Core::mul_div_floor_u128_or_wide(
             V16Core::bound_num_from_amount(face_claim)?,
-        )
+            state.credit_rate_num,
+            CREDIT_RATE_SCALE,
+        )? / BOUND_SCALE;
+        Ok(face_limited.min(fresh_num / BOUND_SCALE))
     }
 
     fn account_source_realizable_support(
@@ -18602,7 +18637,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // paid in was burned against the debt and their payment stranded in the domain).
         let (effective_available, source_support_domain) = if let Some(domain) = source_domain {
             (
-                self.source_domain_new_gain_support_for_face(domain, new_face_support)?,
+                self.source_domain_prospective_support_for_face(domain, new_face_support)?,
                 Some(domain),
             )
         } else if decode_market_mode(self.header.mode)? == MarketModeV16::Live {
@@ -19516,12 +19551,79 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         ))
     }
 
+    /// fix429: `V16Core::kernel_kf_gain_waits_for_backing` for a K/F gain of `face` on `leg`,
+    /// sourced from `source_domain`, arriving at `account`. Only in Live, on an Active asset whose
+    /// leg side is in its current epoch and Normal (a reset, DrainOnly, Recovery or Resolved
+    /// settlement always settles), never for an account with a close residual pending, and only
+    /// for a debt the #299 provenance attributes to one loss domain of another asset, while the
+    /// source domain's loser side still has stale legs. Read-only.
+    fn kf_gain_waits_for_backing(
+        &self,
+        account: &PortfolioV16ViewMut<'_>,
+        source_domain: usize,
+        face: u128,
+        asset: AssetStateV16,
+        leg: PortfolioLegV16,
+    ) -> V16Result<bool> {
+        let pnl = account.header.pnl.get();
+        if pnl >= 0
+            || decode_market_mode(self.header.mode)? != MarketModeV16::Live
+            || asset.lifecycle != AssetLifecycleV16::Active
+        {
+            return Ok(false);
+        }
+        let (side_epoch, side_mode) = match leg.side {
+            SideV16::Long => (asset.epoch_long, asset.mode_long),
+            SideV16::Short => (asset.epoch_short, asset.mode_short),
+        };
+        if leg.epoch_snap != side_epoch
+            || side_mode != SideModeV16::Normal
+            || account
+                .header
+                .close_progress
+                .try_to_runtime()?
+                .has_pending_residual()
+        {
+            return Ok(false);
+        }
+        let debt_cross_asset = match effective_loss_provenance(
+            decode_loss_provenance(account.header.loss_provenance.get())?,
+            pnl,
+        ) {
+            LossProvenanceV16::Domain(loss_domain) => {
+                self.domain_asset_side(loss_domain)?.0 != self.domain_asset_side(source_domain)?.0
+            }
+            LossProvenanceV16::None | LossProvenanceV16::Unattributable => false,
+        };
+        if !debt_cross_asset {
+            return Ok(false);
+        }
+        let (source_asset, loser_side) = self.domain_asset_side(source_domain)?;
+        let source_asset_state = self.asset_state(source_asset)?;
+        let losers_in_flight = match loser_side {
+            SideV16::Long => source_asset_state.stale_account_count_long,
+            SideV16::Short => source_asset_state.stale_account_count_short,
+        } != 0;
+        let state = self.source_credit_for_domain(source_domain)?;
+        let support = self.source_domain_prospective_support_for_face(source_domain, face)?;
+        Ok(V16Core::kernel_kf_gain_waits_for_backing(
+            debt_cross_asset,
+            losers_in_flight,
+            face,
+            pnl.unsigned_abs(),
+            support,
+            state.credit_rate_num,
+            state.positive_claim_bound_num,
+        ))
+    }
+
     fn apply_account_kf_settlement_entry(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
         entry: u64,
         prepared: AccountKfSettlementPreparedV16,
         s10_budget: &mut u8,
+        defer_unbacked_kf_gain: bool,
     ) -> V16Result<()> {
         let (phase, source_domain, leg_slot) = decode_account_kf_settlement_plan_key(entry)?;
         let mut leg = account.header.legs[leg_slot].try_to_runtime()?;
@@ -19542,6 +19644,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             || source_domain != self.insurance_domain_index(asset_index, actual_source_side)?
         {
             return Err(V16Error::InvalidLeg);
+        }
+        // fix429 (council gainfix429 H1; Lean 08abab6 `realizeWinnerPnl`, Program.lean:592-608):
+        // a plain refresh leaves a K/F gain that cannot yet pay the account's debt at par UNSETTLED.
+        // Nothing of the leg is touched (K/F and rent snapshots, cohort, drift), exactly as if this
+        // refresh had not reached it, so the gain stays pending in the leg and the next refresh
+        // after the source domain's losers have paid credits it in full. Before, the gain was
+        // netted 1:1 against the debt (or spent at a transient rate below par) with no backing
+        // moved, the excess face was burned, and the losers' later payment sat unowned in the
+        // source domain until it lapsed into R: the result depended on the refresh order.
+        if defer_unbacked_kf_gain
+            && prepared.net > 0
+            && self.kf_gain_waits_for_backing(account, source_domain, prepared.net.unsigned_abs(), asset, leg)?
+        {
+            return Ok(());
         }
         if prepared.net != 0 {
             if prepared.net > 0 {
@@ -19828,6 +19944,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         normalize_exhausted_sides: bool,
         s10_budget: &mut u8,
+        defer_unbacked_kf_gain: bool,
     ) -> V16Result<()> {
         // The composing refresh/crank paths validate bitmap-to-leg consistency. Flat
         // accounts have no K/F work, and skipping a second full leg scan preserves
@@ -19849,7 +19966,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
             let (entry, prepared) =
                 self.prepare_account_kf_settlement_entry(account, slot, normalize_exhausted_sides)?;
-            return self.apply_account_kf_settlement_entry(account, entry, prepared, s10_budget);
+            return self.apply_account_kf_settlement_entry(account, entry, prepared, s10_budget, defer_unbacked_kf_gain);
         }
         let mut plan = [None; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut prepared_by_slot =
@@ -19876,7 +19993,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if leg_slot >= V16_MAX_PORTFOLIO_ASSETS_N {
                 return Err(V16Error::InvalidLeg);
             }
-            self.apply_account_kf_settlement_entry(account, entry, prepared_by_slot[leg_slot], s10_budget)?;
+            self.apply_account_kf_settlement_entry(account, entry, prepared_by_slot[leg_slot], s10_budget, defer_unbacked_kf_gain)?;
             index += 1;
         }
         Ok(())
@@ -19983,13 +20100,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         s10_budget: &mut u8,
     ) -> V16Result<HealthCertV16> {
-        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, s10_budget)? {
+        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, s10_budget, true)? {
             AccountRefreshCertOutcomeV16::Certified(cert) => Ok(cert),
             AccountRefreshCertOutcomeV16::BChunk(_) => Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => Err(V16Error::Stale),
         }
     }
 
+    /// `defer_unbacked_kf_gain` (fix429): true only for the plain refresh entries
+    /// (`full_account_refresh_*`, the refresh crank). Then a K/F gain leg that cannot yet pay
+    /// the account's debt at par is left unsettled (`kf_gain_waits_for_backing`); every other
+    /// caller (liquidation, position actions, Recovery, ADL wind-down) settles every leg.
     fn refresh_account_and_certify_not_atomic(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
@@ -19997,6 +20118,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         b_loss_atom_budget: u128,
         allow_b_chunk: bool,
         s10_budget: &mut u8,
+        defer_unbacked_kf_gain: bool,
     ) -> V16Result<AccountRefreshCertOutcomeV16> {
         self.validate_account_scalar_preflight(&account.as_view())?;
         let source_claim_sum_num = if account.header.source_domains[0].is_sparse_tail_default() {
@@ -20030,7 +20152,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(account.header.b_stale_state)? && !allow_b_chunk {
             return Err(V16Error::BStale);
         }
-        self.settle_account_kf_effects_not_atomic(account, true, s10_budget)?;
+        self.settle_account_kf_effects_not_atomic(account, true, s10_budget, defer_unbacked_kf_gain)?;
         let config = self.header.config.try_to_runtime_shape()?;
         let mut initial_req = 0u128;
         let mut maintenance_req = 0u128;
@@ -20522,7 +20644,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         b_loss_atom_budget: u128,
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
         account.validate_with_market(&self.as_view())?;
-        self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
+        self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8, false)?;
         self.settle_account_side_effects_after_kf_not_atomic(account, b_loss_atom_budget)
     }
 
@@ -22426,6 +22548,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     PUBLIC_B_CHUNK_ATOMS,
                     true,
                     &mut s10_budget,
+                    true,
                 )? {
                     AccountRefreshCertOutcomeV16::Certified(_) => {}
                     AccountRefreshCertOutcomeV16::BChunk(out) => {
@@ -22464,7 +22587,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // pending K/F first (as settle_account_side_effects_not_atomic does) so a B share
                 // lands on the gain it offsets instead of arriving as a debt the gain must cure
                 // (upstream #172, 137662a9). No S10 budget: only the refresh crank grants one.
-                self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
+                self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8, false)?;
                 let out =
                     self.settle_account_b_chunk(account, asset_index, PUBLIC_B_CHUNK_ATOMS)?;
                 return Ok(PermissionlessProgressOutcomeV16::AccountBChunk(out));
@@ -22562,6 +22685,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             PUBLIC_B_CHUNK_ATOMS,
             true,
             &mut 0u8,
+            false,
         )? {
             AccountRefreshCertOutcomeV16::Certified(_) => {
                 PermissionlessProgressOutcomeV16::AccountCurrent
@@ -25766,6 +25890,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             PUBLIC_B_CHUNK_ATOMS,
             false,
             &mut 0u8,
+            false,
         )? {
             AccountRefreshCertOutcomeV16::Certified(_) => {}
             AccountRefreshCertOutcomeV16::BChunk(_) => return Err(V16Error::BStale),
@@ -25808,6 +25933,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     PUBLIC_B_CHUNK_ATOMS,
                     false,
                     &mut 0u8,
+                    false,
                 )?,
                 AccountRefreshCertOutcomeV16::Certified(_)
             );
@@ -26298,6 +26424,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             PUBLIC_B_CHUNK_ATOMS,
             false,
             &mut 0u8,
+            false,
         )? {
             AccountRefreshCertOutcomeV16::Certified(_) => {}
             AccountRefreshCertOutcomeV16::BChunk(_) => return Err(V16Error::BStale),
@@ -26366,7 +26493,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return account.header.health_cert.try_to_runtime();
         }
-        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, &mut 0u8)? {
+        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, &mut 0u8, false)? {
             AccountRefreshCertOutcomeV16::Certified(cert) => Ok(cert),
             AccountRefreshCertOutcomeV16::BChunk(_) => Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => Err(V16Error::Stale),
@@ -29359,7 +29486,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     // `settle_account_side_effects_not_atomic` without its opening validation:
                     // this call validated the account against the market on entry and has
                     // written nothing since.
-                    self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
+                    self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8, false)?;
                     if let PermissionlessProgressOutcomeV16::AccountBChunk(_) = self
                         .settle_account_side_effects_after_kf_not_atomic(
                             account,
@@ -30425,6 +30552,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 entry,
                 prepared_by_slot[leg_slot],
                 &mut 0u8,
+                false,
             )?;
             if self.place_stranded_loser_backing_after_leg_resolved_not_atomic(
                 &account.as_view(),
@@ -31979,7 +32107,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             let (entry, prepared) =
                 self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
             kf_net_settled = prepared.net;
-            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8)?;
+            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8, false)?;
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
