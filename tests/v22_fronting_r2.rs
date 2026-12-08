@@ -697,8 +697,7 @@ fn pr419_resolve_with_solvent_loser_open_does_not_lose_front() {
     let s_b = snap(&view(&mut w));
     assert_eq!(s_b.fronted, 0, "B's payment repaid the front");
     assert_eq!(
-        s_b.insurance,
-        i0,
+        s_b.insurance, i0,
         "insurance made whole by the post-resolve loser payment"
     );
     let pot_after = s_b.vault - s_b.c_tot - s_b.insurance;
@@ -734,14 +733,22 @@ fn pr419_payout_snapshot_implies_no_front_any_order() {
         for which in order {
             let _ = close_until_done(&mut w, which);
             if w.header.payout_snapshot_captured != 0 {
-                assert_eq!(snap(&view(&mut w)).fronted, 0, "order {order:?}: snapshot => F == 0");
+                assert_eq!(
+                    snap(&view(&mut w)).fronted,
+                    0,
+                    "order {order:?}: snapshot => F == 0"
+                );
             }
         }
         close_all(&mut w, order);
         let s = snap(&view(&mut w));
         assert!(is_terminal(&w), "order {order:?}");
         assert_eq!(s.fronted, 0, "order {order:?}");
-        assert!(s.insurance >= i0, "order {order:?}: solvent loser repaid: {} < {i0}", s.insurance);
+        assert!(
+            s.insurance >= i0,
+            "order {order:?}: solvent loser repaid: {} < {i0}",
+            s.insurance
+        );
         assert_conserved(&view(&mut w));
     }
 }

@@ -72,7 +72,10 @@ fn draw_within_room_at(b: u16) {
     // (e.g. a G9 loan alone exceeds it); then room = 0 and no front can happen.
     let (f2, g, i2) = (f2 as u64, g as u64, i2 as u64);
     if x > 0 {
-        assert!((f2 + g) * BPS_DEN as u64 <= (i2 + f2 + g) * b as u64, "origination cap");
+        assert!(
+            (f2 + g) * BPS_DEN as u64 <= (i2 + f2 + g) * b as u64,
+            "origination cap"
+        );
     }
     kani::cover!(x > 0, "a non-trivial front is reachable");
 }
@@ -150,7 +153,11 @@ fn proof_v22_front_repay_senior_exact_and_mutex() {
     let (repay, rest) = kani_v22_fronted_repay_split(paid, f);
     assert_eq!(repay + rest, paid);
     assert!(repay <= f);
-    assert_eq!((i + repay) + (f - repay), i + f, "I + F conserved by a repay");
+    assert_eq!(
+        (i + repay) + (f - repay),
+        i + f,
+        "I + F conserved by a repay"
+    );
     assert!(f - repay == 0 || rest == 0, "PotMutex (flow form)");
     kani::cover!(repay > 0 && rest > 0, "a payment both repays and books");
 }
@@ -173,12 +180,22 @@ fn proof_v22_front_then_repay_never_mints_insurance() {
     assert_eq!(repay, paid.min(f + x), "senior repay is exact");
     assert_eq!(rest, paid - repay);
     let i_end = i - x + repay;
-    assert!(i_end <= i + f, "insurance never exceeds its NAV through front/repay");
-    assert_eq!(i_end + (f + x - repay), i + f, "I + F conserved over the two steps");
+    assert!(
+        i_end <= i + f,
+        "insurance never exceeds its NAV through front/repay"
+    );
+    assert_eq!(
+        i_end + (f + x - repay),
+        i + f,
+        "I + F conserved over the two steps"
+    );
     if paid >= f + x {
         assert_eq!(i_end, i + f, "a full loser payment makes insurance whole");
     }
-    kani::cover!(x > 0 && repay > 0 && rest > 0, "front, repay and booking all non-trivial");
+    kani::cover!(
+        x > 0 && repay > 0 && rest > 0,
+        "front, repay and booking all non-trivial"
+    );
 }
 
 fn small() -> u128 {
@@ -201,7 +218,10 @@ fn proof_v22_front_draw_within_room_symbolic_bps() {
     let (i2, f2) = (i - x, f + x);
     assert_eq!(i2 + f2 + g, i + f + g, "NAV unchanged by a front");
     if x > 0 {
-        assert!((f2 + g) * BPS_DEN <= (i2 + f2 + g) * b as u128, "origination cap");
+        assert!(
+            (f2 + g) * BPS_DEN <= (i2 + f2 + g) * b as u128,
+            "origination cap"
+        );
     }
     kani::cover!(x > 0 && b < 10_000, "a non-trivial front below a 100% cap");
 }
@@ -232,8 +252,10 @@ fn repay_stateful(pay_into: usize) {
     header.insurance = V16PodU128::new(i);
     markets[0].engine.insurance_domain_budget_long = V16PodU128::new(i + f);
     markets[0].engine.insurance_domain_spent_long = V16PodU128::new(f);
-    markets[0].engine.insurance_reservation_short.consumed_insurance_num =
-        V16PodU128::new(f * BOUND_SCALE);
+    markets[0]
+        .engine
+        .insurance_reservation_short
+        .consumed_insurance_num = V16PodU128::new(f * BOUND_SCALE);
     let mut m = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     m.refresh_header_aggregate_totals_for_test().unwrap();
     let rest = m.kani_v22_repay_fronted_insurance_from_loss(pay_into, paid);
@@ -241,13 +263,29 @@ fn repay_stateful(pay_into: usize) {
     let rest = rest.unwrap();
     let r = paid.min(f);
     assert_eq!(rest, paid - r, "only the rest is left to book as backing");
-    assert_eq!(m.fronted_insurance_atoms(1).unwrap(), f - r, "front falls by the repay");
-    assert_eq!(m.header.insurance.get(), i + r, "insurance rises by the repay");
-    assert_eq!(m.header.insurance.get() + m.fronted_insurance_atoms(1).unwrap(), i + f, "I + F");
+    assert_eq!(
+        m.fronted_insurance_atoms(1).unwrap(),
+        f - r,
+        "front falls by the repay"
+    );
+    assert_eq!(
+        m.header.insurance.get(),
+        i + r,
+        "insurance rises by the repay"
+    );
+    assert_eq!(
+        m.header.insurance.get() + m.fronted_insurance_atoms(1).unwrap(),
+        i + f,
+        "I + F"
+    );
     assert_eq!(m.header.vault.get(), i + paid, "no token moves");
     let budget = m.markets[0].engine.insurance_domain_budget_long.get();
     let spent = m.markets[0].engine.insurance_domain_spent_long.get();
-    assert_eq!(budget - spent, i + r, "the lending domain regains exactly the repay");
+    assert_eq!(
+        budget - spent,
+        i + r,
+        "the lending domain regains exactly the repay"
+    );
     kani::cover!(r > 0 && rest > 0, "repays and books");
     kani::cover!(f > 0 && r == f, "front fully repaid");
 }

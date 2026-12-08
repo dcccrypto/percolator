@@ -349,14 +349,17 @@ fn idle(w: &mut World, slots: u64) {
     refresh(&mut m, &mut w.a);
 }
 
-
 /// A saturated one-slot move (150 bps against a 200 bps/slot cap) no longer pauses fronting: the
 /// winner is fronted at once (round 2 refused for 150 slots).
 #[test]
 fn r3_saturated_move_does_not_pause_fronting() {
     let mut w = world_saturated(5_000_000);
     let r = convert(&mut w, policy(10_000));
-    assert_eq!(r, Ok(GAIN), "no cooldown after a saturated move (Toly 06b4f17)");
+    assert_eq!(
+        r,
+        Ok(GAIN),
+        "no cooldown after a saturated move (Toly 06b4f17)"
+    );
     assert_eq!(snap(&view(&mut w)).fronted, GAIN);
     assert_conserved(&view(&mut w));
 }
@@ -379,7 +382,11 @@ fn r3_mid_ramp_still_refuses() {
 fn r4_resolve_keeps_front_while_loser_open() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
     assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
-    assert_eq!(snap(&view(&mut w)).fronted, GAIN, "fixture: a front is outstanding");
+    assert_eq!(
+        snap(&view(&mut w)).fronted,
+        GAIN,
+        "fixture: a front is outstanding"
+    );
     let ins_before = w.header.insurance.get();
     {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
@@ -387,7 +394,10 @@ fn r4_resolve_keeps_front_while_loser_open() {
         m.resolve_market_not_atomic(slot).expect("resolve");
     }
     let s = snap(&view(&mut w));
-    assert_eq!(s.fronted, GAIN, "front kept at resolve: B can still repay it");
+    assert_eq!(
+        s.fronted, GAIN,
+        "front kept at resolve: B can still repay it"
+    );
     assert_eq!(s.insurance, ins_before, "resolve moves no cash");
     assert_conserved(&view(&mut w));
 }
@@ -413,17 +423,31 @@ fn r4_post_resolve_loser_repays_and_snapshot_implies_no_front_property() {
                 let slot = m.header.current_slot.get() + 1;
                 m.resolve_market_not_atomic(slot).expect("resolve");
             }
-            assert_eq!(snap(&view(&mut w)).fronted, f_mid, "bps {bps} pay_first {pay_loser_first}: resolve keeps F");
+            assert_eq!(
+                snap(&view(&mut w)).fronted,
+                f_mid,
+                "bps {bps} pay_first {pay_loser_first}: resolve keeps F"
+            );
             // Settle the loser after resolve: it repays the outstanding front first.
             for _ in 0..40 {
                 let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
-                match m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0) {
+                match m
+                    .close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0)
+                {
                     Ok(percolator::ResolvedCloseOutcomeV16::Closed { .. }) | Err(_) => break,
                     Ok(_) => {}
                 }
             }
-            assert_eq!(w.header.insurance.get(), ins_mid + f_mid, "bps {bps}: repaid after resolve");
-            assert_eq!(w.header.insurance.get(), i0, "bps {bps}: insurance whole (solvent loser)");
+            assert_eq!(
+                w.header.insurance.get(),
+                ins_mid + f_mid,
+                "bps {bps}: repaid after resolve"
+            );
+            assert_eq!(
+                w.header.insurance.get(),
+                i0,
+                "bps {bps}: insurance whole (solvent loser)"
+            );
             assert_eq!(snap(&view(&mut w)).fronted, 0);
             if w.header.payout_snapshot_captured != 0 {
                 assert_eq!(snap(&view(&mut w)).fronted, 0, "snapshot => F == 0");

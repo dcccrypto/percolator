@@ -84,7 +84,10 @@ impl World {
     /// Runs `f` on a copy and commits only on Ok (SVM rollback of a failed instruction).
     fn try_op<R>(
         &mut self,
-        f: impl FnOnce(&mut MarketGroupV16ViewMut<'_, u64>, &mut Vec<PortfolioAccountV16Account>) -> Result<R, V16Error>,
+        f: impl FnOnce(
+            &mut MarketGroupV16ViewMut<'_, u64>,
+            &mut Vec<PortfolioAccountV16Account>,
+        ) -> Result<R, V16Error>,
     ) -> Result<R, V16Error> {
         let mut header = self.header;
         let mut markets = self.markets.clone();
@@ -103,14 +106,20 @@ impl World {
     fn refresh(&mut self, i: usize) -> Result<(), V16Error> {
         self.try_op(|m, a| {
             let mut budget = percolator::S10_MAX_MOVES_PER_INSTRUCTION;
-            m.full_account_refresh_with_s10_budget_not_atomic(&mut PortfolioV16ViewMut::new(&mut a[i]), &mut budget)
-                .map(|_| ())
+            m.full_account_refresh_with_s10_budget_not_atomic(
+                &mut PortfolioV16ViewMut::new(&mut a[i]),
+                &mut budget,
+            )
+            .map(|_| ())
         })
     }
     fn liquidate(&mut self, i: usize) -> Result<(), V16Error> {
         self.try_op(|m, a| {
-            m.liquidate_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut a[i]), LiquidationRequestV16 { asset_index: 0 })
-                .map(|_| ())
+            m.liquidate_account_not_atomic(
+                &mut PortfolioV16ViewMut::new(&mut a[i]),
+                LiquidationRequestV16 { asset_index: 0 },
+            )
+            .map(|_| ())
         })
     }
     fn deposit(&mut self, i: usize, amount: u128) -> Result<(), V16Error> {
@@ -119,13 +128,26 @@ impl World {
     fn trade(&mut self, long: usize, short: usize, size: i128) -> Result<(), V16Error> {
         let price = self.price;
         self.try_op(|m, a| {
-            let (lo, hi) = if long < short { (long, short) } else { (short, long) };
+            let (lo, hi) = if long < short {
+                (long, short)
+            } else {
+                (short, long)
+            };
             let (x, y) = a.split_at_mut(hi);
-            let (pl, ps) = if long < short { (&mut x[lo], &mut y[0]) } else { (&mut y[0], &mut x[lo]) };
+            let (pl, ps) = if long < short {
+                (&mut x[lo], &mut y[0])
+            } else {
+                (&mut y[0], &mut x[lo])
+            };
             m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
                 &mut PortfolioV16ViewMut::new(pl),
                 &mut PortfolioV16ViewMut::new(ps),
-                TradeRequestV16 { asset_index: 0, size_q: size, exec_price: price, fee_bps: 0 },
+                TradeRequestV16 {
+                    asset_index: 0,
+                    size_q: size,
+                    exec_price: price,
+                    fee_bps: 0,
+                },
                 true,
             )
             .map(|_| ())
@@ -133,10 +155,15 @@ impl World {
     }
     /// One accrual step of `bps` up (`up`) or down, oracle target moved with it.
     fn step(&mut self, up: bool, bps: u64) {
-        let next = if up { self.price + self.price * bps / 10_000 } else { self.price - self.price * bps / 10_000 };
+        let next = if up {
+            self.price + self.price * bps / 10_000
+        } else {
+            self.price - self.price * bps / 10_000
+        };
         let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
         let slot = m.header.current_slot.get() + 2;
-        m.accrue_asset_to_not_atomic(0, slot, next, 0, true).expect("accrue");
+        m.accrue_asset_to_not_atomic(0, slot, next, 0, true)
+            .expect("accrue");
         m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(next);
         self.price = next;
     }
@@ -153,36 +180,57 @@ impl World {
     }
     fn assert_conserved(&mut self, tag: &str) {
         let m = self.m();
-        let senior = m.header.c_tot.get() + m.header.insurance.get() + m.header.backing_provider_earnings_total.get();
+        let senior = m.header.c_tot.get()
+            + m.header.insurance.get()
+            + m.header.backing_provider_earnings_total.get();
         let fresh = m.header.source_fresh_backing_total_num.get() / BOUND_SCALE;
-        assert!(senior + fresh <= m.header.vault.get(), "{tag}: senior+backing > vault");
-        m.validate_shape().unwrap_or_else(|e| panic!("{tag}: shape {e:?}"));
+        assert!(
+            senior + fresh <= m.header.vault.get(),
+            "{tag}: senior+backing > vault"
+        );
+        m.validate_shape()
+            .unwrap_or_else(|e| panic!("{tag}: shape {e:?}"));
     }
 }
 
 /// One asset (or `slots` assets, only asset 0 traded), `bps`, insurance `ins_each` in each of
 /// asset 0's two domains, accounts with the given deposits.
 fn world(bps: u16, ins_each: u128, deposits: &[u128], slots: u64) -> World {
-    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg(slots), slots as _, 0).unwrap();
-    let mut markets: Vec<Market<u64>> = (0..slots).map(|_| Market::new(0u64, EngineAssetSlotV16Account::default())).collect();
+    let mut header =
+        MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg(slots), slots as _, 0)
+            .unwrap();
+    let mut markets: Vec<Market<u64>> = (0..slots)
+        .map(|_| Market::new(0u64, EngineAssetSlotV16Account::default()))
+        .collect();
     for (k, mk) in markets.iter_mut().enumerate() {
-        header.activate_empty_asset_slot_not_atomic(k as u32, &mut mk.engine, PRICE, 1 + 2 * k as u64).unwrap();
+        header
+            .activate_empty_asset_slot_not_atomic(k as u32, &mut mk.engine, PRICE, 1 + 2 * k as u64)
+            .unwrap();
     }
-    let mut accts: Vec<PortfolioAccountV16Account> = (0..deposits.len()).map(|i| account_fixture(i as u8 + 1)).collect();
+    let mut accts: Vec<PortfolioAccountV16Account> = (0..deposits.len())
+        .map(|i| account_fixture(i as u8 + 1))
+        .collect();
     {
         let mut m = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         if bps != 0 {
             m.set_front_max_bps_not_atomic(bps).expect("InitMarket bps");
         }
         for (a, d) in accts.iter_mut().zip(deposits) {
-            m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(a), *d).unwrap();
+            m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(a), *d)
+                .unwrap();
         }
         if ins_each > 0 {
             m.deposit_domain_insurance_not_atomic(0, ins_each).unwrap();
             m.deposit_domain_insurance_not_atomic(1, ins_each).unwrap();
         }
     }
-    World { header, markets, accts, price: PRICE, bps }
+    World {
+        header,
+        markets,
+        accts,
+        price: PRICE,
+        bps,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -209,9 +257,20 @@ fn fronting_seniority_second_loser_repays_first() {
         let (f_before, i_before, b_before) = (w.fronted(), w.ins(), w.fresh_backing());
         w.refresh(who).expect("loser pays");
         let repaid = f_before - w.fronted();
-        assert_eq!(w.ins(), i_before + repaid, "loser {k}: repay goes to insurance");
-        assert_eq!(repaid, 75_000, "loser {k}: its whole payment repaid the front");
-        assert_eq!(w.fresh_backing(), b_before, "loser {k}: no backing booked while F > 0");
+        assert_eq!(
+            w.ins(),
+            i_before + repaid,
+            "loser {k}: repay goes to insurance"
+        );
+        assert_eq!(
+            repaid, 75_000,
+            "loser {k}: its whole payment repaid the front"
+        );
+        assert_eq!(
+            w.fresh_backing(),
+            b_before,
+            "loser {k}: no backing booked while F > 0"
+        );
         w.assert_conserved("seniority");
     }
     assert_eq!(w.fronted(), 0);
@@ -244,27 +303,44 @@ fn fronting_zero_net_oscillation_bounded_by_cap() {
                 if !winner_only {
                     w.refresh(1).expect("refresh B at the top");
                 }
-                assert!(w.ins() + cap >= i0, "bps {bps} cycle {cycle} top: I {} < I0 {i0} - cap {cap}", w.ins());
+                assert!(
+                    w.ins() + cap >= i0,
+                    "bps {bps} cycle {cycle} top: I {} < I0 {i0} - cap {cap}",
+                    w.ins()
+                );
                 w.assert_cap("osc-top");
                 // Back down exactly to the start price (integer steps: undo the up move).
                 let mut m = w.m();
                 let slot = m.header.current_slot.get() + 2;
-                m.accrue_asset_to_not_atomic(0, slot, start_price, 0, true).expect("accrue back");
+                m.accrue_asset_to_not_atomic(0, slot, start_price, 0, true)
+                    .expect("accrue back");
                 m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(start_price);
                 w.price = start_price;
                 w.refresh(1).expect("refresh B at the bottom");
                 if !winner_only {
                     w.refresh(0).expect("refresh A at the bottom");
                 }
-                assert!(w.ins() + cap >= i0, "bps {bps} cycle {cycle} bottom: I {} < I0 {i0} - cap {cap}", w.ins());
+                assert!(
+                    w.ins() + cap >= i0,
+                    "bps {bps} cycle {cycle} bottom: I {} < I0 {i0} - cap {cap}",
+                    w.ins()
+                );
                 w.assert_cap("osc-bottom");
                 w.assert_conserved("osc");
             }
             w.refresh(0).expect("final A");
             w.refresh(1).expect("final B");
             w.refresh(0).expect("final A again");
-            assert_eq!(w.fronted(), 0, "bps {bps} winner_only {winner_only}: zero net => no front left");
-            assert_eq!(w.ins(), i0, "bps {bps} winner_only {winner_only}: zero net => insurance whole");
+            assert_eq!(
+                w.fronted(),
+                0,
+                "bps {bps} winner_only {winner_only}: zero net => no front left"
+            );
+            assert_eq!(
+                w.ins(),
+                i0,
+                "bps {bps} winner_only {winner_only}: zero net => insurance whole"
+            );
         }
     }
 }
@@ -276,8 +352,12 @@ fn fronting_zero_net_oscillation_bounded_by_cap() {
 #[test]
 fn fronting_no_cross_asset_loop() {
     let mut w = world(10_000, 2_500_000, &[DEP_RICH, DEP_RICH], 2);
-    w.m().deposit_domain_insurance_not_atomic(2, 3_000_000).unwrap();
-    w.m().deposit_domain_insurance_not_atomic(3, 1_000_000).unwrap();
+    w.m()
+        .deposit_domain_insurance_not_atomic(2, 3_000_000)
+        .unwrap();
+    w.m()
+        .deposit_domain_insurance_not_atomic(3, 1_000_000)
+        .unwrap();
     let a1 = |w: &World| {
         let e = &w.markets[1].engine;
         (
@@ -294,13 +374,26 @@ fn fronting_no_cross_asset_loop() {
     for cycle in 0..8 {
         w.step(cycle % 2 == 0, STEP_BPS);
         w.refresh(0).expect("A");
-        assert_eq!(a1(&w), before, "cycle {cycle}: asset 1's insurance moved after A's settle");
+        assert_eq!(
+            a1(&w),
+            before,
+            "cycle {cycle}: asset 1's insurance moved after A's settle"
+        );
         w.refresh(1).expect("B");
-        assert_eq!(a1(&w), before, "cycle {cycle}: asset 1's insurance moved after B's settle");
+        assert_eq!(
+            a1(&w),
+            before,
+            "cycle {cycle}: asset 1's insurance moved after B's settle"
+        );
         w.assert_conserved("xasset");
     }
-    assert!(w.markets[0].engine.insurance_domain_spent_long.get() + w.markets[0].engine.insurance_domain_spent_short.get() > 0
-        || w.fronted() == 0, "sanity");
+    assert!(
+        w.markets[0].engine.insurance_domain_spent_long.get()
+            + w.markets[0].engine.insurance_domain_spent_short.get()
+            > 0
+            || w.fronted() == 0,
+        "sanity"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -356,7 +449,10 @@ fn absorb_cycles(w: &mut World, n: usize) -> (usize, usize) {
         let _ = w.try_op(|m, a| {
             m.rebalance_reduce_position_not_atomic(
                 &mut PortfolioV16ViewMut::new(&mut a[0]),
-                percolator::RebalanceRequestV16 { asset_index: 0, reduce_q: SIZE as u128 },
+                percolator::RebalanceRequestV16 {
+                    asset_index: 0,
+                    reduce_q: SIZE as u128,
+                },
             )
             .map(|_| ())
         });
@@ -391,7 +487,10 @@ fn front_absorb_then_refront_is_bounded() {
         on.fronted(),
         off.ins()
     );
-    assert!(done_on >= 2 && fronted_on >= 2, "VACUOUS: fewer than 2 front -> absorb cycles ran ({fronted_on}/{done_on})");
+    assert!(
+        done_on >= 2 && fronted_on >= 2,
+        "VACUOUS: fewer than 2 front -> absorb cycles ran ({fronted_on}/{done_on})"
+    );
     assert_eq!(done_on, done_off, "both histories ran the same cycles");
     // (e) Net insurance loss with fronting <= loss at bps 0 (the D8 bad-debt draws) + one cap.
     let loss_on = i_start.saturating_sub(on.ins() + on.fronted());
@@ -436,7 +535,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
 
 fn close_resolved_until_done(w: &mut World, i: usize) {
     for _ in 0..40 {
-        let r = w.try_op(|m, a| m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut a[i]), 0));
+        let r = w.try_op(|m, a| {
+            m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut a[i]), 0)
+        });
         match r {
             Ok(percolator::ResolvedCloseOutcomeV16::Closed { .. }) | Err(_) => return,
             Ok(_) => {}

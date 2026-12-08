@@ -162,7 +162,12 @@ pub fn kani_v22_conversion_partition(
     converted: u128,
     source_face_burn: u128,
 ) -> V16Result<(u128, u128)> {
-    V16Core::kernel_released_pnl_conversion_partition(positive_face, converted, source_face_burn, false)
+    V16Core::kernel_released_pnl_conversion_partition(
+        positive_face,
+        converted,
+        source_face_burn,
+        false,
+    )
 }
 
 /// Kani: the production rated support of `claim_num` at `rate_num` (the backed part of a front,
@@ -173,7 +178,9 @@ pub fn kani_v22_support_at_rate(
     claim_num: u128,
     rate_num: u128,
 ) -> V16Result<u128> {
-    V16Core::source_credit_state_realizable_support_for_claim_num_at_rate(state, claim_num, rate_num)
+    V16Core::source_credit_state_realizable_support_for_claim_num_at_rate(
+        state, claim_num, rate_num,
+    )
 }
 
 #[cfg(kani)]
@@ -228,7 +235,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
     /// Outstanding fronted insurance of one asset (both source domains), in atoms.
     pub fn asset_fronted_insurance_atoms(&self, asset_index: usize) -> V16Result<u128> {
-        let d = asset_index.checked_mul(2).ok_or(V16Error::ArithmeticOverflow)?;
+        let d = asset_index
+            .checked_mul(2)
+            .ok_or(V16Error::ArithmeticOverflow)?;
         self.fronted_insurance_atoms(d)?
             .checked_add(self.fronted_insurance_atoms(d + 1)?)
             .ok_or(V16Error::ArithmeticOverflow)
@@ -257,7 +266,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// Insurance budget remaining of an asset's two domains (the `I_m` of the cap; the same
     /// reading the wrapper's G9 backstop uses), capped by the unreserved global insurance.
     fn asset_insurance_gross_atoms(&self, asset_index: usize) -> V16Result<u128> {
-        let d = asset_index.checked_mul(2).ok_or(V16Error::ArithmeticOverflow)?;
+        let d = asset_index
+            .checked_mul(2)
+            .ok_or(V16Error::ArithmeticOverflow)?;
         let (b0, s0) = self.domain_insurance_budget_spent(d)?;
         let (b1, s1) = self.domain_insurance_budget_spent(d + 1)?;
         let budgets = b0
@@ -335,7 +346,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::InvalidConfig);
         }
         let m = self.markets.first_mut().ok_or(V16Error::InvalidConfig)?;
-        let word = &mut m.engine_slot_mut().insurance_reservation_long.front_policy_word;
+        let word = &mut m
+            .engine_slot_mut()
+            .insurance_reservation_long
+            .front_policy_word;
         let cur = word.get();
         if cur == u64::from(max_front_bps) {
             return Ok(());
@@ -355,8 +369,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(());
         }
         let m = self.markets.first_mut().ok_or(V16Error::InvalidConfig)?;
-        m.engine_slot_mut().insurance_reservation_short.front_policy_word =
-            V16PodU64::new(u64::try_from(atoms).unwrap_or(u64::MAX));
+        m.engine_slot_mut()
+            .insurance_reservation_short
+            .front_policy_word = V16PodU64::new(u64::try_from(atoms).unwrap_or(u64::MAX));
         Ok(())
     }
 
@@ -551,7 +566,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     draw_w_dom[k] = w;
                     n_w += 1;
                 }
-                draw_w[k] = draw_w[k].checked_add(ins).ok_or(V16Error::ArithmeticOverflow)?;
+                draw_w[k] = draw_w[k]
+                    .checked_add(ins)
+                    .ok_or(V16Error::ArithmeticOverflow)?;
             }
             remaining -= full;
             slot += 1;
@@ -565,7 +582,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 let mut j = 0usize;
                 while j < n_w {
                     if self.domain_asset_side(draw_w_dom[j])?.0 == asset_index {
-                        t = t.checked_add(draw_w[j]).ok_or(V16Error::ArithmeticOverflow)?;
+                        t = t
+                            .checked_add(draw_w[j])
+                            .ok_or(V16Error::ArithmeticOverflow)?;
                     }
                     j += 1;
                 }
@@ -579,11 +598,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
             k += 1;
         }
-        Ok(Some(FrontPlanV16 { converted, slot_mask }))
+        Ok(Some(FrontPlanV16 {
+            converted,
+            slot_mask,
+        }))
     }
 
     /// The origination room of one asset (T4 + the shared G9 receivable on asset 0).
-    fn front_asset_room_atoms(&self, asset_index: usize, policy: FrontPolicyV16) -> V16Result<u128> {
+    fn front_asset_room_atoms(
+        &self,
+        asset_index: usize,
+        policy: FrontPolicyV16,
+    ) -> V16Result<u128> {
         V16Core::kernel_front_room_atoms(
             self.asset_insurance_gross_atoms(asset_index)?,
             self.asset_fronted_insurance_atoms(asset_index)?,
@@ -598,7 +624,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
     /// Gate + all-or-nothing (Toly `R + availIns >= P+`, both side-domains of the asset) +
     /// bad-debt reserve precedence (`gap(D) <= free(D ^ 1)`) + origination room.
-    fn front_asset_admissible(&self, asset_index: usize, policy: FrontPolicyV16) -> V16Result<bool> {
+    fn front_asset_admissible(
+        &self,
+        asset_index: usize,
+        policy: FrontPolicyV16,
+    ) -> V16Result<bool> {
         if !self.front_gate_open_for_asset(asset_index)? {
             return Ok(false);
         }
@@ -632,7 +662,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // Remaining budget falls first (checked against the current insurance), then the cash.
         self.set_domain_insurance_spent_core(
             w,
-            spent.checked_add(ins_atoms).ok_or(V16Error::ArithmeticOverflow)?,
+            spent
+                .checked_add(ins_atoms)
+                .ok_or(V16Error::ArithmeticOverflow)?,
         )?;
         self.header.insurance = V16PodU128::new(next_insurance);
         let source = V16Core::prepare_source_positive_claim_burn_delta(
@@ -784,10 +816,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(0);
         }
         let policy = self.stored_front_policy();
-        let plan = match self.front_plan_for_account(&account.as_view(), policy, FrontWhenV16::Settle)? {
-            Some(plan) => plan,
-            None => return Ok(0),
-        };
+        let plan =
+            match self.front_plan_for_account(&account.as_view(), policy, FrontWhenV16::Settle)? {
+                Some(plan) => plan,
+                None => return Ok(0),
+            };
         self.apply_front_conversion_not_atomic(account, plan)
     }
 
@@ -986,8 +1019,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// outstanding front: the winners it was owed to were already paid by insurance, so the front
     /// is written off by that amount instead of insurance paying twice (DESIGN F-D9). Returns the
     /// atoms absorbed.
-    pub(super) fn absorb_bad_debt_into_front(&mut self, domain: usize, neg: u128) -> V16Result<u128> {
-        let fronted_num = self.insurance_reservation_for_domain(domain)?.consumed_insurance_num;
+    pub(super) fn absorb_bad_debt_into_front(
+        &mut self,
+        domain: usize,
+        neg: u128,
+    ) -> V16Result<u128> {
+        let fronted_num = self
+            .insurance_reservation_for_domain(domain)?
+            .consumed_insurance_num;
         let absorb = neg.min(fronted_num / BOUND_SCALE);
         if absorb != 0 {
             self.set_fronted_insurance_num(
@@ -1000,10 +1039,19 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
 
     /// Write-off (Toly `sweepResolvedDust`, Program.lean:146): the counter is zeroed; the cash
     /// already left insurance when it was fronted.
-    pub(super) fn write_off_fronted_insurance_for_asset(&mut self, asset_index: usize) -> V16Result<()> {
-        let d = asset_index.checked_mul(2).ok_or(V16Error::ArithmeticOverflow)?;
+    pub(super) fn write_off_fronted_insurance_for_asset(
+        &mut self,
+        asset_index: usize,
+    ) -> V16Result<()> {
+        let d = asset_index
+            .checked_mul(2)
+            .ok_or(V16Error::ArithmeticOverflow)?;
         for domain in [d, d + 1] {
-            if self.insurance_reservation_for_domain(domain)?.consumed_insurance_num != 0 {
+            if self
+                .insurance_reservation_for_domain(domain)?
+                .consumed_insurance_num
+                != 0
+            {
                 self.set_fronted_insurance_num(domain, 0)?;
             }
         }
