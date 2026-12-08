@@ -330,11 +330,11 @@ fn front_draws_only_the_winners_insurance_domain() {
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// Write-off (T8, round 3 = Toly #24): a front still outstanding at ResolveMarket is zeroed AT
-/// resolve; insurance cash is not touched; the loser's later resolved close pays the pot, not
-/// insurance. (Round 1/2 kept it until the payout snapshot.)
+/// Write-off (T8): a front still outstanding when the payout snapshot is captured is zeroed;
+/// insurance cash is not touched by the write-off. Resolution alone does not write off (round 2
+/// rule, restored in round 4 / A1-06): the loser's resolved close repays insurance first.
 #[test]
-fn unpaid_front_written_off_at_resolve() {
+fn unpaid_front_written_off_at_snapshot_capture_only() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
     assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
     let s1 = snap(&view(&mut w));
@@ -343,14 +343,16 @@ fn unpaid_front_written_off_at_resolve() {
         let slot = m.header.current_slot.get() + 1;
         m.resolve_market_not_atomic(slot).expect("resolve");
     }
-    assert_eq!(snap(&view(&mut w)).fronted, 0, "written off at resolve");
+    // Resolution alone does not write off (the loser may still pay).
+    assert_eq!(snap(&view(&mut w)).fronted, GAIN);
+    // The loser closes in Resolved: its payment still repays insurance first.
     {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let _ = m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0);
     }
     let s2 = snap(&view(&mut w));
-    assert_eq!(s2.fronted, 0);
-    assert_eq!(s2.insurance, s1.insurance, "no repay of a written-off front");
+    assert_eq!(s2.fronted, 0, "repaid by the resolved close of the loser");
+    assert_eq!(s2.insurance, s1.insurance + GAIN);
     assert_conserved(&view(&mut w));
 }
 

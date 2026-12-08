@@ -15,9 +15,11 @@
 //!   (`source_credit_state_realizable_support_for_claim_num_at_rate`, the backed part `cp_take` of a
 //!   front) never exceeds the claim's face at any rate <= 1, and is additive-bounded: the support of
 //!   C exceeds the support of C - X by at most X.
-//! * `proof_v22_resolved_implies_no_front` — production `resolve_market_not_atomic` on a one-asset
-//!   market with fronts outstanding on both side-domains: Ok => both fronts are 0 (Toly #24,
-//!   handleResolveMarket `insFronted := 0`).
+//! * `proof_v22_resolve_keeps_front_snapshot_writes_off` (round 4, A1-06; replaces round 3's
+//!   `proof_v22_resolved_implies_no_front`) — production `resolve_market_not_atomic` on a one-asset
+//!   market with fronts outstanding on both side-domains: Ok => both fronts are UNCHANGED (a loser
+//!   can still repay); then the production payout-snapshot capture: Ok => both fronts are 0 (the
+//!   write-off point, where Toly's `activeLegs == 0` precondition holds).
 //!
 //! Run: `cargo kani --tests --features fuzz --harness proof_v22_front_at_settle_health_monotone` etc.
 #![cfg(kani)]
@@ -115,7 +117,7 @@ fn one_asset_fixture() -> (MarketGroupV16HeaderAccount, [Market<u64>; 1]) {
 #[kani::proof]
 #[kani::unwind(8)]
 #[kani::solver(cadical)]
-fn proof_v22_resolved_implies_no_front() {
+fn proof_v22_resolve_keeps_front_snapshot_writes_off() {
     let (f0, f1) = (kani::any::<u8>() as u128, kani::any::<u8>() as u128);
     let (mut header, mut markets) = one_asset_fixture();
     markets[0].engine.insurance_reservation_long.consumed_insurance_num =
@@ -127,8 +129,14 @@ fn proof_v22_resolved_implies_no_front() {
     let r = m.resolve_market_not_atomic(slot);
     kani::cover!(r.is_ok() && f0 > 0 && f1 > 0, "resolve with both fronts outstanding");
     if r.is_ok() {
-        assert_eq!(m.fronted_insurance_atoms(0).unwrap(), 0);
-        assert_eq!(m.fronted_insurance_atoms(1).unwrap(), 0);
-        assert_eq!(m.market_fronted_insurance_total_atoms().unwrap(), 0);
+        assert_eq!(m.fronted_insurance_atoms(0).unwrap(), f0, "resolve keeps the front");
+        assert_eq!(m.fronted_insurance_atoms(1).unwrap(), f1, "resolve keeps the front");
+        let s = m.kani_v22_capture_payout_snapshot();
+        kani::cover!(s.is_ok() && f0 > 0 && f1 > 0, "snapshot with both fronts outstanding");
+        if s.is_ok() {
+            assert_eq!(m.fronted_insurance_atoms(0).unwrap(), 0);
+            assert_eq!(m.fronted_insurance_atoms(1).unwrap(), 0);
+            assert_eq!(m.market_fronted_insurance_total_atoms().unwrap(), 0);
+        }
     }
 }

@@ -16,9 +16,9 @@ use percolator::{
     EngineAssetSlotV16Account, LiquidationRequestV16, Market, MarketGroupV16HeaderAccount,
     MarketGroupV16ViewMut, PermissionlessCrankActionV16, PermissionlessCrankRequestV16,
     PortfolioAccountV16Account, PortfolioV16ViewMut, ProvenanceHeaderV16,
-    ProvenanceHeaderV16Account, TradeRequestV16, V16Config, V16PodU64,
+    ProvenanceHeaderV16Account, RebalanceRequestV16, TradeRequestV16, V16Config, V16PodU64,
 };
-use percolator::{BOUND_SCALE, POS_SCALE};
+use percolator::{ADL_ONE, BOUND_SCALE, POS_SCALE};
 
 const PRICE: u64 = 1_000_000;
 const MOVE_BPS: u64 = 150; // +1.5%: 10 units long win 150_000, the short loses 150_000.
@@ -459,7 +459,9 @@ fn settle_gate_closed_then_open_fronts_at_next_settle() {
     assert_eq!(w.a.pnl.get(), 0);
 }
 
-/// Resolved: no front at settle and F == 0 (written off at resolve).
+/// Resolved: no NEW front at settle. Round 4 (A1-06): the outstanding front is kept at resolve and
+/// the loser's resolved close repays it to insurance first (round 3 wrote it off at resolve and the
+/// loser paid the pot).
 #[test]
 fn settle_after_resolve_never_fronts() {
     let mut w = world(10_000, 5_000_000, DEP);
@@ -470,15 +472,15 @@ fn settle_after_resolve_never_fronts() {
         let slot = m.header.current_slot.get() + 1;
         m.resolve_market_not_atomic(slot).unwrap();
     }
-    assert_eq!(w.fronted(), 0);
+    assert_eq!(w.fronted(), GAIN, "resolve keeps the front (A1-06)");
     let ins = w.header.insurance.get();
     {
         let (h, mk, b) = (&mut w.header, &mut w.markets, &mut w.b);
         let mut m = MarketGroupV16ViewMut::new(h, mk);
         let _ = m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(b), 0);
     }
-    assert_eq!(w.fronted(), 0);
-    assert!(w.header.insurance.get() <= ins, "no front, no repay after resolve");
+    assert_eq!(w.fronted(), 0, "the loser's resolved close repaid it");
+    assert_eq!(w.header.insurance.get(), ins + GAIN, "repaid to insurance, not the resolved pot");
     assert_conserved(&mut w);
 }
 
@@ -642,4 +644,147 @@ fn settle_front_is_idempotent_across_settles() {
     w.refresh_a();
     assert_eq!((w.fronted(), w.a.capital.get(), w.header.insurance.get()), s1);
     let _ = w.rate_d();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 4 (council fronting-es-r2 finding 1, clerk HIGH): every-settle fronting must keep working
+// after ordinary solvent events that leave `A < ADL_ONE` with both sides Normal (a partial
+// liquidation, a 1-unit RebalanceReduce). FAIL-FIRST: RED at 5a79c529 (the `A == ADL_ONE` gate
+// term closed fronting AND branch-2 realization for the whole asset). Toly 06b4f17 / 08abab6
+// gates on `status == ACTIVE` only.
+// ---------------------------------------------------------------------------------------------
+
+fn rebalance(
+    w: &mut World,
+    which: u8,
+    reduce_q: u128,
+) -> Result<percolator::RebalanceOutcomeV16, percolator::V16Error> {
+    let (h, mk) = (&mut w.header, &mut w.markets);
+    let acct = match which {
+        0 => &mut w.a,
+        1 => &mut w.b,
+        _ => &mut w.c,
+    };
+    let mut m = MarketGroupV16ViewMut::new(h, mk);
+    m.rebalance_reduce_position_not_atomic(
+        &mut PortfolioV16ViewMut::new(acct),
+        RebalanceRequestV16 { asset_index: 0, reduce_q },
+    )
+}
+
+/// A 1-unit RebalanceReduce by the short B (solvent; it pays its 150_000 loss on the way) leaves
+/// `a_long = 0.9` with both sides Normal and no loss in flight. A second +1.5% move then gives the
+/// long A a fresh, unbacked claim; A's next settle must front it.
+#[test]
+fn r4_front_continues_after_one_unit_reduce() {
+    let mut w = world(10_000, 5_000_000, DEP);
+    rebalance(&mut w, 1, POS_SCALE).expect("B reduces 1 unit");
+    {
+        let e = &w.markets[0].engine.asset;
+        assert!(e.a_long.get() < ADL_ONE, "fixture: the reduce left A_long < ADL_ONE");
+        assert_eq!(format!("{:?}", e.mode_long), format!("{:?}", e.mode_short));
+    }
+    w.refresh_a(); // realizes the first, now backed, 150_000
+    assert_eq!(w.a.pnl.get(), 0, "first gain realized from B's payment");
+    let f0 = w.fronted();
+    let price2 = NEW_PRICE + NEW_PRICE * MOVE_BPS / 10_000;
+    {
+        let mut m = w.m();
+        let slot = m.header.current_slot.get() + 2;
+        m.accrue_asset_to_not_atomic(0, slot, price2, 0, true).expect("accrue up");
+        m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(price2);
+    }
+    let cap0 = w.a.capital.get();
+    w.refresh_a();
+    assert!(
+        w.markets[0].engine.asset.a_long.get() < ADL_ONE,
+        "still A < ADL_ONE when A settles"
+    );
+    assert!(w.fronted() > f0, "A's second, unbacked gain must be fronted (A < ADL_ONE, both Normal)");
+    assert_eq!(w.a.pnl.get(), 0, "A's claim realized, not left pending");
+    assert_eq!(w.a.capital.get(), cap0 + (w.fronted() - f0));
+    assert_conserved(&mut w);
+}
+
+/// Clerk PoC `zz_clerk_liquidation_leaves_a_index`, assertions inverted: A (thin) is fronted, the
+/// price falls ~9%, A repays and is PARTIALLY liquidated (A_short ~0.698, both sides Normal). The
+/// short B is now the winner; its settle must realize its claim (branch 2 from A's payments and,
+/// for any haircut, branch 3 from insurance) instead of leaving it pending.
+#[test]
+fn r4_front_continues_after_partial_liquidation() {
+    let mut w = world(10_000, 5_000_000, 1_100_000);
+    w.refresh_a();
+    let mut price = NEW_PRICE;
+    let mut slot = w.header.current_slot.get();
+    for _ in 0..5 {
+        slot += 1;
+        price -= price * 190 / 10_000;
+        let mut m = w.m();
+        m.accrue_asset_to_not_atomic(0, slot, price, 0, true).expect("accrue down");
+        m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(price);
+    }
+    w.refresh_a();
+    let liq = {
+        let (h, mk, a) = (&mut w.header, &mut w.markets, &mut w.a);
+        let mut m = MarketGroupV16ViewMut::new(h, mk);
+        m.liquidate_account_not_atomic(&mut PortfolioV16ViewMut::new(a), LiquidationRequestV16 { asset_index: 0 })
+    };
+    assert!(liq.is_ok(), "partial liquidation: {liq:?}");
+    {
+        let e = &w.markets[0].engine.asset;
+        assert!(e.a_short.get() < ADL_ONE, "fixture: partial liquidation left A_short < ADL_ONE");
+        assert!(w.a_leg_active(), "fixture: the liquidation was partial");
+    }
+    let ins_before = w.header.insurance.get();
+    let cap_b0 = w.b.capital.get();
+    w.refresh_b();
+    let b_pnl = w.b.pnl.get();
+    assert_eq!(b_pnl, 0, "B's winning claim must be realized, not left pending (was 778_280 at 5a79c529)");
+    assert!(w.b.capital.get() > cap_b0, "B's capital rose by its realized claim");
+    assert!(w.header.insurance.get() <= ins_before);
+    assert_conserved(&mut w);
+}
+
+/// Still closed while an ADL EPISODE runs: a side in DrainOnly keeps fronting off (written hazard:
+/// that side is being wound down and its losers' payments are not settled yet).
+#[test]
+fn r4_gate_still_closed_while_side_drain_only() {
+    let mut w = world(10_000, 5_000_000, DEP);
+    // Isolation device: the side mode byte is set directly (1 = DrainOnly, `encode_side_mode`).
+    w.markets[0].engine.asset.mode_short = 1;
+    w.refresh_a();
+    assert_eq!(w.fronted(), 0, "DrainOnly side: no front");
+    assert!(w.a.pnl.get() > 0, "claim left pending (Toly branch 4)");
+    w.markets[0].engine.asset.mode_short = 0;
+    w.refresh_a();
+    assert_eq!(w.fronted(), GAIN, "control: Normal again => fronted");
+}
+
+/// Council finding 6 (clerk PoC `zz_clerk_rebalance_reduce_settles_and_certifies_without_front`,
+/// assertion inverted): RebalanceReduce settles and certifies, so it fronts like every other
+/// certifying settle. FAIL-FIRST: RED at 5a79c529 (fronted 0, claim left pending).
+#[test]
+fn r4_rebalance_reduce_settle_fronts_open_winner() {
+    let mut w = world(10_000, 5_000_000, DEP);
+    let ins0 = w.header.insurance.get();
+    let out = rebalance(&mut w, 0, POS_SCALE).expect("A reduces 1 unit");
+    assert_eq!(out.reduced_q, POS_SCALE);
+    assert!(w.a_leg_active(), "position still open (reduced by 1 of 10)");
+    assert_eq!(w.a.health_cert.valid, 1, "the reduce wrote a certificate");
+    assert_eq!(w.fronted(), GAIN, "RebalanceReduce settle fronted the open winner");
+    assert_eq!(w.a.pnl.get(), 0);
+    assert_eq!(w.a.capital.get(), DEP + GAIN);
+    assert_eq!(w.header.insurance.get(), ins0 - GAIN);
+    assert_conserved(&mut w);
+}
+
+/// bps 0: RebalanceReduce is byte-identical with and without the hook (it is the one new hook site).
+#[test]
+fn r4_rebalance_reduce_bps0_never_fronts() {
+    let mut w = world(0, 5_000_000, DEP);
+    let ins0 = w.header.insurance.get();
+    rebalance(&mut w, 0, POS_SCALE).expect("A reduces 1 unit");
+    assert_eq!(w.fronted(), 0);
+    assert_eq!(w.header.insurance.get(), ins0);
+    assert!(w.a.pnl.get() > 0, "claim stays pending without fronting");
 }

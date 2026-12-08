@@ -4,9 +4,13 @@
 //! - `realizeWinnerPnl` branch 3 (L:572-592) + `realizeFrontedPnl` (L:515-532): when the realized
 //!   pool `R_m` cannot pay every winner, insurance `I_m` pays the difference into the winner's
 //!   capital, up to `maxFrontBps` of `I_m + insFronted`, all-or-nothing over the market's winners,
-//!   only while the market is healthy (no deficit, no ADL, ACTIVE; the d5d3ee75 ramp window was deleted at 06b4f17).
+//!   only while the market is healthy (no deficit, no running ADL episode, ACTIVE; the d5d3ee75
+//!   ramp window and `A == ADL_ONE` term were deleted at 06b4f17).
 //! - `creditMarketFromLoser` (L:498-512): every loser payment repays `insFronted` FIRST.
-//! - `handleResolveMarket` / `sweepResolvedDust`: the unpaid front is written off at resolve.
+//! - `handleResolveMarket` / `sweepResolvedDust`: the unpaid front is written off at resolve. Toly
+//!   resolves only with `activeLegs == 0` (every loser has repaid); v2.2 resolves with legs open,
+//!   so ours writes off where that precondition holds: the payout snapshot (no negative-PnL account
+//!   left), the empty-asset normalizer and the terminal sweep (round 4, A1-06).
 //!
 //! Mapping (seat-front/DESIGN.md §2): the market is an asset slot; `R_m` is the backing of the
 //! source domain `D = 2*asset + loser_side`; the outstanding front of `D` is stored in
@@ -15,7 +19,9 @@
 //! (the same domain the bad debt of `D`'s losers is charged to). Round 3: fronting runs on EVERY
 //! certifying settle, open positions included (`front_at_settle_not_atomic`, Toly
 //! `settleAndRefreshLeg` -> `realizeWinnerPnl`), and at conversion (tags 28/100). The policy is
-//! engine state (asset 0's `front_policy_word`s). The unrepaid front is written off at resolve.
+//! engine state (asset 0's `front_policy_word`s). The unrepaid front is written off at the payout
+//! snapshot / terminal, never at ResolveMarket itself (round 4, A1-06): a solvent loser settling
+//! after resolve repays insurance first.
 //!
 //! This is a child module of `v16` so it can use the engine's private helpers without widening
 //! their visibility.
@@ -266,16 +272,25 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(budgets.min(global))
     }
 
-    /// Toly's fronting gate (Program.lean:572-580 at d5d3ee75; at 06b4f17 only `status ==
-    /// ACTIVE` is left), mapped and kept conservative: the market is Live and healthy, the asset
-    /// is Active with no ADL (`A == ADL_ONE`, both sides Normal), no loss is being booked or
-    /// socialised on it, and the price is not mid-ramp (`effective == raw target`). The 150-slot
-    /// ramp/bankruptcy cooldown (F-D3) is gone: Toly deleted `RAMP_FRONT_COOLDOWN` at 06b4f17.
+    /// Toly's fronting gate (Program.lean:572-580 at d5d3ee75; at 06b4f17 / 08abab6 only `status ==
+    /// ACTIVE` is left), mapped and kept conservative where a hazard is written down:
+    /// - the asset is Active (Toly `status == ACTIVE`);
+    /// - no ADL EPISODE is running: both sides Normal. `DrainOnly` / `ResetPending` mean a side's
+    ///   positions are being wound down and its K/F epoch is about to reset, so its losers'
+    ///   remaining payments are not settled yet;
+    /// - no loss is being booked or socialised on it (explicit unallocated loss, pending domain loss
+    ///   barrier): the winners' claim is not yet net of that loss;
+    /// - the price is not mid-ramp (`effective == raw target`): the claim is not final.
+    ///
+    /// Round 4 (council fronting-es-r2 finding 1, clerk HIGH): the `A == ADL_ONE` terms are GONE.
+    /// `A < ADL_ONE` is left behind by ordinary solvent events (a partial liquidation, a 1-unit
+    /// RebalanceReduce) with both sides still Normal and no loss in flight; it records a past
+    /// quantity scale, not a running hazard, and kept every-settle fronting off for the asset until
+    /// the opposite side fully drained. Toly removed the ADL term at 06b4f17. The 150-slot
+    /// ramp/bankruptcy cooldown (F-D3) is gone too: Toly deleted `RAMP_FRONT_COOLDOWN` at 06b4f17.
     fn front_gate_open_for_asset(&self, asset_index: usize) -> V16Result<bool> {
         let asset = self.asset_state(asset_index)?;
         Ok(asset.lifecycle == AssetLifecycleV16::Active
-            && asset.a_long == ADL_ONE
-            && asset.a_short == ADL_ONE
             && asset.mode_long == SideModeV16::Normal
             && asset.mode_short == SideModeV16::Normal
             && asset.explicit_unallocated_loss_long == 0
@@ -958,6 +973,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         paid: u128,
     ) -> V16Result<u128> {
         self.repay_fronted_insurance_from_loss_not_atomic(domain, paid)
+    }
+
+    /// Kani hook: the production payout-snapshot capture (`initialize_resolved_payout_ledger_if_needed`),
+    /// where an unrepaid front is written off (round 4, A1-06).
+    #[cfg(kani)]
+    pub fn kani_v22_capture_payout_snapshot(&mut self) -> V16Result<()> {
+        self.initialize_resolved_payout_ledger_if_needed()
     }
 
     /// Bad debt of `D`'s losers that insurance would cover is first netted against `D`'s

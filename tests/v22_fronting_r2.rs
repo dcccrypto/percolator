@@ -630,9 +630,9 @@ fn r2_veto1_orphan_front_written_off_at_terminal_by_last_close() {
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// The terminal sweep never fires in Live: the front is kept so the loser can still repay it.
-/// Round 3 (Toly #24, port-plan amend A): ResolveMarket itself writes the unrepaid front off, so
-/// after resolve F == 0 and the loser's resolved close pays the pot, not insurance.
+/// The sweep never fires outside the terminal claim-free state: a Live market (or a Resolved one
+/// with an account still open) keeps its front so the loser can still repay it. (Round 2 rule,
+/// restored in round 4 / A1-06: round 3 wrote the front off at ResolveMarket.)
 #[test]
 fn r2_sweep_is_noop_before_terminal() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
@@ -642,12 +642,106 @@ fn r2_sweep_is_noop_before_terminal() {
         assert_eq!(m.sweep_terminal_fronted_insurance_not_atomic(), Ok(0));
     }
     assert_eq!(snap(&view(&mut w)).fronted, GAIN, "Live: front kept");
-    let ins_live = snap(&view(&mut w)).insurance;
     resolve(&mut w);
-    assert_eq!(snap(&view(&mut w)).fronted, 0, "r3: written off at resolve (Toly #24)");
-    assert_eq!(snap(&view(&mut w)).insurance, ins_live, "write-off moves no cash");
-    let _ = close_until_done(&mut w, 1); // the loser pays the resolved pot, not a dead front
+    {
+        let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+        assert_eq!(m.sweep_terminal_fronted_insurance_not_atomic(), Ok(0));
+    }
+    assert_eq!(
+        snap(&view(&mut w)).fronted,
+        GAIN,
+        "Resolved with open accounts: front kept"
+    );
+    let s0 = snap(&view(&mut w));
+    let _ = close_until_done(&mut w, 1); // the loser pays on its resolved close: repaid, not written off
     let s1 = snap(&view(&mut w));
     assert_eq!(s1.fronted, 0);
-    assert_eq!(s1.insurance, ins_live, "no repay after resolve");
+    assert_eq!(
+        s1.insurance,
+        s0.insurance + GAIN,
+        "repaid to insurance, not written off"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 4 (A1-06, findings-vs-v22.md §5; council fronting-es-r2 finding 3): a front repayment
+// ranks ahead of the resolved pot for every collectible loser payment, including payments made
+// after `resolve_market_not_atomic`. Toly writes `insFronted` off at resolve only because his
+// resolve needs `activeLegs == 0` (every loser already repaid); v2.2 resolves with legs open.
+// ---------------------------------------------------------------------------------------------
+
+/// FAIL-FIRST (RED at 5a79c529: resolve zeroed F, B's 150_000 went to the resolved pot).
+/// Front = GAIN, the SOLVENT loser B is still open at resolve. Resolve, close the loser, close the
+/// winner, close C. Insurance must be made whole by B's post-resolve payment, the front is zero
+/// at the end, and the resolved pot (vault minus the senior stack) does not grow by the repay.
+#[test]
+fn pr419_resolve_with_solvent_loser_open_does_not_lose_front() {
+    let mut w = world_winner_ahead_of_loser(5_000_000);
+    let i0 = snap(&view(&mut w)).insurance;
+    assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
+    let s_front = snap(&view(&mut w));
+    assert_eq!(s_front.fronted, GAIN, "fixture: a front is outstanding");
+    assert_eq!(s_front.insurance, i0 - GAIN);
+    assert!(w.b.capital.get() > GAIN, "fixture: the loser is solvent");
+    resolve(&mut w);
+    assert_eq!(
+        snap(&view(&mut w)).fronted,
+        GAIN,
+        "resolve must not write off a front a solvent loser can still repay"
+    );
+    let pot_before = {
+        let s = snap(&view(&mut w));
+        s.vault - s.c_tot - s.insurance
+    };
+    close_until_done(&mut w, 1).expect("close the loser B");
+    let s_b = snap(&view(&mut w));
+    assert_eq!(s_b.fronted, 0, "B's payment repaid the front");
+    assert_eq!(
+        s_b.insurance,
+        i0,
+        "insurance made whole by the post-resolve loser payment"
+    );
+    let pot_after = s_b.vault - s_b.c_tot - s_b.insurance;
+    // pot = vault - c_tot - insurance. B's close debits its capital (c_tot) by the loss plus its
+    // payout and the vault by the payout; the loss lands in insurance, so the pot is unchanged.
+    // Had it gone to the pot (5a79c529), the pot would have grown by GAIN.
+    assert!(
+        pot_after <= pot_before,
+        "the resolved pot must not grow by the repay: pot {pot_before} -> {pot_after}"
+    );
+    close_all(&mut w, [0, 2, 1]);
+    let s_end = snap(&view(&mut w));
+    assert!(is_terminal(&w), "every account closed");
+    assert_eq!(s_end.fronted, 0);
+    assert!(
+        s_end.insurance >= i0,
+        "insurance {} below I0 {i0} at the terminal state",
+        s_end.insurance
+    );
+    assert_conserved(&view(&mut w));
+    assert!(close_slab_engine_gate_ok(&mut w));
+}
+
+/// Companion: with the payout snapshot captured, no front is left (the write-off point is the
+/// snapshot: every loser has paid or been charged by then), for every close order.
+#[test]
+fn pr419_payout_snapshot_implies_no_front_any_order() {
+    for order in [[1u8, 0, 2], [0, 1, 2], [2, 0, 1], [0, 2, 1]] {
+        let mut w = world_winner_ahead_of_loser(5_000_000);
+        let i0 = snap(&view(&mut w)).insurance;
+        assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
+        resolve(&mut w);
+        for which in order {
+            let _ = close_until_done(&mut w, which);
+            if w.header.payout_snapshot_captured != 0 {
+                assert_eq!(snap(&view(&mut w)).fronted, 0, "order {order:?}: snapshot => F == 0");
+            }
+        }
+        close_all(&mut w, order);
+        let s = snap(&view(&mut w));
+        assert!(is_terminal(&w), "order {order:?}");
+        assert_eq!(s.fronted, 0, "order {order:?}");
+        assert!(s.insurance >= i0, "order {order:?}: solvent loser repaid: {} < {i0}", s.insurance);
+        assert_conserved(&view(&mut w));
+    }
 }

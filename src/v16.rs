@@ -26163,6 +26163,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         self.require_asset_live_reducible(request.asset_index)?;
         self.settle_account_side_effects_not_atomic(account, PUBLIC_B_CHUNK_ATOMS)?;
+        // v22(d5d3ee7) fronting r4 (council fronting-es-r2 finding 6): RebalanceReduce settles
+        // and writes a certificate, so it is a certifying settle too (Toly fronts on every
+        // `settleAndRefreshLeg`). Front before the certificate, exactly as
+        // `refresh_account_and_certify_not_atomic` does; the planner skips any stale, locked or
+        // liened account, so this is a no-op wherever the refresh hook would be. bps 0: one read.
+        self.front_at_settle_not_atomic(account)?;
         self.certify_account_after_local_settlement_with_price_override(account, None)?;
         let before_score = self.risk_score_unchecked(&account.as_view())?;
         let leg = Self::active_leg_for_asset(&account.as_view(), request.asset_index)?;
@@ -29562,11 +29568,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // A-6: clear the stress envelope on resolution (fork 9cee487) — restore accumulator +
         // sentinels to the no-envelope-open state BEFORE validate_shape so the pairing invariant holds.
         self.clear_stress_envelope_v16();
-        // v22(d5d3ee7) fronting r3 (Toly #24, handleResolveMarket `insFronted := 0`,
-        // Program.lean:1919 @06b4f17): the unrepaid front is written off AT resolve. The cash
-        // left insurance when it was fronted; only the counter is zeroed. Losers settling after
-        // this pay the resolved pot, never a front (repay finds F == 0). Resolved => F == 0.
-        self.write_off_all_fronted_insurance()?;
+        // v22(d5d3ee7) fronting r4 (A1-06): the front is NOT written off here. Toly's
+        // `handleResolveMarket` zeroes `insFronted` (Program.lean:1935 @08abab6) only because it
+        // requires `oiLong == oiShort == activeLegs == 0` first, so every loser has already repaid
+        // through `creditMarketFromLoser`. v2.2 resolves with legs open: a solvent loser settling
+        // after this still owes the front, and its payment repays insurance FIRST
+        // (`repay_fronted_insurance_from_loss_not_atomic` / `_from_principal_settlement_`), not
+        // the resolved pot. The write-off happens where Toly's precondition holds: at the payout
+        // snapshot (`initialize_resolved_payout_ledger_if_needed`, reached only once no negative
+        // PnL account is left), the empty-asset normalizer, and the terminal claim-free sweep.
         self.validate_shape()
     }
 

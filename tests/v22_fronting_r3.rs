@@ -2,8 +2,9 @@
 //! - The 150-slot ramp/bankruptcy cooldown (F-D3, Toly `RAMP_FRONT_COOLDOWN`) is GONE: Toly deleted it
 //!   at 06b4f17 (`realizeWinnerPnl` gates on `status == ACTIVE` only). We keep ADL == ONE, Normal sides
 //!   and not-mid-ramp (`effective == raw target`).
-//! - Resolve writes the unrepaid front off (Toly `handleResolveMarket` `insFronted := 0`,
-//!   Program.lean:1919 @06b4f17; percolator-lean #24): resolved => fronted == 0.
+//! - Round 4 (A1-06): resolve no longer writes the front off (it did in round 3, Toly #24); the
+//!   write-off is at the payout snapshot / terminal, after every loser has paid. See
+//!   `r4_resolve_keeps_front_while_loser_open`.
 //! Run: cargo test --features fork-facade --test v22_fronting_r3
 use percolator::{
     EngineAssetSlotV16Account, FrontPolicyV16, Market, MarketGroupV16HeaderAccount,
@@ -370,10 +371,12 @@ fn r3_mid_ramp_still_refuses() {
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// Toly #24 / port-plan amend A: resolve writes the unrepaid front off. The loser B never paid,
-/// A was fronted 150_000; ResolveMarket => fronted == 0 at once (not at the payout snapshot).
+/// Round 4 (A1-06): resolve does NOT write the front off while a loser can still repay it (v2.2
+/// resolves with legs open; Toly's at-resolve write-off relies on `activeLegs == 0`). The loser B
+/// never paid, A was fronted 150_000; after ResolveMarket the front is still outstanding and no
+/// cash moved. (Round 3 pinned the opposite: `r3_resolve_writes_off_unrepaid_front`.)
 #[test]
-fn r3_resolve_writes_off_unrepaid_front() {
+fn r4_resolve_keeps_front_while_loser_open() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
     assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
     assert_eq!(snap(&view(&mut w)).fronted, GAIN, "fixture: a front is outstanding");
@@ -384,37 +387,47 @@ fn r3_resolve_writes_off_unrepaid_front() {
         m.resolve_market_not_atomic(slot).expect("resolve");
     }
     let s = snap(&view(&mut w));
-    assert_eq!(s.fronted, 0, "resolved => insFronted == 0 (Toly #24)");
-    assert_eq!(s.insurance, ins_before, "write-off zeroes the counter only; no cash moves");
+    assert_eq!(s.fronted, GAIN, "front kept at resolve: B can still repay it");
+    assert_eq!(s.insurance, ins_before, "resolve moves no cash");
     assert_conserved(&view(&mut w));
 }
 
-/// Property: for every bps and every loser-payment fraction before resolve, resolved => F == 0,
-/// and a loser settling AFTER resolve pays the pot, not the (written-off) front.
+/// Property (replaces round 3's `r3_resolved_implies_no_front_property`): for every bps and every
+/// loser-payment timing, a loser settling AFTER resolve repays insurance first (insurance ends
+/// at least where it was before the front), and once the payout snapshot is captured F == 0.
 #[test]
-fn r3_resolved_implies_no_front_property() {
+fn r4_post_resolve_loser_repays_and_snapshot_implies_no_front_property() {
     for bps in [1u16, 2_500, 5_000, 10_000] {
         for pay_loser_first in [false, true] {
             let mut w = world_winner_ahead_of_loser(5_000_000);
+            let i0 = w.header.insurance.get();
             let _ = convert(&mut w, policy(bps));
             if pay_loser_first {
                 let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
                 refresh(&mut m, &mut w.b);
             }
             let ins_mid = w.header.insurance.get();
+            let f_mid = snap(&view(&mut w)).fronted;
             {
                 let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
                 let slot = m.header.current_slot.get() + 1;
                 m.resolve_market_not_atomic(slot).expect("resolve");
             }
-            assert_eq!(snap(&view(&mut w)).fronted, 0, "bps {bps} pay_first {pay_loser_first}");
-            // Settle the loser after resolve: insurance must not rise (no repay of a dead front).
-            {
+            assert_eq!(snap(&view(&mut w)).fronted, f_mid, "bps {bps} pay_first {pay_loser_first}: resolve keeps F");
+            // Settle the loser after resolve: it repays the outstanding front first.
+            for _ in 0..40 {
                 let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
-                let _ = m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0);
+                match m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0) {
+                    Ok(percolator::ResolvedCloseOutcomeV16::Closed { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
-            assert!(w.header.insurance.get() <= ins_mid, "bps {bps}: no repay after resolve");
+            assert_eq!(w.header.insurance.get(), ins_mid + f_mid, "bps {bps}: repaid after resolve");
+            assert_eq!(w.header.insurance.get(), i0, "bps {bps}: insurance whole (solvent loser)");
             assert_eq!(snap(&view(&mut w)).fronted, 0);
+            if w.header.payout_snapshot_captured != 0 {
+                assert_eq!(snap(&view(&mut w)).fronted, 0, "snapshot => F == 0");
+            }
             assert_conserved(&view(&mut w));
         }
     }
