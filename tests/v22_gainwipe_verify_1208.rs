@@ -697,13 +697,14 @@ fn gw5_gain_short_of_debt_pays_all_it_has_to_the_loss_domain() {
     }
 }
 
-/// The netting kernel no longer counts the same support twice. W holds an earlier claim on
-/// (1,Short) that S1 has only partly backed (S1 refreshed after the first rise only), so L's
-/// gain has real but PARTIAL support (0 < support < L's debt). The support L draws pays its debt
-/// and the face it matched is burned; before, `kernel_gain_against_loss_after_support` burned only
-/// `face - old_loss` whenever any loss remained, so L ALSO kept that face as a positive claim
-/// (here +37,591 on an emptied domain) while its debt was cleared: W's backing was taken and L
-/// was credited twice.
+/// The netting kernel no longer counts the same support twice, and (fix429, council L1) the
+/// test pins exact values. W holds an earlier claim on (1,Short) that S1 has only partly backed
+/// (S1 refreshed after the first rise only), so the pool is below rate 1 when L arrives owing
+/// 101,663. Before A1-38 the kernel kept the support-matched face as well as spending its support
+/// (L credited twice from W's backing); A1-38 then spent L's gain at the transient rate (L -1,663,
+/// fair +837, the rest stranded). Now L's gain waits: the refresh changes nothing but L's own
+/// loss leg (capital 200,000 into (0,Long)), W's claim and the pool are untouched, and once S1
+/// has paid, L is credited at par to exactly 837.
 #[test]
 fn gw6_partial_support_is_not_counted_twice() {
     let mut b = Book::build(200_000, [0, 0], true);
@@ -718,31 +719,437 @@ fn gw6_partial_support_is_not_counted_twice() {
     b.refresh(S0).unwrap();
     b.recover(0);
     let d3 = dom(&b, 1, true);
-    assert!(d3.0 != 0 && d3.0 < d3.1, "(1,Short) partly backed: {d3:?}");
-    let w_claim_before = b.accounts[W].pnl.get();
-    let pre = check(&mut b, "gw6 pre");
+    assert_eq!(d3, (100_000, 102_500, 975_609_756_097), "(1,Short) partly backed");
+    let w_before = (b.accounts[W].capital.get(), b.accounts[W].pnl.get());
+    assert_eq!(w_before.1, 102_500);
+    let pre = indep(&mut b, "gw6 pre");
 
     b.refresh(L).unwrap();
-    let post = check(&mut b, "gw6 post");
-    // Value can only move, never appear: L's equity is at most capital + gain - loss.
-    let l_max = 200_000i128 + 102_500 - L_LOSS_7_FALLS;
-    assert!(
-        l_equity(&b) <= l_max,
-        "L credited more than capital + gain - loss: {} > {l_max}",
-        l_equity(&b)
-    );
-    assert!(
-        b.accounts[L].pnl.get() <= 0,
-        "L cannot hold a positive claim while it still owes ({})",
-        b.accounts[L].pnl.get()
-    );
+    let post = indep(&mut b, "gw6 post");
     assert_eq!(
-        b.accounts[W].pnl.get(),
-        w_claim_before,
-        "W's face untouched"
+        (post.capital[L], post.pnl[L]),
+        (0, 200_000 - L_LOSS_7_FALLS),
+        "L's capital paid its loss; the debt waits for the gain"
     );
-    assert_eq!(post.v, pre.v);
+    assert!(l_gain_pending(&b), "the gain is not spent at the transient rate");
+    assert_eq!(dom(&b, 1, true), d3, "W's pool untouched");
+    assert_eq!((post.capital[W], post.pnl[W]), w_before, "W untouched");
+    assert_eq!(post.fresh[0], pre.fresh[0] + 200_000, "L's capital booked to (0,Long)");
+    assert_eq!(post.vault, pre.vault);
     assert_eq!(post.r, pre.r, "nothing pushed into R");
+
+    b.refresh(S1).unwrap();
+    b.refresh(L).unwrap();
+    let end = indep(&mut b, "gw6 end");
+    assert_eq!((end.capital[L], end.pnl[L]), (0, 837), "200,000 + 102,500 - 301,663");
+    assert_eq!(dom(&b, 1, true), (103_337, 103_337, RATE_ONE), "W 102,500 + L 837, all owned");
+    assert_eq!(dom(&b, 0, false), (301_663, 301_662, RATE_ONE), "S0 fully backed");
+    assert_eq!(end.r, 0);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// fix429 (v22fix, 2026-12-08), council gainfix429 H1/M3/L1/L3: the result must not depend on the
+// refresh order. Toly's Lean 08abab6 `realizeWinnerPnl` (Program.lean:592-608) leaves a gain the
+// pool cannot cover PENDING until the losers settle into R_m; it never burns it. Here a plain
+// refresh (or the refresh crank) leaves a K/F gain leg that cannot pay the account's debt in full
+// at rate 1 from fresh counterparty backing UNSETTLED (the gain stays in the leg, exactly as if the
+// leg had not been touched), and the next refresh after the losers have paid credits it. Every
+// test below compares an adversarial order with the honest order (losers first) on exact values.
+// ---------------------------------------------------------------------------------------------
+
+/// Number of source domains in the 2-asset book: (0,Long)=0, (0,Short)=1, (1,Long)=2, (1,Short)=3.
+const DOMAINS: usize = 4;
+
+/// Everything a refresh order could change. Read field by field from the accounts and the
+/// per-domain states, never from the header's own aggregates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fin {
+    capital: Vec<u128>,
+    pnl: Vec<i128>,
+    insurance: u128,
+    vault: u128,
+    fresh: [u128; DOMAINS],
+    claims: [u128; DOMAINS],
+    r: i128,
+}
+
+fn dom_idx(b: &Book, d: usize) -> (u128, u128, u128) {
+    dom(b, d / 2, d % 2 == 1)
+}
+
+fn fin(b: &Book) -> Fin {
+    let mut fresh = [0u128; DOMAINS];
+    let mut claims = [0u128; DOMAINS];
+    for d in 0..DOMAINS {
+        let (f, c, _) = dom_idx(b, d);
+        fresh[d] = f;
+        claims[d] = c;
+    }
+    Fin {
+        capital: b.accounts.iter().map(|a| a.capital.get()).collect(),
+        pnl: b.accounts.iter().map(|a| a.pnl.get()).collect(),
+        insurance: b.header.insurance.get(),
+        vault: b.header.vault.get(),
+        fresh,
+        claims,
+        r: atoms(b).r,
+    }
+}
+
+/// Atoms sitting in a domain above its registered claims (no owner): they lapse into R at
+/// bucket expiry. Fresh backing is whole atoms and claims round down, so the honest order
+/// leaves 1 atom of rounding dust in (0,Long) (S0's face 264,908 vs L's loss 264,909 rounded
+/// up); every comparison below is against the honest order, not against 0.
+fn unowned(f: &Fin) -> u128 {
+    (0..DOMAINS)
+        .map(|d| f.fresh[d].saturating_sub(f.claims[d]))
+        .sum()
+}
+
+/// Conservation that is NOT the definition of R (council L1): every term is read independently
+/// and compared with a ground truth the test keeps itself. V == what was deposited less what was
+/// withdrawn; C == sum of the accounts' capital; Bfresh == sum of the per-domain fresh backing;
+/// then V == C + I + P + Bfresh + R with R >= 0 (nothing is created).
+fn indep(b: &mut Book, label: &str) -> Fin {
+    let h = b.header;
+    let v = h.vault.get();
+    assert_eq!(v, b.deposited, "{label}: V == deposits - withdrawals");
+    let c: u128 = b.accounts.iter().map(|a| a.capital.get()).sum();
+    assert_eq!(h.c_tot.get(), c, "{label}: C == sum of capital");
+    let f = fin(b);
+    let bfresh: u128 = f.fresh.iter().sum();
+    assert_eq!(
+        h.source_fresh_backing_total_num.get() / BOUND_SCALE,
+        bfresh,
+        "{label}: Bfresh == sum of the domains' fresh backing"
+    );
+    let i = h.insurance.get();
+    let p = h.backing_provider_earnings_total.get();
+    let r = v as i128 - (c + i + p + bfresh) as i128;
+    assert!(r >= 0, "{label}: R >= 0 (V {v} < C {c} + I {i} + P {p} + Bfresh {bfresh})");
+    assert_eq!(f.r, r, "{label}: R");
+    b.conservation(label);
+    f
+}
+
+/// The honest order: the losers (S0, S1) are refreshed first, then the winners.
+fn honest_after_moves(b: &mut Book, with_w: bool) {
+    b.refresh(S0).unwrap();
+    b.refresh(S1).unwrap();
+    if with_w {
+        b.refresh(W).unwrap();
+    }
+    b.refresh(L).unwrap();
+}
+
+/// L's asset-1 leg still holds its K/F gain: its snapshot has not moved since the trade.
+fn l_gain_pending(b: &Book) -> bool {
+    let leg = b.accounts[L]
+        .legs
+        .iter()
+        .map(|l| l.try_to_runtime().unwrap())
+        .find(|l| l.active && l.asset_index == 1)
+        .unwrap();
+    leg.k_snap != b.asset(1).k_long
+}
+
+/// H1 (attacker atk1, trader T1, risk r1): L refreshed BEFORE S1 has paid. Before this fix L
+/// ended at 0 and S1's later 102,500 sat unowned in (1,Short) (lapsing to R) with (0,Long)
+/// 64,908 short. Now the refresh leaves the gain pending; once S1 pays, the next refresh gives
+/// exactly the honest result: L 37,591, S1's payment owned, (0,Long) fully backed, R 0.
+#[test]
+fn gw7_l_refreshed_before_s1_pays_keeps_the_gain_pending() {
+    for ins in [[0u128, 0], [1_000_000, 1_000_000]] {
+        let label = format!("ins={ins:?}");
+        let mut b = Book::new(200_000, ins);
+        b.step(1, true);
+        b.step(1, true);
+        for _ in 0..6 {
+            b.step(0, false);
+        }
+        b.refresh(S0).unwrap();
+        b.recover(0);
+        indep(&mut b, &format!("{label}: pre"));
+        b.refresh(L).unwrap();
+        let mid = indep(&mut b, &format!("{label}: after L (S1 unpaid)"));
+        assert_eq!(
+            (mid.capital[L], mid.pnl[L]),
+            (0, -64_909),
+            "{label}: capital paid the loss, the debt waits for the gain"
+        );
+        assert!(l_gain_pending(&b), "{label}: the gain stays pending in its leg");
+        assert_eq!(dom(&b, 1, true), (0, 0, RATE_ONE), "{label}: nothing burned");
+        assert_eq!(dom(&b, 0, false), (200_000, 264_908, 754_979_087_079));
+        // A second refresh before S1 pays changes nothing.
+        b.refresh(L).unwrap();
+        assert_eq!(fin(&b), mid, "{label}: idempotent while S1 has not paid");
+        b.refresh(S1).unwrap();
+        indep(&mut b, &format!("{label}: after S1"));
+        assert_eq!(dom(&b, 1, true), (102_500, 0, RATE_ONE), "{label}: S1 paid");
+        b.refresh(L).unwrap();
+        let end = indep(&mut b, &format!("{label}: after 2nd L"));
+        assert!(!l_gain_pending(&b), "{label}: credited");
+        assert_eq!((end.capital[L], end.pnl[L]), (0, 37_591), "{label}");
+        assert_eq!(dom(&b, 1, true), (37_591, 37_591, RATE_ONE), "{label}: owned");
+        assert_eq!(dom(&b, 0, false), (264_909, 264_908, RATE_ONE), "{label}");
+        assert_eq!(end.r, 0, "{label}: nothing in R");
+        assert_eq!(end.insurance, ins[0] + ins[1], "{label}: insurance untouched");
+
+        let mut h = Book::new(200_000, ins);
+        h.step(1, true);
+        h.step(1, true);
+        for _ in 0..6 {
+            h.step(0, false);
+        }
+        h.refresh(S0).unwrap();
+        h.refresh(S1).unwrap();
+        h.recover(0);
+        h.refresh(L).unwrap();
+        assert_eq!(end, fin(&h), "{label}: identical to the honest order");
+
+        // ...and L walks out with exactly 37,591; nothing lapses into R afterwards.
+        let o = b.close_leg(L, 0).unwrap();
+        assert_eq!(charged(&o), 0, "{label}: no deficit left to charge");
+        let out = exit_l(&mut b, &label);
+        assert_eq!(out, 37_591, "{label}");
+        assert_eq!(dom(&b, 1, true).0, 0, "{label}: (1,Short) paid out to its owner");
+        let to = b.slot.max(40);
+        idle_to(&mut b, to);
+        let s = b.slot;
+        let _ = b
+            .m()
+            .expire_source_backing_bucket_not_atomic(DOM_L_GAIN_SRC, s);
+        let after = indep(&mut b, &format!("{label}: after expiry"));
+        assert_eq!(after.r, 0, "{label}: nothing lapses into R");
+        assert_eq!(after.insurance, ins[0] + ins[1], "{label}");
+    }
+}
+
+/// H1 (risk r4): S1 has paid only the first of the two rises (50,000 of 102,500) when L is
+/// refreshed. Before: 50,000 paid toward the debt, the other 52,500 of face netted/burned, L 0,
+/// S1's later 52,500 unowned. Now the gain waits for the rest, then gives the honest result.
+#[test]
+fn gw8_partial_s1_payment_waits_then_credits_in_full() {
+    for ins in [[0u128, 0], [1_000_000, 1_000_000]] {
+        let label = format!("ins={ins:?}");
+        let mut b = Book::new(200_000, ins);
+        b.step(1, true);
+        b.refresh(S1).unwrap();
+        b.step(1, true);
+        for _ in 0..6 {
+            b.step(0, false);
+        }
+        b.refresh(S0).unwrap();
+        b.recover(0);
+        assert_eq!(dom(&b, 1, true), (50_000, 0, RATE_ONE), "{label}: half paid");
+        b.refresh(L).unwrap();
+        let mid = indep(&mut b, &format!("{label}: after L"));
+        assert_eq!((mid.capital[L], mid.pnl[L]), (0, -64_909), "{label}");
+        assert!(l_gain_pending(&b), "{label}");
+        assert_eq!(dom(&b, 1, true), (50_000, 0, RATE_ONE), "{label}: untouched");
+        b.refresh(S1).unwrap();
+        b.refresh(L).unwrap();
+        let end = indep(&mut b, &format!("{label}: end"));
+        assert_eq!((end.capital[L], end.pnl[L]), (0, 37_591), "{label}");
+        assert_eq!(dom(&b, 1, true), (37_591, 37_591, RATE_ONE), "{label}");
+        assert_eq!(dom(&b, 0, false), (264_909, 264_908, RATE_ONE), "{label}");
+        assert_eq!(end.r, 0, "{label}");
+        let mut h = selective_bankruptcy_book_with(200_000, 0, 6, 2);
+        if ins != [0, 0] {
+            h = Book::new(200_000, ins);
+            h.step(1, true);
+            h.step(1, true);
+            for _ in 0..6 {
+                h.step(0, false);
+            }
+            h.refresh(S0).unwrap();
+            h.refresh(S1).unwrap();
+            h.recover(0);
+        }
+        h.refresh(L).unwrap();
+        assert_eq!(end, fin(&h), "{label}: identical to the honest order");
+    }
+}
+
+/// Book with W (an earlier claimant of (1,Short)) where S1 has paid `paid` of `rises` 5% rises
+/// and W registered its claim after each paid rise; asset 0 then falls `falls` times, S0 settles
+/// and asset 0 goes to Recovery. L is not touched.
+fn thin_pool_book(ins: [u128; 2], rises: usize, paid: usize, falls: usize) -> Book {
+    let mut b = Book::build(200_000, ins, true);
+    for i in 0..rises {
+        b.step(1, true);
+        if i < paid {
+            b.refresh(S1).unwrap();
+        }
+        b.refresh(W).unwrap();
+    }
+    for _ in 0..falls {
+        b.step(0, false);
+    }
+    b.refresh(S0).unwrap();
+    b.recover(0);
+    b
+}
+
+/// M3 (lp_p1 / lp_p3 / trader T2) and L1 (gw6 exact): an earlier claimant W on a partly paid
+/// pool. Before: L's gain was spent at the transient stored rate (< 1), L ended at -1,663 (fair
+/// +837), tag 130 drew 1,663 from insurance and up to 57,626 later sat unowned in (1,Short).
+/// Now L's gain waits while the pool is below rate 1 and is credited at par once S1 has paid:
+/// L ends at exactly 200,000 + 102,500 - 301,663 = 837 (two rises) in either order, tag 130
+/// charges nothing, and (1,Short)'s backing equals its claims.
+#[test]
+fn gw10_earlier_claimant_on_a_partly_paid_pool() {
+    for (rises, gain) in [(2usize, 102_500i128), (3, 157_625)] {
+        for ins in [[1_000_000u128, 1_000_000], [10_000_000, 0]] {
+            let label = format!("rises={rises} ins={ins:?}");
+            let fair = 200_000 + gain - L_LOSS_7_FALLS;
+            // Adversarial: L refreshed while (1,Short) is partly paid.
+            let mut b = thin_pool_book(ins, rises, 1, 7);
+            let (f0, c0, r0) = dom(&b, 1, true);
+            assert!(f0 != 0 && r0 < RATE_ONE && f0 < c0, "{label}: partly paid {f0} {c0} {r0}");
+            let w_before = (b.accounts[W].capital.get(), b.accounts[W].pnl.get());
+            b.refresh(L).unwrap();
+            let mid = indep(&mut b, &format!("{label}: after L"));
+            assert_eq!((mid.capital[L], mid.pnl[L]), (0, -101_663), "{label}: debt waits");
+            assert!(l_gain_pending(&b), "{label}");
+            assert_eq!(dom(&b, 1, true), (f0, c0, r0), "{label}: pool untouched");
+            assert_eq!((mid.capital[W], mid.pnl[W]), w_before, "{label}: W untouched");
+            b.refresh(S1).unwrap();
+            b.refresh(W).unwrap();
+            b.refresh(L).unwrap();
+            let end = indep(&mut b, &format!("{label}: end"));
+            assert_eq!((end.capital[L], end.pnl[L]), (0, fair), "{label}: L == fair");
+            let (f1, c1, r1) = dom(&b, 1, true);
+            assert_eq!((f1, r1), (c1, RATE_ONE), "{label}: no unowned atoms in (1,Short)");
+            assert_eq!(end.pnl[W], gain, "{label}: W keeps its whole gain");
+            assert_eq!(end.r, 0, "{label}");
+            let o = b.close_leg(L, 0).unwrap();
+            assert_eq!(charged(&o), 0, "{label}: no deficit, insurance not drawn");
+            assert_eq!(b.header.insurance.get(), ins[0] + ins[1], "{label}");
+            // Honest: S1 pays first.
+            let mut h = thin_pool_book(ins, rises, 1, 7);
+            h.refresh(S1).unwrap();
+            h.refresh(W).unwrap();
+            h.refresh(L).unwrap();
+            assert_eq!(end, fin(&h), "{label}: identical to the honest order");
+        }
+    }
+}
+
+/// Every order of the three refreshes that matter (L, W, S1) on a pool S1 has not paid at all,
+/// two winners: the final state after a settling pass is identical, with W and L both whole.
+#[test]
+fn gw9_two_winners_every_refresh_order() {
+    let orders: [[usize; 3]; 6] = [
+        [L, W, S1],
+        [L, S1, W],
+        [W, L, S1],
+        [W, S1, L],
+        [S1, L, W],
+        [S1, W, L],
+    ];
+    for ins in [[0u128, 0], [1_000_000, 1_000_000]] {
+        let mut reference: Option<Fin> = None;
+        for order in orders {
+            let label = format!("ins={ins:?} order={order:?}");
+            let mut b = Book::build(200_000, ins, true);
+            b.step(1, true);
+            b.step(1, true);
+            for _ in 0..6 {
+                b.step(0, false);
+            }
+            b.refresh(S0).unwrap();
+            b.recover(0);
+            for who in order {
+                b.refresh(who).unwrap();
+                indep(&mut b, &format!("{label}: after {who}"));
+            }
+            for who in [S1, W, L] {
+                b.refresh(who).unwrap();
+            }
+            let f = indep(&mut b, &format!("{label}: settled"));
+            assert_eq!((f.capital[L], f.pnl[L]), (0, 37_591), "{label}");
+            assert_eq!(f.pnl[W], 102_500, "{label}");
+            assert_eq!(dom(&b, 1, true), (140_091, 140_091, RATE_ONE), "{label}");
+            assert_eq!(f.r, 0, "{label}");
+            match &reference {
+                None => reference = Some(f),
+                Some(r) => assert_eq!(&f, r, "{label}: order independent"),
+            }
+        }
+    }
+}
+
+/// atk2 (attacker): two winners on a partly paid pool, W first vs L first. Before: W-first left
+/// L at 35,968 and 1,623 atoms unowned. Now both orders end identical, L 37,591.
+#[test]
+fn gw11_winner_refresh_order_strands_nothing() {
+    let run = |l_first: bool| {
+        let mut b = Book::build(200_000, [1_000_000, 1_000_000], true);
+        b.step(1, true);
+        b.refresh(S1).unwrap();
+        b.step(1, true);
+        for _ in 0..6 {
+            b.step(0, false);
+        }
+        b.refresh(S0).unwrap();
+        b.recover(0);
+        let first = if l_first { [L, W] } else { [W, L] };
+        for who in first {
+            b.refresh(who).unwrap();
+            indep(&mut b, &format!("l_first={l_first} after {who}"));
+        }
+        b.refresh(S1).unwrap();
+        b.refresh(L).unwrap();
+        b.refresh(W).unwrap();
+        indep(&mut b, &format!("l_first={l_first} end"))
+    };
+    let a = run(true);
+    let c = run(false);
+    assert_eq!(a, c, "winner refresh order");
+    assert_eq!((a.capital[L], a.pnl[L]), (0, 37_591));
+    assert_eq!(unowned(&a), unowned(&c));
+    assert_eq!(a.fresh[DOM_L_GAIN_SRC], a.claims[DOM_L_GAIN_SRC], "(1,Short) fully owned");
+}
+
+/// Product call (decision file, NEEDS KHUBAIR): tag 130 on L's dead leg while L's gain is still
+/// pending (L refreshed, S1 not yet paid) charges L's debt exactly as tag 130 always did on an
+/// account whose gain leg is unsettled (Lean ClearDeadLeg :1847-1887 writes the shortfall off;
+/// the gain stays pending, realizeWinnerPnl). The pending refresh adds no new outcome: the state
+/// is identical to tag 130 with no refresh of L at all (base behaviour, unchanged here).
+#[test]
+fn gw12_tag130_while_the_gain_is_pending_equals_tag130_without_a_refresh() {
+    let ins = [1_000_000u128, 1_000_000];
+    let book = || {
+        let mut b = Book::new(200_000, ins);
+        b.step(1, true);
+        b.step(1, true);
+        for _ in 0..6 {
+            b.step(0, false);
+        }
+        b.refresh(S0).unwrap();
+        b.recover(0);
+        b
+    };
+    let mut a = book();
+    a.refresh(L).unwrap();
+    assert!(l_gain_pending(&a));
+    let oa = a.close_leg(L, 0).unwrap();
+    let mut c = book();
+    let oc = c.close_leg(L, 0).unwrap();
+    assert_eq!(oa.insurance_used, 64_909);
+    assert_eq!(oc.insurance_used, 64_909);
+    for b in [&mut a, &mut c] {
+        b.refresh(S1).unwrap();
+        b.refresh(L).unwrap();
+    }
+    let fa = indep(&mut a, "refresh-then-130");
+    let fc = indep(&mut c, "130-only");
+    assert_eq!(fa, fc);
+    assert_eq!((fa.capital[L], fa.pnl[L]), (0, 102_500));
+    assert_eq!(dom(&a, 1, true), (102_500, 102_500, RATE_ONE), "S1's payment owned by L");
+    assert_eq!(fa.insurance, ins[0] + ins[1] - 64_909);
 }
 
 mod prop {
@@ -782,6 +1189,93 @@ mod prop {
             prop_assert_eq!(m.r, 0);
             prop_assert_eq!(h.v, m.v);
             prop_assert_eq!(honest.header.insurance.get(), mid.header.insurance.get());
+        }
+    }
+
+    /// The refresh order of the four accounts once both moves have happened.
+    fn perm(n: usize, k: usize) -> Vec<usize> {
+        let mut pool: Vec<usize> = (0..n).collect();
+        let mut out = Vec::with_capacity(n);
+        let mut k = k;
+        for m in (1..=n).rev() {
+            out.push(pool.remove(k % m));
+            k /= m;
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 96, .. ProptestConfig::default() })]
+
+        /// fix429: order independence over EVERY permutation of the refresh order of L, S0, S1
+        /// (and W) after the moves, over amounts (L's capital, falls, rises, how many rises S1
+        /// had already paid, whether W holds an earlier claim) with non-zero insurance on both
+        /// assets. After a settling pass every order ends in exactly the honest order's state
+        /// (each account's capital and PnL, every domain's backing and claims, insurance, R),
+        /// with the independent conservation check after every single refresh.
+        #[test]
+        fn prop_every_refresh_order_ends_identical(
+            l_dep in 200_000u128..400_000,
+            falls in 1usize..=7,
+            rises in 1usize..=3,
+            paid in 0usize..=3,
+            with_w in any::<bool>(),
+            recover in any::<bool>(),
+            ins0 in 1u128..5_000_000,
+            ins1 in 1u128..5_000_000,
+            k in 0usize..24,
+        ) {
+            let paid = paid.min(rises);
+            let n = if with_w { 4 } else { 3 };
+            let order = perm(n, k);
+            let build = || {
+                let mut b = Book::build(l_dep, [ins0, ins1], with_w);
+                for i in 0..rises {
+                    b.step(1, true);
+                    if i < paid {
+                        b.refresh(S1).unwrap();
+                        if with_w {
+                            b.refresh(W).unwrap();
+                        }
+                    }
+                }
+                for _ in 0..falls {
+                    b.step(0, false);
+                }
+                if recover {
+                    b.refresh(S0).unwrap();
+                    b.recover(0);
+                }
+                b
+            };
+            let settle = |b: &mut Book, label: &str| {
+                for who in [S0, S1, W, L, W, L] {
+                    if who < n {
+                        b.refresh(who).unwrap();
+                        indep(b, &format!("{label}: settle {who}"));
+                    }
+                }
+                fin(b)
+            };
+            let mut h = build();
+            indep(&mut h, "honest pre");
+            let honest_order: Vec<usize> = [S0, S1, W, L].into_iter().filter(|&a| a < n).collect();
+            for &who in &honest_order {
+                h.refresh(who).unwrap();
+                indep(&mut h, &format!("honest after {who}"));
+            }
+            let reference = settle(&mut h, "honest");
+
+            let mut b = build();
+            for &who in &order {
+                b.refresh(who).unwrap();
+                indep(&mut b, &format!("order {order:?}: after {who}"));
+            }
+            let got = settle(&mut b, &format!("order {order:?}"));
+            prop_assert_eq!(&got, &reference, "order {:?}", order);
+            prop_assert!(got.r >= 0);
+            prop_assert_eq!(unowned(&got), unowned(&reference));
+            prop_assert_eq!(got.insurance, ins0 + ins1);
         }
     }
 }
