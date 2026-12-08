@@ -267,9 +267,13 @@ fn v16_burned_gain_backing_stays_out_of_the_provider_exit_opposite_winners() {
     }
 }
 
-/// Live, every position settled after the winner was cranked first: the loser's payment sits in
-/// the domain under no claim. The provider exit refuses everything past provider principal,
-/// before it touches a byte, and pays the principal out.
+/// Live, every position settled after the winner was cranked first. fix429 r3 (council
+/// gainfix429r2 H1'): the auto-crank no longer liquidates the underwater winner while its gain is
+/// pending (its losers have not paid), so the loser's payment is no longer stranded in the domain
+/// under no claim: it backs the winner's 852,131 claim (1 atom short: the claim is the floor of
+/// the face, the payment the loser's rounded loss). The provider exit still refuses everything
+/// past what no claim needs, before it touches a byte; with a provider, its principal less the
+/// one atom of rounding the claim needs is what it can take out.
 #[test]
 fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
     for (backing, principal) in [(Backing::None, 0u128), (Backing::Live(50_000), 50_000)] {
@@ -279,34 +283,29 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
         }
         let d = World::loss_domain(0, false);
         let (claims, held) = w.domain(d);
-        // fix429 (council gainfix429 H1): the winner's gain is no longer burned in any crank
-        // order (this file's "open rule B" is closed: the winner keeps 852,131 whichever account
-        // is cranked first). Here the winner is cranked first while underwater, so the auto-crank
-        // liquidates it (a forced settlement): its unsupported face nets 1:1 against its debt
-        // and the rest stays its claim, and the loser's later payment for the netted part sits
-        // in the domain under no claim (spec §11.1 D16). The provider exit below is unchanged.
-        assert_eq!(
-            claims, 852_131,
-            "{backing:?}: the winner keeps its claim on the domain"
-        );
+        assert_eq!(claims, 852_131, "{backing:?}: the winner keeps its claim on the domain");
         assert_eq!(w.engine_equity(1), 852_131, "{backing:?}: winner");
-        assert!(
-            held > principal + 800_000,
-            "{backing:?}: the loser's payment sits in the domain: {held}"
+        assert_eq!(
+            held,
+            claims - 1 + principal,
+            "{backing:?}: the loser's payment backs the claim, nothing sits unowned"
         );
         let before = (w.header, w.markets.clone());
-        for amount in [held, principal + 1] {
+        for amount in [held, principal + 1, principal] {
+            if amount == 0 {
+                continue;
+            }
             assert_eq!(
                 w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, amount)),
                 Err(V16Error::LockActive),
-                "{backing:?}: {amount} is past provider principal"
+                "{backing:?}: {amount} is past what no claim needs"
             );
             assert!(w.header == before.0 && w.markets == before.1);
         }
         if principal != 0 {
-            w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, principal))
-                .expect("a provider takes out what it put in");
-            assert_eq!(w.domain(d), (852_131, held - principal));
+            w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, principal - 1))
+                .expect("a provider takes out what no claim needs");
+            assert_eq!(w.domain(d), (852_131, held - (principal - 1)));
         }
     }
 }

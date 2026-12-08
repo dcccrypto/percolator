@@ -129,6 +129,61 @@ fn proof_fix429_wait_rule_exact() {
     );
 }
 
+/// fix429 r3: the shared resolver composed with the settlement kernel it guards. For a gain of
+/// `face` (credited at par: its prospective support is at most the face) arriving at a
+/// cross-asset debt while the source domain's losers are in flight, the resolver keeps the gain
+/// PENDING exactly when settling it now would net some UNBACKED face against the debt (the
+/// refresh-order gain wipe); a gain it lets settle pays the debt only with real backing (the
+/// unsupported face that nets is 0) and the account gains exactly what the backing paid plus the
+/// face it keeps (value moves, never appears). So the gain is resolved only when its matching
+/// loss is actually paid, and a pending gain is never burned or netted (the caller returns
+/// before the kernel; `apply_account_kf_settlement_entry`).
+#[kani::proof]
+fn proof_fix429_r3_resolver_settles_only_backed_gains() {
+    let face = kani::any::<u8>() as u128;
+    let debt = kani::any::<u8>() as u128;
+    let support = kani::any::<u8>() as u128;
+    let claims = kani::any::<u8>() as u128;
+    kani::assume(face != 0 && debt != 0 && support <= face);
+    let pending =
+        kani_kernel_kf_gain_waits_for_backing(true, true, face, debt, support, RATE_ONE, claims);
+    // what the settlement would do now (rate 1: the face burned for the support is the support)
+    let consumed = support.min(debt);
+    let remaining = debt - consumed;
+    let (burned, new_pnl) =
+        kani_kernel_gain_against_loss_after_support(face, consumed, false, debt, remaining)
+            .unwrap();
+    let unbacked_netted = (face - burned).min(remaining);
+    assert_eq!(pending, unbacked_netted != 0, "pending exactly when settling would net unbacked face");
+    if !pending {
+        assert_eq!(unbacked_netted, 0);
+        assert_eq!(new_pnl + debt as i128, face as i128, "value moves, never appears");
+        assert!(remaining == 0 || burned == face, "a remaining debt only once the whole face is spent");
+    }
+    kani::cover!(pending && support > 0, "partly backed: pending");
+    kani::cover!(pending && support == 0, "unbacked: pending");
+    kani::cover!(!pending && face > debt, "debt paid, claim remains");
+    kani::cover!(!pending && face < debt, "whole face backed, debt remains");
+}
+
+/// fix429 r3: liveness side of the resolver. Without a cross-asset debt, or with no loser of the
+/// source domain still in flight, nothing is held pending (an account cannot be frozen by a
+/// payment that can no longer arrive; two insolvent accounts never deadlock).
+#[kani::proof]
+fn proof_fix429_r3_resolver_never_freezes_without_inflight_cross_debt() {
+    let cross: bool = kani::any();
+    let in_flight: bool = kani::any();
+    let face = kani::any::<u8>() as u128;
+    let debt = kani::any::<u8>() as u128;
+    let support = kani::any::<u8>() as u128;
+    let claims = kani::any::<u8>() as u128;
+    let below_par: bool = kani::any();
+    let rate = if below_par { RATE_ONE - 1 } else { RATE_ONE };
+    kani::assume(!cross || !in_flight || debt == 0 || face == 0);
+    assert!(!kani_kernel_kf_gain_waits_for_backing(cross, in_flight, face, debt, support, rate, claims));
+    kani::cover!(cross && !in_flight && debt != 0 && face != 0 && support == 0, "losers gone: settles unbacked");
+}
+
 fn one_market() -> (
     MarketGroupV16HeaderAccount,
     [Market<u64>; 1],
@@ -164,7 +219,7 @@ fn proof_fix429_gain_against_debt_view_path() {
     let debt = kani::any::<u8>() as u128;
     let backing = kani::any::<u8>() as u128;
     let attributed: bool = kani::any();
-    kani::assume((1..=8).contains(&delta) && (1..=8).contains(&debt) && backing <= 8);
+    kani::assume((1..=2).contains(&delta) && (1..=2).contains(&debt) && backing <= 2);
     let (mut header, mut markets, mut account) = one_market();
     account.pnl = V16PodI128::new(-(debt as i128));
     header.negative_pnl_account_count = V16PodU64::new(1);

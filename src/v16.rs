@@ -19591,22 +19591,44 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         ))
     }
 
-    /// fix429: `V16Core::kernel_kf_gain_waits_for_backing` for a K/F gain of `face` on `leg`,
-    /// sourced from `source_domain`, arriving at `account`. Only in Live, on an Active asset whose
-    /// leg side is in its current epoch and Normal (a reset, DrainOnly, Recovery or Resolved
-    /// settlement always settles), never for an account with a close residual pending, and only
-    /// for a debt the #299 provenance attributes to one loss domain of another asset, while the
-    /// source domain's loser side still has stale legs. Read-only.
-    fn kf_gain_waits_for_backing(
+    /// fix429 r3: THE shared pending-gain resolver (Lean 08abab6 `realizeWinnerPnl`,
+    /// Program.lean:577-608). Whether a K/F gain of `face` on `leg`, sourced from `source_domain`,
+    /// stays PENDING in its leg instead of being credited to `account` now. Every K/F settlement
+    /// path calls it (through `apply_account_kf_settlement_entry`); `account_has_pending_kf_gain`
+    /// asks it for the paths that must not proceed past a pending gain. Read-only.
+    ///
+    /// Lean keeps a winner's gain as the leg's `posPnl` and realizes it into capital only when
+    /// the market's realized pool covers the pending gains (:585, `R_m >= P^+_m`); otherwise it
+    /// stays pending "until losers settle into R_m" (:574, :608), and a loss on ANOTHER leg
+    /// never touches it (`settleFirewallLoss` burns only its own leg's `posPnl`, :656-659).
+    /// This engine nets one account-wide PnL scalar, so a gain credited now is netted against a
+    /// loss of another asset at once (a debt it cures, or a later loss that burns it), with no
+    /// backing behind the unbacked part: the losers' later payment then has no owner and the
+    /// loss domain stays short (council gainfix429 H1, gainfix429r2 H1'). The gain therefore
+    /// stays pending exactly while such cross-asset netting is possible and the source domain
+    /// cannot yet back it at par:
+    /// * a cross-asset debt: the account owes a debt the #299 provenance attributes to one loss
+    ///   domain of another asset (with no debt the gain registers as before; see the comment in
+    ///   the body and spec §11.1 D16 site 1). A same-asset debt is the price path reversing
+    ///   (its twin's losers net to a gain and never pay in; 9a681a69, issue #127) and an
+    ///   unattributable debt has no domain to route to: both settle as before;
+    /// * the source domain's loser side still has stale legs (a payment can still arrive);
+    ///   with none left, waiting cannot change the outcome and would freeze the account (two
+    ///   insolvent accounts whose gains are each other's debts), so the gain settles;
+    /// * `kernel_kf_gain_waits_for_backing`: fresh backing below the part of the face that must
+    ///   pay the debt (`min(face, debt)`), or a stored rate below par while the domain
+    ///   carries claims (Lean `R_m < P^+_m`);
+    /// * only in Live, on an Active asset whose leg side is Normal and in its current epoch,
+    ///   with no close residual pending (Recovery, Resolved, a reset or a drain settle at once).
+    fn kf_gain_stays_pending(
         &self,
-        account: &PortfolioV16ViewMut<'_>,
+        account: &PortfolioV16View<'_>,
         source_domain: usize,
         face: u128,
         asset: AssetStateV16,
         leg: PortfolioLegV16,
     ) -> V16Result<bool> {
-        let pnl = account.header.pnl.get();
-        if pnl >= 0
+        if face == 0
             || decode_market_mode(self.header.mode)? != MarketModeV16::Live
             || asset.lifecycle != AssetLifecycleV16::Active
         {
@@ -19626,19 +19648,29 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return Ok(false);
         }
-        let debt_cross_asset = match effective_loss_provenance(
+        let (source_asset, loser_side) = self.domain_asset_side(source_domain)?;
+        let pnl = account.header.pnl.get();
+        if pnl >= 0 {
+            // No debt: the gain becomes a registered claim on its source domain whose losers are
+            // still in flight (`kf_pending_credit`), counted by the liquidation trigger only as the
+            // backing they will book (haircut-order fix B, Khubair 2026-11-14). A later loss of
+            // ANOTHER asset that exceeds capital nets 1:1 against such face (site 1, spec §11.1
+            // D16: a recorded departure; holding it pending here would revoke fix B).
+            return Ok(false);
+        }
+        let cross_asset_exposure = match effective_loss_provenance(
             decode_loss_provenance(account.header.loss_provenance.get())?,
             pnl,
         ) {
             LossProvenanceV16::Domain(loss_domain) => {
-                self.domain_asset_side(loss_domain)?.0 != self.domain_asset_side(source_domain)?.0
+                self.domain_asset_side(loss_domain)?.0 != source_asset
             }
             LossProvenanceV16::None | LossProvenanceV16::Unattributable => false,
         };
-        if !debt_cross_asset {
+        if !cross_asset_exposure {
             return Ok(false);
         }
-        let (source_asset, loser_side) = self.domain_asset_side(source_domain)?;
+        let owed = pnl.unsigned_abs();
         let source_asset_state = self.asset_state(source_asset)?;
         let losers_in_flight = match loser_side {
             SideV16::Long => source_asset_state.stale_account_count_long,
@@ -19647,14 +19679,50 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let state = self.source_credit_for_domain(source_domain)?;
         let support = self.source_domain_prospective_support_for_face(source_domain, face)?;
         Ok(V16Core::kernel_kf_gain_waits_for_backing(
-            debt_cross_asset,
+            cross_asset_exposure,
             losers_in_flight,
             face,
-            pnl.unsigned_abs(),
+            owed,
             support,
             state.credit_rate_num,
             state.positive_claim_bound_num,
         ))
+    }
+
+    /// fix429 r3: whether any active leg of `account` carries an unsettled K/F gain that the
+    /// shared resolver (`kf_gain_stays_pending`) keeps pending right now. Read-only. Liquidation
+    /// and tag 130 refuse (`NonProgress`) while this holds: closing out an account whose gain is
+    /// still pending would either net that gain unbacked or charge insurance / B for a deficit
+    /// the account's own gain covers once its losers pay (council gainfix429r2 H1', M2').
+    fn account_has_pending_kf_gain(&self, account: &PortfolioV16View<'_>) -> V16Result<bool> {
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            let leg = account.header.legs[slot].try_to_runtime()?;
+            if leg.active {
+                let asset_index = leg.asset_index as usize;
+                let asset = self.asset_state(asset_index)?;
+                let (k_target, f_target) = Self::kf_target_for_leg_from_asset(asset, leg)?;
+                if k_target != leg.k_snap || f_target != leg.f_snap {
+                    let (_, _, _, _, _, _, net) =
+                        Self::leg_kf_delta_components_for_settlement_from_asset(asset, leg)?;
+                    if net > 0 {
+                        let source_domain =
+                            self.insurance_domain_index(asset_index, opposite_side(leg.side))?;
+                        if self.kf_gain_stays_pending(
+                            account,
+                            source_domain,
+                            net.unsigned_abs(),
+                            asset,
+                            leg,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            slot += 1;
+        }
+        Ok(false)
     }
 
     fn apply_account_kf_settlement_entry(
@@ -19663,7 +19731,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         entry: u64,
         prepared: AccountKfSettlementPreparedV16,
         s10_budget: &mut u8,
-        defer_unbacked_kf_gain: bool,
     ) -> V16Result<()> {
         let (phase, source_domain, leg_slot) = decode_account_kf_settlement_plan_key(entry)?;
         let mut leg = account.header.legs[leg_slot].try_to_runtime()?;
@@ -19685,18 +19752,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return Err(V16Error::InvalidLeg);
         }
-        // fix429 (council gainfix429 H1; Lean 08abab6 `realizeWinnerPnl`, Program.lean:592-608):
-        // a plain refresh leaves a K/F gain that cannot yet pay the account's debt at par UNSETTLED.
-        // Nothing of the leg is touched (K/F and rent snapshots, cohort, drift), exactly as if this
-        // refresh had not reached it, so the gain stays pending in the leg and the next refresh
-        // after the source domain's losers have paid credits it in full. Before, the gain was
-        // netted 1:1 against the debt (or spent at a transient rate below par) with no backing
-        // moved, the excess face was burned, and the losers' later payment sat unowned in the
-        // source domain until it lapsed into R: the result depended on the refresh order.
-        if defer_unbacked_kf_gain
-            && prepared.net > 0
-            && self.kf_gain_waits_for_backing(
-                account,
+        // fix429 r3 (council gainfix429/gainfix429r2 H1; Lean 08abab6 `realizeWinnerPnl`,
+        // Program.lean:592-608 "leave posPnl pending until losers settle into R_m"): THE shared
+        // pending-gain resolver. Every path that settles K/F (plain refresh, refresh/auto crank,
+        // liquidation, position actions, SettleB, fee sync, tag 130, ADL wind-down, Recovery
+        // refresh) reaches the gain through this one function, so none of them nets a gain its
+        // source domain cannot yet back. A pending gain leaves the leg untouched (K/F and rent
+        // snapshots, cohort, drift): the gain stays the account's claim, in its leg, until the
+        // source domain's losers have paid in, and is then credited at par by whichever path
+        // touches the account next. A path that must change the leg itself is refused by
+        // `apply_position_delta` (`Stale`); liquidation and tag 130 refuse up front
+        // (`account_has_pending_kf_gain`).
+        if prepared.net > 0
+            && self.kf_gain_stays_pending(
+                &account.as_view(),
                 source_domain,
                 prepared.net.unsigned_abs(),
                 asset,
@@ -19990,7 +20059,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         normalize_exhausted_sides: bool,
         s10_budget: &mut u8,
-        defer_unbacked_kf_gain: bool,
     ) -> V16Result<()> {
         // The composing refresh/crank paths validate bitmap-to-leg consistency. Flat
         // accounts have no K/F work, and skipping a second full leg scan preserves
@@ -20012,13 +20080,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
             let (entry, prepared) =
                 self.prepare_account_kf_settlement_entry(account, slot, normalize_exhausted_sides)?;
-            return self.apply_account_kf_settlement_entry(
-                account,
-                entry,
-                prepared,
-                s10_budget,
-                defer_unbacked_kf_gain,
-            );
+            return self.apply_account_kf_settlement_entry(account, entry, prepared, s10_budget);
         }
         let mut plan = [None; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut prepared_by_slot =
@@ -20045,13 +20107,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if leg_slot >= V16_MAX_PORTFOLIO_ASSETS_N {
                 return Err(V16Error::InvalidLeg);
             }
-            self.apply_account_kf_settlement_entry(
-                account,
-                entry,
-                prepared_by_slot[leg_slot],
-                s10_budget,
-                defer_unbacked_kf_gain,
-            )?;
+            self.apply_account_kf_settlement_entry(account, entry, prepared_by_slot[leg_slot], s10_budget)?;
             index += 1;
         }
         Ok(())
@@ -20158,19 +20214,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         s10_budget: &mut u8,
     ) -> V16Result<HealthCertV16> {
-        match self
-            .refresh_account_and_certify_not_atomic(account, None, 0, false, s10_budget, true)?
-        {
+        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, s10_budget)? {
             AccountRefreshCertOutcomeV16::Certified(cert) => Ok(cert),
             AccountRefreshCertOutcomeV16::BChunk(_) => Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => Err(V16Error::Stale),
         }
     }
 
-    /// `defer_unbacked_kf_gain` (fix429): true only for the plain refresh entries
-    /// (`full_account_refresh_*`, the refresh crank). Then a K/F gain leg that cannot yet pay
-    /// the account's debt at par is left unsettled (`kf_gain_waits_for_backing`); every other
-    /// caller (liquidation, position actions, Recovery, ADL wind-down) settles every leg.
     fn refresh_account_and_certify_not_atomic(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
@@ -20178,7 +20228,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         b_loss_atom_budget: u128,
         allow_b_chunk: bool,
         s10_budget: &mut u8,
-        defer_unbacked_kf_gain: bool,
     ) -> V16Result<AccountRefreshCertOutcomeV16> {
         self.validate_account_scalar_preflight(&account.as_view())?;
         let source_claim_sum_num = if account.header.source_domains[0].is_sparse_tail_default() {
@@ -20212,12 +20261,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(account.header.b_stale_state)? && !allow_b_chunk {
             return Err(V16Error::BStale);
         }
-        self.settle_account_kf_effects_not_atomic(
-            account,
-            true,
-            s10_budget,
-            defer_unbacked_kf_gain,
-        )?;
+        self.settle_account_kf_effects_not_atomic(account, true, s10_budget)?;
         let config = self.header.config.try_to_runtime_shape()?;
         let mut initial_req = 0u128;
         let mut maintenance_req = 0u128;
@@ -20709,7 +20753,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         b_loss_atom_budget: u128,
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
         account.validate_with_market(&self.as_view())?;
-        self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8, false)?;
+        self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
         self.settle_account_side_effects_after_kf_not_atomic(account, b_loss_atom_budget)
     }
 
@@ -22613,7 +22657,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     PUBLIC_B_CHUNK_ATOMS,
                     true,
                     &mut s10_budget,
-                    true,
                 )? {
                     AccountRefreshCertOutcomeV16::Certified(_) => {}
                     AccountRefreshCertOutcomeV16::BChunk(out) => {
@@ -22652,7 +22695,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // pending K/F first (as settle_account_side_effects_not_atomic does) so a B share
                 // lands on the gain it offsets instead of arriving as a debt the gain must cure
                 // (upstream #172, 137662a9). No S10 budget: only the refresh crank grants one.
-                self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8, false)?;
+                self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
                 let out =
                     self.settle_account_b_chunk(account, asset_index, PUBLIC_B_CHUNK_ATOMS)?;
                 return Ok(PermissionlessProgressOutcomeV16::AccountBChunk(out));
@@ -22750,7 +22793,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             PUBLIC_B_CHUNK_ATOMS,
             true,
             &mut 0u8,
-            false,
         )? {
             AccountRefreshCertOutcomeV16::Certified(_) => {
                 PermissionlessProgressOutcomeV16::AccountCurrent
@@ -25955,11 +25997,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             PUBLIC_B_CHUNK_ATOMS,
             false,
             &mut 0u8,
-            false,
         )? {
             AccountRefreshCertOutcomeV16::Certified(_) => {}
             AccountRefreshCertOutcomeV16::BChunk(_) => return Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => return Err(V16Error::Stale),
+        }
+        // fix429 r3 (council gainfix429r2 H1'). A gain the shared resolver keeps PENDING
+        // (`kf_gain_stays_pending`: its losers have not paid in yet) does not count toward the
+        // certificate, exactly as Lean counts no other leg's pending `posPnl` toward a leg's
+        // liquidation equity (Program.lean:1735 `eq = freeCap + legLock + posPnl` of the
+        // liquidated leg only; portfolio IM :374-377 reads capital + lockedMm only). So the
+        // account can certify a deficit. Lean then liquidates the loss leg and writes the
+        // shortfall off to the bad-debt buffer while the gain stays the owner's (:705-711,
+        // :1733-1737); its result therefore depends on whether the gain's losers were cranked
+        // first. This engine cannot close one leg against a per-leg firewall (one account-wide
+        // PnL; an uncovered loss beside open risk declares Recovery), and netting the pending gain
+        // would strand its losers' payment, so the liquidation waits: `NonProgress` until the
+        // losers pay, after which the gain is credited at par and the same liquidation runs on
+        // exactly the honest-order state. Spec §11.1 D19.
+        if self.account_has_pending_kf_gain(&account.as_view())? {
+            return Err(V16Error::NonProgress);
         }
         let cert = account.header.health_cert.try_to_runtime()?;
         if cert.certified_liq_deficit == 0 {
@@ -25998,11 +26055,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     PUBLIC_B_CHUNK_ATOMS,
                     false,
                     &mut 0u8,
-                    false,
                 )?,
                 AccountRefreshCertOutcomeV16::Certified(_)
             );
-            if !certified {
+            // fix429 r3: a counterparty holding a pending gain is not used (its matched close
+            // would have to move a leg whose gain has not settled); the unilateral path runs.
+            if !certified || self.account_has_pending_kf_gain(&cp.as_view())? {
                 counterparty = None;
             }
         }
@@ -26489,7 +26547,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             PUBLIC_B_CHUNK_ATOMS,
             false,
             &mut 0u8,
-            false,
         )? {
             AccountRefreshCertOutcomeV16::Certified(_) => {}
             AccountRefreshCertOutcomeV16::BChunk(_) => return Err(V16Error::BStale),
@@ -26558,9 +26615,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return account.header.health_cert.try_to_runtime();
         }
-        match self
-            .refresh_account_and_certify_not_atomic(account, None, 0, false, &mut 0u8, false)?
-        {
+        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, &mut 0u8)? {
             AccountRefreshCertOutcomeV16::Certified(cert) => Ok(cert),
             AccountRefreshCertOutcomeV16::BChunk(_) => Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => Err(V16Error::Stale),
@@ -29553,7 +29608,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     // `settle_account_side_effects_not_atomic` without its opening validation:
                     // this call validated the account against the market on entry and has
                     // written nothing since.
-                    self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8, false)?;
+                    self.settle_account_kf_effects_not_atomic(account, false, &mut 0u8)?;
                     if let PermissionlessProgressOutcomeV16::AccountBChunk(_) = self
                         .settle_account_side_effects_after_kf_not_atomic(
                             account,
@@ -30619,7 +30674,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 entry,
                 prepared_by_slot[leg_slot],
                 &mut 0u8,
-                false,
             )?;
             if self.place_stranded_loser_backing_after_leg_resolved_not_atomic(
                 &account.as_view(),
@@ -32165,16 +32219,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         let mut kf_net_settled = 0i128;
         if exit == RecoveryLegExitV16::CloseAtMark {
-            // Ordinary K/F (and rent) settlement of THIS leg only, as a crank would do it:
-            // a gain becomes a source-attributed claim, a loss is netted/realized. After this the
-            // leg is K/F-current, so the forfeit step below has nothing left to drop.
-            self.reconcile_account_impaired_counterparty_liens_not_atomic(account)?;
+            // Ordinary K/F (and rent) settlement, as a crank would do it: a gain becomes a
+            // source-attributed claim, a loss is netted/realized. After this the leg is
+            // K/F-current, so the forfeit step below has nothing left to drop.
+            //
+            // R2 (Toly 08abab6 fix #25.2, `handleClearDeadLeg` + `checkAllLegsFreshLoop`): EVERY
+            // open leg of the account is settled here, not only this one. Settling this leg
+            // alone let an unsettled gain on another asset sit out the waterfall below: the dead
+            // leg's shortfall was charged to this asset's insurance / B index and the owner
+            // realized the other gain afterwards ("selective bankruptcy", boring_57; pinned by
+            // tests/r2_cross_margin_dead_leg_clear.rs). Upstream instead REQUIRES the other legs
+            // to be refreshed in the same slot with their markets passed, which percolator-lean
+            // #34 shows can block the clear; all our assets live in this market account, so we
+            // settle them in place and the clear never needs another account, a same-slot
+            // refresh or a fresh oracle. This is the refresh crank's own settlement
+            // (`settle_account_kf_effects_not_atomic`, no oracle / B-current / freshness gate),
+            // so it adds no way for the clear to fail. A loss realized on another asset together
+            // with this one is recorded by the usual provenance rule and is then not this leg's
+            // to charge (`recovery_leg_exit_residual_charge`).
             let leg_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
-            let (entry, prepared) =
+            // THIS leg's K/F net, reported as before (the prepare also runs the exhausted-side
+            // normalization once, so the account-wide prepare below sees the same targets).
+            let (_, prepared) =
                 self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
             kf_net_settled = prepared.net;
-            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8, false)?;
+            self.settle_account_kf_effects_not_atomic(account, true, &mut 0u8)?;
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
@@ -32192,6 +32262,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
 
+        // fix429 r3 (council gainfix429r2 M2'; Lean `handleClearDeadLeg` :1875-1887 settles the
+        // dead leg only once every other leg is fresh): while another leg of this account still
+        // holds a PENDING gain (`kf_gain_stays_pending`: its losers have not paid in yet), the
+        // dead leg is not closed. Closing it now would charge this asset's insurance / B for a
+        // shortfall the account's own gain covers once its losers pay, and the owner would then
+        // realize that gain in full: the result would depend on whether the gain's losers were
+        // cranked before this tag 130. `NonProgress`: crank the losers, then clear.
+        if self.account_has_pending_kf_gain(&account.as_view())? {
+            return Err(V16Error::NonProgress);
+        }
         let asset = self.asset_state(asset_index)?;
         let (k_target, f_target) = Self::kf_target_for_leg_from_asset(asset, leg)?;
         let b_target = self.b_target_for_leg(asset_index, leg)?;

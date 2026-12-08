@@ -1201,133 +1201,33 @@ fn gw11_winner_refresh_order_strands_nothing() {
     );
 }
 
-/// Product call (decision file, NEEDS KHUBAIR): tag 130 on L's dead leg while L's gain is still
-/// pending (L refreshed, S1 not yet paid) charges L's debt exactly as tag 130 always did on an
-/// account whose gain leg is unsettled (Lean ClearDeadLeg :1847-1887 writes the shortfall off;
-/// the gain stays pending, realizeWinnerPnl). The pending refresh adds no new outcome: the state
-/// is identical to tag 130 with no refresh of L at all (base behaviour, unchanged here).
+/// Forced settlement with a half-paid pool (council L3 / C8; was the D16 pin). S1 has paid only
+/// the first rise. Before round 3 the permissionless fee sync settled every leg at once: the gain
+/// was valued at the 50,000 S1 had paid, the other 14,909 of debt netted 1:1 against unsupported
+/// face, and S1's later 52,500 met only 37,591 of claims (14,909 unowned, (0,Long) 14,908 short).
+/// Now the fee sync reaches the gain through the shared resolver: it stays pending, and once S1
+/// has paid the rest the state is exactly the honest order's.
 #[test]
-fn gw12_tag130_while_the_gain_is_pending_equals_tag130_without_a_refresh() {
+fn gw13_forced_fee_sync_on_a_half_paid_pool_leaves_the_gain_pending() {
     let ins = [1_000_000u128, 1_000_000];
-    let book = || {
-        let mut b = Book::new(200_000, ins);
-        b.step(1, true);
-        b.step(1, true);
-        for _ in 0..6 {
-            b.step(0, false);
-        }
-        b.refresh(S0).unwrap();
-        b.recover(0);
-        b
-    };
-    let mut a = book();
-    a.refresh(L).unwrap();
-    assert!(l_gain_pending(&a));
-    let oa = a.close_leg(L, 0).unwrap();
-    let mut c = book();
-    let oc = c.close_leg(L, 0).unwrap();
-    assert_eq!(oa.insurance_used, 64_909);
-    assert_eq!(oc.insurance_used, 64_909);
-    for b in [&mut a, &mut c] {
-        b.refresh(S1).unwrap();
-        b.refresh(L).unwrap();
-    }
-    let fa = indep(&mut a, "refresh-then-130");
-    let fc = indep(&mut c, "130-only");
-    assert_eq!(fa, fc);
-    assert_eq!((fa.capital[L], fa.pnl[L]), (0, 102_500));
-    assert_eq!(
-        dom(&a, 1, true),
-        (102_500, 102_500, RATE_ONE),
-        "S1's payment owned by L"
-    );
-    assert_eq!(fa.insurance, ins[0] + ins[1] - 64_909);
-}
-
-/// Forced settlement (council L3 / C8 fallback, spec §11.1 D16): a forced path (here the
-/// permissionless fee sync; also liquidation, position actions, tag 130, SettleB) settles every
-/// leg at once, so a gain that is still waiting is settled with the support it has. S1 has paid
-/// only half: adf5cb64 values the gain at the 50,000 S1
-/// paid, that pays 50,000 of L's 64,909 debt (booked to (0,Long)), and the unsupported 52,500 of
-/// face is KEPT: 14,909 nets against the rest of the debt (fork rule 9a681a69) and 37,591 stays
-/// L's claim. L's own value is the honest 37,591 (before fix429 the kernel burned the 37,591 and
-/// L ended at 0). The departure that remains: S1's later 52,500 meets only 37,591 of claims, so
-/// 14,909 sits in (1,Short) under no claim (lapses into R) and (0,Long) stays 14,908 short.
-#[test]
-fn gw13_forced_settlement_keeps_the_unsupported_face() {
-    let mut b = Book::new(200_000, [1_000_000, 1_000_000]);
-    b.step(1, true);
-    b.refresh(S1).unwrap();
-    b.step(1, true);
-    for _ in 0..6 {
-        b.step(0, false);
-    }
-    b.refresh(S0).unwrap();
-    b.recover(0);
+    let mut h = r3_book(200_000, 6, 2, 1, false, true, ins, None);
+    let reference = r3_honest(&mut h, 3, true);
+    assert_eq!(reference.capital[L] as i128 + reference.pnl[L], 37_591);
+    let mut b = r3_book(200_000, 6, 2, 1, false, true, ins, None);
     b.refresh(L).unwrap();
     assert!(l_gain_pending(&b));
-    // A forced settlement of L alone (the permissionless fee sync settles every leg first; S1,
-    // the loser, is not touched and has still paid only half).
     let to = b.slot + 1;
     idle_to(&mut b, to);
-    let now = b.slot;
-    b.tx(L, |m, a| m.sync_account_fee_to_slot_not_atomic(a, now, 0))
-        .unwrap();
-    let f = indep(&mut b, "gw13 after forced settle");
-    assert!(!l_gain_pending(&b));
-    assert_eq!(
-        f.capital[L] as i128 + f.pnl[L],
-        37_591,
-        "L keeps capital + gain - loss"
-    );
-    assert_eq!(
-        dom(&b, 0, false).0,
-        250_000,
-        "200,000 capital + 50,000 support booked"
-    );
+    let pre = indep(&mut b, "gw13 before fee sync");
+    let r = fee_sync(&mut b, L);
+    let post = indep(&mut b, "gw13 after fee sync");
+    assert!(l_gain_pending(&b), "fee sync leaves the gain pending ({r:?})");
+    assert_eq!((post.capital[L], post.pnl[L]), (pre.capital[L], pre.pnl[L]));
+    assert_eq!(dom(&b, 1, true).0, 50_000, "S1 has paid half");
     b.refresh(S1).unwrap();
-    let g = indep(&mut b, "gw13 after S1 pays");
-    let (fresh, claims, _) = dom(&b, 1, true);
-    assert_eq!(
-        fresh - claims,
-        14_909,
-        "the netted face's backing has no owner (D16)"
-    );
-    assert_eq!(g.capital[L] as i128 + g.pnl[L], 37_591);
-}
-
-/// Site 1 (spec §11.1 D16, pinned departure): L is refreshed BETWEEN the moves while S1 has not
-/// paid, so its gain is registered as an unbacked claim (L has no debt then: nothing waits); the
-/// loss then arrives at an account holding that face. Capital pays first and keeps the face
-/// (#457 step 3); the tail nets 1:1 against the unbacked face (9a681a69). L's own value is the
-/// honest 37,591, but S1's later payment for the netted 64,909 meets no claim in (1,Short).
-#[test]
-fn gw14_site1_mid_refresh_before_s1_pays_is_the_recorded_departure() {
-    let mut b = Book::new(200_000, [1_000_000, 1_000_000]);
-    b.step(1, true);
-    b.step(1, true);
-    b.refresh(L).unwrap(); // L registers 102,500 unbacked (S1 has not paid)
-    assert_eq!(b.accounts[L].pnl.get(), 102_500);
-    for _ in 0..6 {
-        b.step(0, false);
-    }
-    b.refresh(S0).unwrap();
-    b.recover(0);
-    b.refresh(L).unwrap();
-    b.refresh(S1).unwrap();
-    b.refresh(L).unwrap();
-    let f = indep(&mut b, "gw14");
-    assert_eq!(
-        f.capital[L] as i128 + f.pnl[L],
-        37_591,
-        "L's value is the honest one"
-    );
-    let (fresh, claims, _) = dom(&b, 1, true);
-    assert_eq!(
-        fresh - claims,
-        64_909,
-        "the netted face's backing has no owner (D16)"
-    );
+    let got = keeper_pass(&mut b, 3, true, "gw13");
+    assert_eq!(got, reference);
+    assert_eq!(unowned(&got), unowned(&reference));
 }
 
 /// fix429 liveness (spec §11.1 D16): a gain waits only while its source domain's losers can still
@@ -1487,6 +1387,423 @@ mod prop {
             prop_assert!(got.r >= 0);
             prop_assert_eq!(unowned(&got), unowned(&reference));
             prop_assert_eq!(got.insurance, ins0 + ins1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// fix429 ROUND 3 (council gainfix429r2 H1'/M2'): ONE shared pending-gain resolver on EVERY path.
+// The paths the council found still netting the unbacked gain at once (auto-crank -> liquidate,
+// a no-op SettleB, fee sync, tag 130, a plain refresh of L between the two price moves) are all
+// driven here in random orders and must end in exactly the honest order's state.
+// ---------------------------------------------------------------------------------------------
+
+/// Every permissionless entry the council named (plus the explicit liquidation of L).
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Refresh(usize),
+    AutoCrank(usize),
+    FeeSync(usize),
+    SettleB(usize, usize),
+    Tag130(usize),
+    LiquidateL(usize),
+}
+
+fn auto_crank(b: &mut Book, i: usize) -> Result<String, V16Error> {
+    b.tx(i, |m, a| {
+        let now_slot = m.header.current_slot.get();
+        m.permissionless_auto_crank_not_atomic(
+            a,
+            AutoCrankWorkV16 {
+                now_slot,
+                observations: &[],
+                resolved_close_fee_rate_per_slot: 0,
+            },
+        )
+        .map(|o| format!("{o:?}"))
+    })
+}
+
+fn liquidate(b: &mut Book, i: usize, asset: usize) -> Result<percolator::LiquidationOutcomeV16, V16Error> {
+    b.tx(i, |m, a| {
+        m.liquidate_account_not_atomic(a, percolator::LiquidationRequestV16 { asset_index: asset })
+    })
+}
+
+fn settle_b(b: &mut Book, i: usize, asset: usize) -> Result<(), V16Error> {
+    let (slot, p) = (b.slot, b.p[asset]);
+    b.tx(i, |m, a| {
+        m.permissionless_crank_not_atomic(
+            a,
+            percolator::PermissionlessCrankRequestV16 {
+                now_slot: slot,
+                asset_index: asset,
+                effective_price: p,
+                funding_rate_e9: 0,
+                action: percolator::PermissionlessCrankActionV16::SettleB { asset_index: asset },
+            },
+        )
+        .map(|_| ())
+    })
+}
+
+fn fee_sync(b: &mut Book, i: usize) -> Result<(), V16Error> {
+    let now = b.slot;
+    b.tx(i, |m, a| m.sync_account_fee_to_slot_not_atomic(a, now, 0).map(|_| ()))
+}
+
+/// Run one action (a refused action leaves the book untouched: `Book::tx` restores it).
+fn act(b: &mut Book, a: Act, n: usize, recover: bool) -> String {
+    match a {
+        Act::Refresh(i) if i < n => format!("{:?}", b.refresh(i)),
+        Act::AutoCrank(i) if i < n => format!("{:?}", auto_crank(b, i)),
+        Act::FeeSync(i) if i < n => format!("{:?}", fee_sync(b, i)),
+        Act::SettleB(i, asset) if i < n => format!("{:?}", settle_b(b, i, asset)),
+        Act::Tag130(i) if i < n && recover && b.has_leg(i, 0) => {
+            format!("{:?}", b.close_leg(i, 0).map(|_| ()))
+        }
+        Act::LiquidateL(asset) => format!("{:?}", liquidate(b, L, asset).map(|_| ())),
+        _ => "skip".into(),
+    }
+}
+
+/// The keeper's closing pass, identical for every order: refresh and auto-crank every account
+/// until idle (the crank liquidates whoever is liquidatable), then tag 130 the Recovery legs, a
+/// second round. Conservation (independent terms) after every step.
+fn keeper_pass(b: &mut Book, n: usize, recover: bool, label: &str) -> Fin {
+    for round in 0..2 {
+        for who in [S0, S1, W, L] {
+            if who >= n {
+                continue;
+            }
+            let _ = b.refresh(who);
+            indep(b, &format!("{label}: keeper r{round} refresh {who}"));
+            for _ in 0..8 {
+                match auto_crank(b, who) {
+                    Ok(s) if s != "NoAction" => {
+                        indep(b, &format!("{label}: keeper r{round} crank {who} {s}"));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if recover {
+            for who in [L, S0] {
+                if b.has_leg(who, 0) {
+                    let _ = b.close_leg(who, 0);
+                    indep(b, &format!("{label}: keeper r{round} tag130 {who}"));
+                }
+            }
+        }
+    }
+    fin(b)
+}
+
+/// The market of the H1 scenario with the knobs of `prop_every_refresh_order_ends_identical`,
+/// plus `mid`: an action on L between the asset-1 rise and the asset-0 fall (site 1).
+#[allow(clippy::too_many_arguments)]
+fn r3_book(
+    l_dep: u128,
+    falls: usize,
+    rises: usize,
+    paid: usize,
+    with_w: bool,
+    recover: bool,
+    ins: [u128; 2],
+    mid: Option<Act>,
+) -> Book {
+    let n = if with_w { 4 } else { 3 };
+    let mut b = Book::build(l_dep, ins, with_w);
+    for i in 0..rises {
+        b.step(1, true);
+        if i < paid {
+            b.refresh(S1).unwrap();
+            if with_w {
+                b.refresh(W).unwrap();
+            }
+        }
+    }
+    if let Some(a) = mid {
+        act(&mut b, a, n, false);
+        indep(&mut b, "mid-move action");
+    }
+    for _ in 0..falls {
+        b.step(0, false);
+    }
+    if recover {
+        b.refresh(S0).unwrap();
+        b.recover(0);
+    }
+    b
+}
+
+/// The honest order on the same market: every loser pays first, then the winners, then L,
+/// then the keeper's pass.
+fn r3_honest(b: &mut Book, n: usize, recover: bool) -> Fin {
+    for who in [S0, S1, W, L] {
+        if who < n {
+            b.refresh(who).unwrap();
+            indep(b, &format!("honest refresh {who}"));
+        }
+    }
+    keeper_pass(b, n, recover, "honest")
+}
+
+/// r3-1 (council gainfix429r2 risk rk5 / operator OP1 / attacker run2:238): the keeper's
+/// auto-crank reaches L BEFORE S1 pays. Before: it liquidated L at once (the gain netted
+/// unbacked): L 37,591 but (0,Long) 200,000 for 264,908 of claims and 64,909 of S1's payment
+/// unowned. Now the crank refuses (`NonProgress`: L's gain is pending and liquidation waits for
+/// the losers), and after S1 pays the same crank gives exactly the honest-order state.
+#[test]
+fn gw16_auto_crank_before_s1_pays_ends_honest() {
+    let ins = [1_000_000u128, 1_000_000];
+    let mut h = r3_book(200_000, 6, 2, 0, false, false, ins, None);
+    let reference = r3_honest(&mut h, 3, false);
+    assert_eq!(reference.capital[L] as i128 + reference.pnl[L], 37_591);
+    assert_eq!(dom(&h, 0, false).0, 264_909, "honest: (0,Long) fully backed");
+    assert_eq!(unowned(&reference), 1, "honest: 1 atom of rounding dust only");
+
+    let mut b = r3_book(200_000, 6, 2, 0, false, false, ins, None);
+    b.refresh(S0).unwrap();
+    let first = auto_crank(&mut b, L);
+    let after_first = indep(&mut b, "gw16 after crank L");
+    // the crank's refresh leaves the gain pending; it makes no progress on L until S1 pays
+    assert!(
+        first.is_err() || l_gain_pending(&b),
+        "crank L before S1: {first:?}"
+    );
+    assert_eq!(
+        liquidate(&mut b, L, 0).unwrap_err(),
+        V16Error::NonProgress,
+        "liquidation waits for the losers"
+    );
+    assert_eq!(
+        liquidate(&mut b, L, 1).unwrap_err(),
+        V16Error::NonProgress
+    );
+    assert_eq!(indep(&mut b, "gw16 refused"), after_first, "refusals change nothing");
+    let got = keeper_pass(&mut b, 3, false, "gw16");
+    assert_eq!(got, reference);
+}
+
+/// r3-2 (Lean check, decision file D19): L with a PENDING gain counts it toward nothing, as Lean
+/// (Program.lean:1735 liquidation equity = freeCap + legLock + the liquidated leg's own posPnl;
+/// :374-377 portfolio IM = capital + lockedMm): L's certificate shows the deficit (liquidatable
+/// by Lean's test), L cannot withdraw, and the liquidation is deferred (`NonProgress`) instead
+/// of Lean's buffer write-off, until S1 pays.
+#[test]
+fn gw17_pending_gain_does_not_count_and_liquidation_waits() {
+    let mut b = r3_book(200_000, 6, 2, 0, false, false, [1_000_000, 1_000_000], None);
+    b.refresh(S0).unwrap();
+    b.refresh(L).unwrap();
+    assert!(l_gain_pending(&b));
+    let cert = b.accounts[L].health_cert.try_to_runtime().unwrap();
+    assert_eq!(cert.certified_equity, -64_909, "the pending 102,500 is not counted");
+    assert!(cert.certified_liq_deficit > 0, "liquidatable by Lean's test");
+    assert!(b.tx(L, |m, a| m.withdraw_not_atomic(a, 1)).is_err());
+    let before = indep(&mut b, "gw17 before");
+    for asset in [0, 1] {
+        assert_eq!(liquidate(&mut b, L, asset).unwrap_err(), V16Error::NonProgress);
+    }
+    assert_eq!(indep(&mut b, "gw17 after"), before);
+    b.refresh(S1).unwrap();
+    b.refresh(L).unwrap();
+    assert!(!l_gain_pending(&b));
+    assert_eq!(b.accounts[L].capital.get() as i128 + b.accounts[L].pnl.get(), 37_591);
+    assert!(liquidate(&mut b, L, 1).is_ok(), "liquidation proceeds once the gain is credited");
+    indep(&mut b, "gw17 liquidated");
+}
+
+/// r3-3 (council attacker run3:271): a no-op SettleB on asset 0 and a fee sync on L before S1
+/// pays no longer net the gain; both leave it pending.
+#[test]
+fn gw18_noop_settle_b_and_fee_sync_leave_the_gain_pending() {
+    let ins = [1_000_000u128, 1_000_000];
+    let mut h = r3_book(200_000, 6, 2, 0, false, false, ins, None);
+    let reference = r3_honest(&mut h, 3, false);
+    for path in 0..2 {
+        let mut b = r3_book(200_000, 6, 2, 0, false, false, ins, None);
+        b.refresh(S0).unwrap();
+        let r = if path == 0 {
+            settle_b(&mut b, L, 0)
+        } else {
+            fee_sync(&mut b, L)
+        };
+        indep(&mut b, "gw18 forced");
+        assert!(
+            r.is_err() || l_gain_pending(&b),
+            "path {path}: the gain stays pending ({r:?})"
+        );
+        let got = keeper_pass(&mut b, 3, false, "gw18");
+        assert_eq!(got, reference, "path {path}");
+    }
+}
+
+/// Site 1 (spec §11.1 D16, recorded departure, NEEDS KHUBAIR; was gw14). L is touched BETWEEN the
+/// two moves before S1 pays, by any path (refresh, auto-crank, fee sync): L has no debt then, so
+/// its gain registers as a claim whose losers are in flight (haircut-order fix B, Khubair
+/// 2026-11-14, counts exactly such claims for the liquidation trigger). The later asset-0 loss
+/// pays from capital first and its 64,909 tail nets 1:1 against that face (9a681a69). L's value
+/// is the honest 37,591; S1's later payment for the netted 64,909 meets no claim in (1,Short)
+/// and (0,Long) stays 64,909 short of the honest order. Closing this needs per-leg pending PnL
+/// (layout change) or revoking fix B; both are owner calls.
+#[test]
+fn gw19_mid_move_touch_before_s1_pays_is_the_recorded_departure() {
+    let ins = [1_000_000u128, 1_000_000];
+    let mut h = r3_book(200_000, 6, 2, 0, false, true, ins, None);
+    let reference = r3_honest(&mut h, 3, true);
+    let honest_d0 = dom(&h, 0, false).0;
+    for mid in [Act::Refresh(L), Act::AutoCrank(L), Act::FeeSync(L)] {
+        let mut b = r3_book(200_000, 6, 2, 0, false, true, ins, Some(mid));
+        assert_eq!(b.accounts[L].pnl.get(), 102_500, "{mid:?}: claim registered (fix B)");
+        b.refresh(L).unwrap();
+        b.refresh(S1).unwrap();
+        b.refresh(L).unwrap();
+        let got = keeper_pass(&mut b, 3, true, "gw19");
+        assert_eq!(
+            got.capital[L] as i128 + got.pnl[L],
+            reference.capital[L] as i128 + reference.pnl[L],
+            "{mid:?}: L's value is the honest one"
+        );
+        assert_eq!(unowned(&reference), 1, "honest: 1 atom of rounding dust");
+        assert_eq!(
+            unowned(&got),
+            64_909,
+            "{mid:?}: the netted face's backing has no owner (D16)"
+        );
+        assert_eq!(honest_d0 - dom(&b, 0, false).0, 64_909, "{mid:?}: (0,Long) short");
+    }
+}
+
+/// r3-5 (council lp lp_p1, M2'): L refreshed (gain pending), then tag 130 on L's dead asset-0 leg.
+/// Before: tag 130 charged insurance 64,909 (101,663 in the lp_p1 order) and L kept the whole
+/// gain. Now tag 130 waits (`NonProgress`) while L's gain is pending; once S1 pays it settles
+/// every leg first (Lean ClearDeadLeg :1875-1887; identical to percolator#421) and draws nothing.
+#[test]
+fn gw12_tag130_waits_for_the_pending_gain_and_draws_no_insurance() {
+    let ins = [1_000_000u128, 1_000_000];
+    let mut h = r3_book(200_000, 6, 2, 0, false, true, ins, None);
+    let reference = r3_honest(&mut h, 3, true);
+    assert_eq!(reference.insurance, ins[0] + ins[1], "honest: no insurance drawn");
+    let mut b = r3_book(200_000, 6, 2, 0, false, true, ins, None);
+    b.refresh(L).unwrap();
+    assert!(l_gain_pending(&b));
+    let before = indep(&mut b, "gw12 before");
+    assert_eq!(b.close_leg(L, 0).unwrap_err(), V16Error::NonProgress);
+    assert_eq!(indep(&mut b, "gw12 refused"), before);
+    b.refresh(S1).unwrap();
+    // L NOT refreshed again: tag 130 itself settles every leg (the gain is now backed)
+    let out = b.close_leg(L, 0).unwrap();
+    assert_eq!(charged(&out), 0, "nothing charged to asset 0's loss domain");
+    let got = keeper_pass(&mut b, 3, true, "gw12");
+    assert_eq!(got, reference);
+    assert_eq!(got.insurance, ins[0] + ins[1]);
+}
+
+/// Spec §11.1 D20 (recorded departure, NEEDS KHUBAIR): the source backing bucket lapses while a
+/// winner has not been touched since its losers paid. v2.2 bucket expiry (no Lean counterpart:
+/// Lean's realized pool never lapses) returns the unclaimed backing to R; a refresh must expire a
+/// lapsed latent bucket first (#243), so refusing the expiry would deadlock. Pinned exactly:
+/// honest (L refreshed before the lapse): L's 37,591 claim backing lapses (pre-existing L2);
+/// L touched only before S1 paid: the whole 102,500 lapses and (0,Long) stays 64,909 short.
+#[test]
+fn gw20_bucket_expiry_before_the_winner_is_touched_is_the_recorded_departure() {
+    let run = |l_before_s1: bool| {
+        let mut b = r3_book(200_000, 6, 2, 0, false, false, [0, 0], None);
+        b.refresh(S0).unwrap();
+        if l_before_s1 {
+            b.refresh(L).unwrap();
+            b.refresh(S1).unwrap();
+        } else {
+            b.refresh(S1).unwrap();
+            b.refresh(L).unwrap();
+        }
+        let exp = b.markets[1].engine.backing_short.try_to_runtime().unwrap().expiry_slot;
+        idle_to(&mut b, exp);
+        let now = b.slot;
+        b.m().expire_source_backing_bucket_not_atomic(DOM_L_GAIN_SRC, now).unwrap();
+        indep(&mut b, "gw20 expired");
+        let _ = b.refresh(L);
+        (indep(&mut b, "gw20 L"), dom(&b, 0, false).0)
+    };
+    let (honest, honest_d0) = run(false);
+    let (late, late_d0) = run(true);
+    assert_eq!(honest.capital[L] as i128 + honest.pnl[L], 37_591);
+    assert_eq!(late.capital[L] as i128 + late.pnl[L], 37_591);
+    assert_eq!((honest.r, honest_d0), (37_591, 264_909));
+    assert_eq!((late.r, late_d0), (102_500, 200_000));
+}
+
+mod prop_r3 {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_act() -> impl Strategy<Value = Act> {
+        prop_oneof![
+            (0usize..4).prop_map(Act::Refresh),
+            (0usize..4).prop_map(Act::AutoCrank),
+            (0usize..4).prop_map(Act::FeeSync),
+            ((0usize..4), (0usize..2)).prop_map(|(i, a)| Act::SettleB(i, a)),
+            (0usize..2).prop_map(|i| Act::Tag130(if i == 0 { L } else { S0 })),
+            (0usize..2).prop_map(Act::LiquidateL),
+        ]
+    }
+
+    fn arb_mid() -> impl Strategy<Value = Option<Act>> {
+        prop_oneof![
+            // a touch of L between the moves registers its gain (site 1, D16; gw19 pins it);
+            // a touch of S1 there is a partial payment (`paid`), so only the losers' side varies
+            Just(None),
+            Just(Some(Act::Refresh(S0))),
+            Just(Some(Act::AutoCrank(S1))),
+            Just(Some(Act::FeeSync(S1))),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 160, .. ProptestConfig::default() })]
+
+        /// fix429 r3: EVERY listed path in RANDOM order. A random sequence of plain refreshes,
+        /// auto-cranks (which liquidate), explicit liquidations of L, no-op/real SettleB, fee
+        /// syncs and tag 130 on any account, optionally a loser's action between the two price
+        /// moves, over amounts (L's capital, falls, rises, partial S1 payment, a second winner W,
+        /// Recovery of asset 0, non-zero insurance on both assets). Conservation with
+        /// independently read terms after EVERY step; after the keeper's pass the state is
+        /// IDENTICAL to the honest order's (every account's capital and PnL, every domain's
+        /// backing and claims, insurance, R), so S0's domain is backed exactly as honest,
+        /// nothing more is unowned or lapsed to R, and insurance is not drawn.
+        #[test]
+        fn prop_every_path_every_order_ends_honest(
+            l_dep in 200_000u128..400_000,
+            falls in 1usize..=7,
+            rises in 1usize..=3,
+            paid in 0usize..=3,
+            with_w in any::<bool>(),
+            recover in any::<bool>(),
+            ins0 in 1u128..5_000_000,
+            ins1 in 1u128..5_000_000,
+            mid in arb_mid(),
+            acts in proptest::collection::vec(arb_act(), 0..10),
+        ) {
+            let paid = paid.min(rises);
+            let n = if with_w { 4 } else { 3 };
+            let ins = [ins0, ins1];
+            let mut h = r3_book(l_dep, falls, rises, paid, with_w, recover, ins, None);
+            indep(&mut h, "honest pre");
+            let reference = r3_honest(&mut h, n, recover);
+
+            let mut b = r3_book(l_dep, falls, rises, paid, with_w, recover, ins, mid);
+            let mut log = Vec::new();
+            for &a in &acts {
+                let r = act(&mut b, a, n, recover);
+                log.push(format!("{a:?}={r}"));
+                indep(&mut b, &format!("after {log:?}"));
+            }
+            let got = keeper_pass(&mut b, n, recover, "random");
+            prop_assert_eq!(&got, &reference, "mid {:?} acts {:?}", mid, log);
+            prop_assert!(got.r >= 0);
+            prop_assert_eq!(got.insurance, reference.insurance);
+            prop_assert_eq!(unowned(&got), unowned(&reference));
         }
     }
 }
