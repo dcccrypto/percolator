@@ -141,7 +141,7 @@ impl World {
     fn liquidate(&mut self) -> Result<LiquidationOutcomeV16, V16Error> {
         let mut g = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
         let mut tv = PortfolioV16ViewMut::new(&mut self.tgt);
-        g.liquidate_account_not_atomic(&mut tv, LiquidationRequestV16 { asset_index: 0 })
+        g.liquidate_account_s1a_exempt_not_atomic(&mut tv, LiquidationRequestV16 { asset_index: 0 })
     }
 
     fn liquidate_against_cp(&mut self) -> Result<LiquidationOutcomeV16, V16Error> {
@@ -304,7 +304,7 @@ fn liq_edge_wrong_asset_index_is_refused() {
     let out = {
         let mut g = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut tv = PortfolioV16ViewMut::new(&mut w.tgt);
-        g.liquidate_account_not_atomic(&mut tv, LiquidationRequestV16 { asset_index: 1 })
+        g.liquidate_account_s1a_exempt_not_atomic(&mut tv, LiquidationRequestV16 { asset_index: 1 })
     };
     assert_eq!(
         out.unwrap_err(),
@@ -321,7 +321,7 @@ fn liq_edge_flat_account_is_refused() {
     let mut g = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
     let mut fv = PortfolioV16ViewMut::new(&mut flat);
     g.deposit_not_atomic(&mut fv, 1_000).unwrap();
-    let out = g.liquidate_account_not_atomic(&mut fv, LiquidationRequestV16 { asset_index: 0 });
+    let out = g.liquidate_account_s1a_exempt_not_atomic(&mut fv, LiquidationRequestV16 { asset_index: 0 });
     assert_eq!(
         out.unwrap_err(),
         V16Error::InvalidLeg,
@@ -1012,7 +1012,7 @@ impl World2 {
     fn liquidate(&mut self, asset_index: usize) -> Result<LiquidationOutcomeV16, V16Error> {
         let mut g = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
         let mut tv = PortfolioV16ViewMut::new(&mut self.tgt);
-        g.liquidate_account_not_atomic(&mut tv, LiquidationRequestV16 { asset_index })
+        g.liquidate_account_s1a_exempt_not_atomic(&mut tv, LiquidationRequestV16 { asset_index })
     }
 
     fn leg_q(&self, asset_index: u32) -> u128 {

@@ -49,16 +49,16 @@ struct Outcome {
 fn run(l_dep: u128, provider: u128, loser_first: bool) -> Outcome {
     let mut w = world(l_dep, provider);
     if loser_first {
-        w.crank(0);
-        w.crank(1);
+        w.crank_s1a_exempt(0);
+        w.crank_s1a_exempt(1);
     } else {
-        w.crank(1);
-        w.crank(0);
-        w.crank(1);
+        w.crank_s1a_exempt(1);
+        w.crank_s1a_exempt(0);
+        w.crank_s1a_exempt(1);
     }
     // Bring both current again, in a fixed order, before the wind-down.
-    w.crank(0);
-    w.crank(1);
+    w.crank_s1a_exempt(0);
+    w.crank_s1a_exempt(1);
     let before_wind_down = (0..2)
         .map(|i| (w.accts[i].capital.get(), w.accts[i].pnl.get()))
         .collect();
@@ -149,7 +149,7 @@ fn run_lapsed(loser_first: bool) -> Result<WindDown, String> {
         &[1, 0, 1, 0, 1]
     };
     for &i in order {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.crank(i)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.crank_s1a_exempt(i)));
         if r.is_err() {
             return Err(format!(
                 "crank of account {i} failed (order loser_first={loser_first})"
@@ -196,7 +196,7 @@ fn run_lapsed_after_liquidation(loser_first: bool) -> Result<WindDown, String> {
         w.step(0, px, 0);
     }
     let crank = |w: &mut World, i: usize| -> Result<(), String> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.crank(i))).map_err(|_| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.crank_s1a_exempt(i))).map_err(|_| {
             format!(
                 "crank of account {i} failed at slot {} (loser_first={loser_first})",
                 w.slot
@@ -261,10 +261,10 @@ fn v16_settle_b_crank_order_is_irrelevant_with_two_winners() {
     for order in orders {
         let mut w = two_winner_world();
         for &i in order {
-            w.crank(i);
+            w.crank_s1a_exempt(i);
         }
         for i in 0..3 {
-            w.crank(i);
+            w.crank_s1a_exempt(i);
         }
         assert_eq!(
             w.junior_residual(),

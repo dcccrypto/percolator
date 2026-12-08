@@ -1531,6 +1531,40 @@ impl V16Core {
         account_effective_abs.min(oi_eff_long_q).min(oi_eff_short_q)
     }
 
+    /// PRODUCTION KERNEL (A1-04, port of percolator-lean 74d0e1b "S1(a) bankruptcy-only ADL"):
+    /// may a UNILATERAL close of `close_q` effective quantity -- one that shrinks the opposite
+    /// side's effective OI against its unchanged raw basis, i.e. lowers that side's `A` -- run?
+    ///
+    /// Upstream Lean `handleLiquidate` adds `require (mode == 1 || shortfall > 0)`: the
+    /// proportional OI cut that derives `adl < ADL_ONE` (mode 0) is for bankruptcy only, and a
+    /// solvent liquidation must be a mode-1 takeover that leaves `oi`, raw basis and `adl`
+    /// untouched. Lean has no unilateral solvent close at all (owner closes are bilateral
+    /// trades), so `Promises.adl_only_on_own_market_bankruptcy_and_value_bounded` proves
+    /// `adlTriggered -> shortfall > 0` on every step. Here the same rule reads: a solvent close
+    /// may not take an asset OUT of unit `A`. Admitted:
+    /// - `bankrupt`: the close books a bankruptcy residual (Lean `shortfall > 0`, mode 0);
+    /// - the asset is already ADL reduce-only (either `A != ADL_ONE`): an episode a bankruptcy
+    ///   started is not entered by this close, only drained further (the owner's tag-44 exit and
+    ///   tag 104 while the asset is reduce-only; departure D2 in spec.md section 11);
+    /// - the close drains the opposite side's whole effective OI (`close_q >= opp_oi`): that is
+    ///   the full-drain side reset, not a lingering haircut (departure D3).
+    /// Everything else (a solvent close at unit `A` that would leave `0 < A < ADL_ONE` on the
+    /// opposite side) is refused; it must be matched against a counterparty instead.
+    #[inline]
+    pub(crate) fn kernel_s1a_unilateral_close_admitted(
+        bankrupt: bool,
+        a_long: u128,
+        a_short: u128,
+        opp_oi_eff_q: u128,
+        close_q: u128,
+    ) -> bool {
+        bankrupt
+            || close_q == 0
+            || a_long != ADL_ONE
+            || a_short != ADL_ONE
+            || close_q >= opp_oi_eff_q
+    }
+
     /// PRODUCTION KERNEL (roadmap 3A.2 risk-reduction / S-L3, A5.dec rank): the
     /// position-reduction core of liquidation/rebalance. Clamps the requested
     /// close to the leg and produces the toward-zero signed delta.
@@ -21941,6 +21975,41 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.permissionless_auto_crank_s10_not_atomic(account, work, S10_MAX_MOVES_PER_INSTRUCTION)
     }
 
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`): `permissionless_auto_crank_not_atomic`
+    /// whose Liquidate plan skips the A1-04 / Lean 74d0e1b S1(a) admission check. See
+    /// `rebalance_reduce_position_s1a_exempt_not_atomic`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn permissionless_auto_crank_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        work: AutoCrankWorkV16<'_>,
+    ) -> V16Result<AutoCrankResultV16> {
+        self.permissionless_auto_crank_inner_not_atomic(
+            account,
+            None,
+            work,
+            S10_MAX_MOVES_PER_INSTRUCTION,
+            false,
+        )
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`): `permissionless_crank_not_atomic`
+    /// whose Liquidate action skips the A1-04 / Lean 74d0e1b S1(a) admission check.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn permissionless_crank_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: PermissionlessCrankRequestV16,
+    ) -> V16Result<PermissionlessProgressOutcomeV16> {
+        self.permissionless_crank_inner_not_atomic(
+            account,
+            None,
+            request,
+            S10_MAX_MOVES_PER_INSTRUCTION,
+            false,
+        )
+    }
+
     /// `permissionless_auto_crank_not_atomic` with an explicit S10 move budget per Refresh crank
     /// (0 = the wrapper's tag-77 prelude, which has no compute to spare).
     pub fn permissionless_auto_crank_s10_not_atomic(
@@ -21949,7 +22018,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         work: AutoCrankWorkV16<'_>,
         s10_grant: u8,
     ) -> V16Result<AutoCrankResultV16> {
-        self.permissionless_auto_crank_inner_not_atomic(account, None, work, s10_grant)
+        self.permissionless_auto_crank_inner_not_atomic(account, None, work, s10_grant, true)
     }
 
     /// bigtest finding 2: `permissionless_auto_crank_s10_not_atomic` with a standing
@@ -21972,6 +22041,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             Some((counterparty, counterparty_asset)),
             work,
             s10_grant,
+            true,
         )
     }
 
@@ -21981,6 +22051,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         work: AutoCrankWorkV16<'_>,
         s10_grant: u8,
+        enforce_s1a: bool,
     ) -> V16Result<AutoCrankResultV16> {
         // A market already in Recovery has exactly one bounded public step left:
         // the value-neutral transition to Resolved, which puts terminal account
@@ -22207,6 +22278,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                         }),
                     },
                     s10_grant,
+                    enforce_s1a,
                 )?)
             }
             AutoCrankPlanV16::AdvanceClose => {
@@ -22297,7 +22369,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         request: PermissionlessCrankRequestV16,
         s10_grant: u8,
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
-        self.permissionless_crank_inner_not_atomic(account, None, request, s10_grant)
+        self.permissionless_crank_inner_not_atomic(account, None, request, s10_grant, true)
     }
 
     fn permissionless_crank_inner_not_atomic(
@@ -22306,6 +22378,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         request: PermissionlessCrankRequestV16,
         s10_grant: u8,
+        enforce_s1a: bool,
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
         self.validate_unconfigured_market_tail()?;
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live
@@ -22398,7 +22471,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     // moves. Convert it to progress -- but ONLY when this same call
                     // left a complete Recovery marker behind.
                     if let Err(error) =
-                        self.liquidate_account_inner_not_atomic(account, counterparty, liq)
+                        self.liquidate_account_inner_not_atomic(account, counterparty, liq, enforce_s1a)
                     {
                         let mode = decode_market_mode(self.header.mode)?;
                         let reason = self.header.recovery_reason.try_to_runtime()?;
@@ -25449,6 +25522,35 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
+    /// A1-04 / Lean 74d0e1b S1(a): refuse a solvent unilateral close that would take the asset
+    /// out of unit `A` (see `kernel_s1a_unilateral_close_admitted`). `NonProgress`, the
+    /// engine's existing "nothing this call may do" refusal, so the wrapper's error mapping and
+    /// ABI are unchanged. Read-only.
+    fn require_s1a_unilateral_close_admitted(
+        &self,
+        asset_index: usize,
+        closed_side: SideV16,
+        close_q: u128,
+        bankrupt: bool,
+    ) -> V16Result<()> {
+        let asset = self.asset_state(asset_index)?;
+        let opp_oi = match opposite_side(closed_side) {
+            SideV16::Long => asset.oi_eff_long_q,
+            SideV16::Short => asset.oi_eff_short_q,
+        };
+        if V16Core::kernel_s1a_unilateral_close_admitted(
+            bankrupt,
+            asset.a_long,
+            asset.a_short,
+            opp_oi,
+            close_q,
+        ) {
+            Ok(())
+        } else {
+            Err(V16Error::NonProgress)
+        }
+    }
+
     fn reduce_matching_open_interest_for_unilateral_close(
         &mut self,
         asset_index: usize,
@@ -25516,7 +25618,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         request: LiquidationRequestV16,
     ) -> V16Result<LiquidationOutcomeV16> {
-        self.liquidate_account_inner_not_atomic(account, None, request)
+        self.liquidate_account_inner_not_atomic(account, None, request, true)
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`, refused on `target_os = "solana"`):
+    /// `liquidate_account_not_atomic` without the A1-04 / Lean 74d0e1b S1(a) admission check, so a
+    /// suite whose subject is liquidation arithmetic (sizing, fee, residual order, rosters) can
+    /// still run a CLEAN unmatched close as a fixture. See
+    /// `rebalance_reduce_position_s1a_exempt_not_atomic`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn liquidate_account_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: LiquidationRequestV16,
+    ) -> V16Result<LiquidationOutcomeV16> {
+        self.liquidate_account_inner_not_atomic(account, None, request, false)
     }
 
     /// bigtest-2026-11-05 finding 2: liquidation that books a NON-BANKRUPT close against a
@@ -25550,7 +25666,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         request: LiquidationRequestV16,
     ) -> V16Result<LiquidationOutcomeV16> {
         let bound_asset = request.asset_index;
-        self.liquidate_account_inner_not_atomic(account, Some((counterparty, bound_asset)), request)
+        self.liquidate_account_inner_not_atomic(
+            account,
+            Some((counterparty, bound_asset)),
+            request,
+            true,
+        )
     }
 
     /// bigtest finding 2: READ-ONLY preflight for the matched close. True only when the
@@ -25667,6 +25788,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         request: LiquidationRequestV16,
+        enforce_s1a: bool,
     ) -> V16Result<LiquidationOutcomeV16> {
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Err(V16Error::LockActive);
@@ -26037,6 +26159,23 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             _ => false,
         };
         if !matched {
+            // A1-04 / Lean 74d0e1b S1(a) (`require (mode == 1 || shortfall > 0)`): a clean
+            // (solvent) close the counterparty could not take may not lower the opposite side's
+            // `A` from unit; only a close that books a bankruptcy residual (or one already inside
+            // an ADL episode / draining the opposite side) is the mode-0 unilateral cut.
+            let bankrupt = locked
+                || gross_bankruptcy_residual != 0
+                || insurance_used != 0
+                || booked != 0
+                || explicit != 0;
+            if enforce_s1a {
+                self.require_s1a_unilateral_close_admitted(
+                    request.asset_index,
+                    leg.side,
+                    close_q,
+                    bankrupt,
+                )?;
+            }
             self.reduce_position(account, request.asset_index, close_q)?;
         }
         self.certify_account_after_local_settlement_with_price_override(account, None)?;
@@ -26077,6 +26216,30 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         request: RebalanceRequestV16,
     ) -> V16Result<RebalanceOutcomeV16> {
+        self.rebalance_reduce_position_inner_not_atomic(account, request, true)
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`, refused on `target_os = "solana"`):
+    /// `rebalance_reduce_position_not_atomic` without the A1-04 / Lean 74d0e1b S1(a) admission
+    /// check. Suites that need an ADL state as a FIXTURE (ADL rounding, residue, certificate
+    /// epochs, lien rosters) build it with this; every other line is the production close.
+    /// Production reaches the same unilateral close for bankruptcies, inside an ADL episode and
+    /// for a full drain. S1(a) itself is pinned by `tests/a104_s1a_bankruptcy_only_adl.rs`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn rebalance_reduce_position_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: RebalanceRequestV16,
+    ) -> V16Result<RebalanceOutcomeV16> {
+        self.rebalance_reduce_position_inner_not_atomic(account, request, false)
+    }
+
+    fn rebalance_reduce_position_inner_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: RebalanceRequestV16,
+        enforce_s1a: bool,
+    ) -> V16Result<RebalanceOutcomeV16> {
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Err(V16Error::LockActive);
         }
@@ -26107,6 +26270,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             reduce_delta,
         )? {
             return Err(V16Error::LockActive);
+        }
+        // A1-04 / Lean 74d0e1b S1(a): the owner's unilateral reduce is never a bankruptcy close
+        // (Lean has no unilateral solvent close; owner exits are bilateral trades), so at unit
+        // `A` it may not leave the opposite side haircut. Close through the matcher instead.
+        if enforce_s1a {
+            self.require_s1a_unilateral_close_admitted(request.asset_index, leg.side, reduce_q, false)?;
         }
         self.reduce_position(account, request.asset_index, reduce_q)?;
         // The entry validation and canonical reduction establish the core preconditions. The

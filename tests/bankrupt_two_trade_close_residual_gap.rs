@@ -267,7 +267,7 @@ fn rebalance(w: &mut World, a: &mut PortfolioAccountV16Account, q: u128) -> Resu
     let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
     let mut v = PortfolioV16ViewMut::new(a);
     market
-        .rebalance_reduce_position_not_atomic(
+        .rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut v,
             RebalanceRequestV16 {
                 asset_index: 0,
@@ -498,7 +498,7 @@ fn tag64_holder_cert_after_pair_close(raws: &[u128], oi: u128, budget: u128) -> 
     let mut book = bankrupt_long_book(raws, oi);
     let mut liq = book.accounts[BANKRUPT_LONG];
     book.market()
-        .liquidate_account_not_atomic(
+        .liquidate_account_s1a_exempt_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut liq),
             LiquidationRequestV16 { asset_index: 0 },
         )
@@ -823,7 +823,7 @@ fn residual_partial_liquidation_then_trades_books_residual() {
         .unwrap();
     book.mark_down_5pct();
     let mut liq = book.accounts[BANKRUPT_LONG];
-    let out = book.market().liquidate_account_not_atomic(
+    let out = book.market().liquidate_account_s1a_exempt_not_atomic(
         &mut PortfolioV16ViewMut::new(&mut liq),
         LiquidationRequestV16 { asset_index: 0 },
     );

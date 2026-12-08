@@ -511,7 +511,7 @@ fn census_liquidation_partial_full_rebalance_and_adl_wind_down() {
                 let before = w.leg(i).basis_pos_q.unsigned_abs();
                 let out = w
                     .one(i, |m, a| {
-                        m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                        m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
                     })
                     .unwrap();
                 assert_eq!(
@@ -553,7 +553,7 @@ fn census_liquidation_partial_full_rebalance_and_adl_wind_down() {
     fresh_epoch(&mut w);
     if w.leg(4).active {
         let r = w.one(4, |m, a| {
-            m.rebalance_reduce_position_not_atomic(
+            m.rebalance_reduce_position_s1a_exempt_not_atomic(
                 a,
                 RebalanceRequestV16 {
                     asset_index: 0,

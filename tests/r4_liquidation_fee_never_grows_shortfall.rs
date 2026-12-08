@@ -201,8 +201,8 @@ fn check(
         "{label}: fee config moved equity before liquidation"
     );
     let req = LiquidationRequestV16 { asset_index: 0 };
-    let ow = with.tx(L, |m, a| m.liquidate_account_not_atomic(a, req));
-    let oz = zero.tx(L, |m, a| m.liquidate_account_not_atomic(a, req));
+    let ow = with.tx(L, |m, a| m.liquidate_account_s1a_exempt_not_atomic(a, req));
+    let oz = zero.tx(L, |m, a| m.liquidate_account_s1a_exempt_not_atomic(a, req));
     let (ow, oz) = match (ow, oz) {
         (Ok(ow), Ok(oz)) => (ow, oz),
         (Err(ew), Err(ez)) => {

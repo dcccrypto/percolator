@@ -292,7 +292,7 @@ fn drive_to_the_barrier(bankrupt_s2: bool) -> World {
     {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut s1 = PortfolioV16ViewMut::new(&mut w.s1);
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut s1,
             RebalanceRequestV16 {
                 asset_index: 0,
@@ -446,7 +446,7 @@ fn f04_x01_the_surviving_short_keeps_every_exit() {
         let blocked = {
             let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
             let mut s3 = PortfolioV16ViewMut::new(&mut w.s3);
-            m.rebalance_reduce_position_not_atomic(
+            m.rebalance_reduce_position_s1a_exempt_not_atomic(
                 &mut s3,
                 RebalanceRequestV16 {
                     asset_index: 0,
@@ -512,7 +512,7 @@ fn f04_x01_the_surviving_short_keeps_every_exit() {
     let reduced = {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut s3 = PortfolioV16ViewMut::new(&mut w.s3);
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut s3,
             RebalanceRequestV16 {
                 asset_index: 0,
@@ -641,7 +641,7 @@ fn f04_x02_third_party_is_never_left_holding_a_one_sided_book() {
     // (2) owner-signed unilateral reduce of A's OWN long leg (wrapper tag 44): a_short falls
     //     under MIN_A_SIDE and mode_short latches DrainOnly, with the LIFECYCLE still Active.
     market
-        .rebalance_reduce_position_not_atomic(
+        .rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut a,
             RebalanceRequestV16 {
                 asset_index: 0,
@@ -684,7 +684,7 @@ fn f04_x02_third_party_is_never_left_holding_a_one_sided_book() {
 
     // …and C, who never acted, can still get out. Before the fix this was `Err(NonProgress)`
     // for every size, and `withdraw` was `Err(Stale)` behind the un-closable leg.
-    let reduced = market.rebalance_reduce_position_not_atomic(
+    let reduced = market.rebalance_reduce_position_s1a_exempt_not_atomic(
         &mut c,
         RebalanceRequestV16 {
             asset_index: 0,
@@ -767,7 +767,7 @@ fn f04_x02_funding_keeps_running_for_the_whole_asset() {
         )
         .unwrap();
     market
-        .rebalance_reduce_position_not_atomic(
+        .rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut a,
             RebalanceRequestV16 {
                 asset_index: 0,
@@ -889,7 +889,7 @@ fn f04_as02_minimal_active_asymmetry_is_unreachable() {
     assert!(s.equal() && s.lifecycle == AssetLifecycleV16::Active);
 
     market
-        .rebalance_reduce_position_not_atomic(
+        .rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut lg,
             RebalanceRequestV16 {
                 asset_index: 0,
@@ -923,7 +923,7 @@ fn f04_as02_minimal_active_asymmetry_is_unreachable() {
     assert_eq!(market.validate_shape(), Ok(()));
 
     // the short owner keeps its own exit
-    let reduced = market.rebalance_reduce_position_not_atomic(
+    let reduced = market.rebalance_reduce_position_s1a_exempt_not_atomic(
         &mut sh,
         RebalanceRequestV16 {
             asset_index: 0,
@@ -1008,19 +1008,19 @@ fn f04_as02_no_public_entry_sequence_reaches_a_dispatchable_asymmetry() {
                         .is_ok()
                 }
                 3 => market
-                    .liquidate_account_not_atomic(
+                    .liquidate_account_s1a_exempt_not_atomic(
                         &mut long,
                         LiquidationRequestV16 { asset_index: 0 },
                     )
                     .is_ok(),
                 4 => market
-                    .liquidate_account_not_atomic(
+                    .liquidate_account_s1a_exempt_not_atomic(
                         &mut short,
                         LiquidationRequestV16 { asset_index: 0 },
                     )
                     .is_ok(),
                 5 => market
-                    .rebalance_reduce_position_not_atomic(
+                    .rebalance_reduce_position_s1a_exempt_not_atomic(
                         &mut long,
                         RebalanceRequestV16 {
                             asset_index: 0,
@@ -1029,7 +1029,7 @@ fn f04_as02_no_public_entry_sequence_reaches_a_dispatchable_asymmetry() {
                     )
                     .is_ok(),
                 6 => market
-                    .rebalance_reduce_position_not_atomic(
+                    .rebalance_reduce_position_s1a_exempt_not_atomic(
                         &mut short,
                         RebalanceRequestV16 {
                             asset_index: 0,

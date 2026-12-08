@@ -10,6 +10,12 @@
 //! vault LP is the standing opposite side, so "until a side is flat" means "until every user is
 //! out" (or tag 104 force-closes a whole side after 9,000 slots).
 //!
+//! A1-04 (percolator-lean 74d0e1b S1(a), port74d): a CLEAN close that no counterparty takes is
+//! now REFUSED (`NonProgress`) instead of haircutting the opposite side, so the latch is reached
+//! only through a bankruptcy. The pre-port unilateral outcome is still produced, as a fixture and
+//! as the arithmetic baseline, by `liquidate_account_s1a_exempt_not_atomic` (test support).
+//! The tests that pinned the latch / the fallback now pin the refusal (marked `A1-04:`).
+//!
 //! Proposed fix: `liquidate_account_against_counterparty_not_atomic` books a CLEAN close against a
 //! caller-bound counterparty (wrapper: the market's vault-LP portfolio) as a matched reduction of
 //! both legs, so no `A` factor moves; everything else falls back to the unilateral path.
@@ -234,6 +240,12 @@ impl World {
             market.liquidate_account_not_atomic(&mut tv, req)
         }
     }
+    /// The pre-A1-04 unilateral close (S1(a)-exempt test support): fixture / baseline only.
+    fn liquidate_unilateral_fixture(&mut self) -> Result<LiquidationOutcomeV16, V16Error> {
+        let mut market = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+        let mut tv = PortfolioV16ViewMut::new(&mut self.trader);
+        market.liquidate_account_s1a_exempt_not_atomic(&mut tv, LiquidationRequestV16 { asset_index: 0 })
+    }
 }
 
 /// Walk the price down until the trader is liquidatable but NOT bankrupt (a clean partial
@@ -301,7 +313,7 @@ fn world() -> World {
             l2: w.l2,
             s2: w.s2,
         };
-        match probe.liquidate(false) {
+        match probe.liquidate_unilateral_fixture() {
             Err(V16Error::NonProgress) => continue,
             Ok(o) => {
                 assert_eq!(
@@ -341,11 +353,15 @@ fn open_new_short(w: &mut World) -> Result<(), V16Error> {
 
 /// RED on today's path (documents the finding): one clean partial liquidation leaves
 /// `a_short < ADL_ONE`, and then no one can open on the asset.
+///
+/// A1-04: that was the production path until the S1(a) port. Production now refuses the clean
+/// unmatched close (`f2_a104_unilateral_clean_liquidation_is_refused_and_the_asset_stays_open`);
+/// this test keeps pinning the MECHANISM on the S1(a)-exempt fixture entry.
 #[test]
 fn f2_unilateral_liquidation_latches_the_asset_reduce_only() {
     let mut w = world();
     let insurance0 = w.header.insurance.get();
-    let o = w.liquidate(false).unwrap();
+    let o = w.liquidate_unilateral_fixture().unwrap();
     let a = w.markets[0].engine.asset.try_to_runtime().unwrap();
     assert_eq!(a.a_long, ADL_ONE);
     assert!(
@@ -359,6 +375,25 @@ fn f2_unilateral_liquidation_latches_the_asset_reduce_only() {
     );
     assert!(o.closed_q > 0);
     assert_eq!(open_new_short(&mut w), Err(V16Error::AdlReduceOnly));
+}
+
+/// A1-04 (Lean 74d0e1b `require (mode == 1 || shortfall > 0)`): the production entry refuses the
+/// clean close no counterparty takes; no A moves and the asset stays open. RED on fe3927ec.
+#[test]
+fn f2_a104_unilateral_clean_liquidation_is_refused_and_the_asset_stays_open() {
+    let w = world();
+    let mut tx = w.fork();
+    assert_eq!(tx.liquidate(false), Err(V16Error::NonProgress));
+    assert_eq!(tx.a(), (ADL_ONE, ADL_ONE));
+    // On SVM the refused instruction reverts; the keeper's Refresh crank still certifies the
+    // liquidatable trader, so the asset is not left loss-stale.
+    let mut w = w;
+    refresh(&mut w.header, &mut w.markets, &mut w.trader);
+    open_new_short(&mut w).expect("no latch: the refused instruction reverts on SVM");
+    // the plain auto-crank (wrapper tag 5 without the vault LP) refuses the same close
+    let mut c = world();
+    assert_eq!(c.crank_to_liquidation_result(None), Err(V16Error::NonProgress));
+    assert_eq!(c.a(), (ADL_ONE, ADL_ONE));
 }
 
 /// The fix: the same liquidation matched against the standing counterparty.
@@ -380,7 +415,7 @@ fn f2_matched_liquidation_keeps_the_asset_open_and_matches_the_unilateral_outcom
     let lp_eff0 = eff_q(&base.markets, &base.lp);
     let s2_eff0 = eff_q(&base.markets, &base.s2);
 
-    let ou = uni.liquidate(false).unwrap();
+    let ou = uni.liquidate_unilateral_fixture().unwrap();
     let om = mat.liquidate(true).unwrap();
 
     // Same liquidation: same size, same fee, same accounting for the liquidated trader.
@@ -432,6 +467,9 @@ fn f2_matched_liquidation_keeps_the_asset_open_and_matches_the_unilateral_outcom
 
 /// A counterparty that cannot take the close (no opposite leg) changes nothing: the unilateral
 /// path runs, bit for bit.
+///
+/// A1-04: the production fallback for a CLEAN close is now the S1(a) refusal; the bit-for-bit
+/// equality with the unilateral close is pinned on the exempt fixture entry's outcome.
 #[test]
 fn f2_counterparty_without_an_opposite_leg_falls_back_to_the_unilateral_close() {
     let base = world();
@@ -447,8 +485,11 @@ fn f2_counterparty_without_an_opposite_leg_falls_back_to_the_unilateral_close() 
     };
     // Hand `fb` a counterparty on the SAME side as the trader (l2 is long).
     std::mem::swap(&mut fb.lp, &mut fb.l2);
-    let ou = uni.liquidate(false).unwrap();
-    let of = fb.liquidate(true).unwrap();
+    let ou = uni.liquidate_unilateral_fixture().unwrap();
+    let mut refused = fb.fork();
+    assert_eq!(refused.liquidate(true), Err(V16Error::NonProgress), "A1-04: S1(a) refusal");
+    assert_eq!(refused.a(), (ADL_ONE, ADL_ONE));
+    let of = fb.liquidate_unilateral_fixture().unwrap();
     assert_eq!(of, ou);
     let (a, b) = (
         fb.markets[0].engine.asset.try_to_runtime().unwrap(),
@@ -506,7 +547,15 @@ fn f2_counterparty_too_small_falls_back_to_the_unilateral_close() {
         accrue(&mut w.header, &mut w.markets, step + 1, p);
         refresh(&mut w.header, &mut w.markets, &mut w.lp);
         refresh(&mut w.header, &mut w.markets, &mut w.s2);
-        match w.liquidate(true) {
+        // A1-04: the production entry refuses the clean close the small counterparty cannot
+        // take (S1(a)); the pre-port fallback is the exempt fixture entry.
+        let mut probe = w.fork();
+        match probe.liquidate(true) {
+            Err(V16Error::NonProgress) => {}
+            other => panic!("A1-04: expected the S1(a) refusal, got {other:?}"),
+        }
+        assert_eq!(probe.a(), (ADL_ONE, ADL_ONE));
+        match w.liquidate_unilateral_fixture() {
             Err(V16Error::NonProgress) => continue,
             Ok(o) => {
                 closed = Some(o.closed_q);
@@ -590,6 +639,15 @@ impl World {
     /// The wrapper's tag-5 call shape: one observation of asset 0 at the committed mark; the
     /// engine's plan selector picks the action. `cp_asset = None` is the plain entry.
     fn auto_crank(&mut self, cp_asset: Option<usize>) -> Result<AutoCrankResultV16, V16Error> {
+        self.auto_crank_with(cp_asset, false)
+    }
+    /// `s1a_exempt`: the plain crank through the S1(a)-exempt test entry (the pre-A1-04 unilateral
+    /// close), used as the arithmetic baseline the matched close is compared against.
+    fn auto_crank_with(
+        &mut self,
+        cp_asset: Option<usize>,
+        s1a_exempt: bool,
+    ) -> Result<AutoCrankResultV16, V16Error> {
         let now_slot = self.header.current_slot.get();
         let price = self.markets[0]
             .engine
@@ -620,6 +678,7 @@ impl World {
                     S10_MAX_MOVES_PER_INSTRUCTION,
                 )
             }
+            None if s1a_exempt => market.permissionless_auto_crank_s1a_exempt_not_atomic(&mut tv, work),
             None => market.permissionless_auto_crank_s10_not_atomic(
                 &mut tv,
                 work,
@@ -627,11 +686,28 @@ impl World {
             ),
         }
     }
+    /// Crank (production entries) until the plan is the liquidation; that step's result.
+    fn crank_to_liquidation_result(
+        &mut self,
+        cp_asset: Option<usize>,
+    ) -> Result<AutoCrankResultV16, V16Error> {
+        for _ in 0..8 {
+            let r = self.auto_crank(cp_asset)?;
+            if matches!(r.selected, AutoCrankPlanV16::Liquidate { .. }) {
+                return Ok(r);
+            }
+        }
+        panic!("the plan never selected Liquidate");
+    }
     /// Crank until the engine's plan is the liquidation (the first step certifies the stale
     /// trader, exactly the wrapper's refresh + F1 follow-on), returning that step's result.
+    /// With `cp_asset = None` this is the S1(a)-exempt baseline (A1-04): production refuses that
+    /// clean unmatched close (`f2_a104_unilateral_clean_liquidation_is_refused_and_the_asset_stays_open`).
     fn crank_to_liquidation(&mut self, cp_asset: Option<usize>) -> AutoCrankResultV16 {
         for _ in 0..8 {
-            let r = self.auto_crank(cp_asset).expect("auto crank");
+            let r = self
+                .auto_crank_with(cp_asset, cp_asset.is_none())
+                .expect("auto crank");
             if matches!(r.selected, AutoCrankPlanV16::Liquidate { .. }) {
                 return r;
             }
@@ -695,12 +771,15 @@ fn f2_auto_crank_with_bound_counterparty_matches_and_keeps_the_asset_open() {
 #[test]
 fn f2_auto_crank_counterparty_bound_to_another_asset_is_ignored() {
     let base = world();
-    let mut uni = base.fork();
+    // A1-04: the counterparty bound to another asset is ignored, so the clean close has no
+    // counterparty; S1(a) refuses it exactly as it refuses the plain crank (before the port both
+    // ran the unilateral close). The counterparty is never touched.
     let mut other = base.fork();
-    uni.crank_to_liquidation(None);
-    other.crank_to_liquidation(Some(1));
-    assert_eq!(other.a(), uni.a());
-    assert!(other.a().1 < ADL_ONE);
+    let mut plain = base.fork();
+    assert_eq!(other.crank_to_liquidation_result(Some(1)), Err(V16Error::NonProgress));
+    assert_eq!(plain.crank_to_liquidation_result(None), Err(V16Error::NonProgress));
+    assert_eq!(other.a(), (ADL_ONE, ADL_ONE));
+    assert_eq!(other.a(), plain.a());
     assert_eq!(
         bytemuck_eq(&other.lp, &base.lp),
         true,
@@ -737,9 +816,14 @@ fn f2_b_stale_counterparty_falls_back_without_failing_the_liquidation() {
     let mut fb = base.fork();
     fb.lp.b_stale_state = 1;
     let lp0 = fb.lp;
-    let ou = uni.liquidate(false).unwrap();
+    let ou = uni.liquidate_unilateral_fixture().unwrap();
+    // A1-04: a clean close the unusable counterparty cannot take is refused by S1(a) (NonProgress,
+    // not the counterparty's BStale), so the counterparty's state still decides nothing.
+    let mut refused = fb.fork();
+    assert_eq!(refused.liquidate(true), Err(V16Error::NonProgress));
+    assert!(bytemuck_eq(&refused.lp, &lp0), "counterparty untouched by the refusal");
     let of = fb
-        .liquidate(true)
+        .liquidate_unilateral_fixture()
         .expect("a B-stale counterparty must not revert the liquidation");
     assert_eq!(of, ou);
     assert_eq!(fb.a(), uni.a());
@@ -757,8 +841,12 @@ fn f2_locked_counterparty_falls_back() {
     let mut fb = base.fork();
     fb.lp.liquidation_lock = 1;
     let lp0 = fb.lp;
-    let ou = uni.liquidate(false).unwrap();
-    let of = fb.liquidate(true).unwrap();
+    let ou = uni.liquidate_unilateral_fixture().unwrap();
+    // A1-04: production refuses (S1(a)); the counterparty is not used and not touched.
+    let mut refused = fb.fork();
+    assert_eq!(refused.liquidate(true), Err(V16Error::NonProgress));
+    assert!(bytemuck_eq(&refused.lp, &lp0));
+    let of = fb.liquidate_unilateral_fixture().unwrap();
     assert_eq!(of, ou);
     assert_eq!(fb.a(), uni.a());
     assert!(bytemuck_eq(&fb.lp, &lp0));
@@ -841,7 +929,7 @@ fn world_two_traders() -> (World, PortfolioAccountV16Account) {
             refresh(&mut w.header, &mut w.markets, a);
         }
         let mut probe = w.fork();
-        match probe.liquidate(false) {
+        match probe.liquidate_unilateral_fixture() {
             Err(V16Error::NonProgress) => continue,
             Ok(_) => return (w, trader2),
             Err(e) => panic!("{e:?}"),
@@ -895,7 +983,8 @@ fn f2_regression_sequential_matched_liquidations_keep_a_one() {
 #[test]
 fn f2_regression_matched_liquidation_on_a_latched_asset_neither_deepens_nor_lifts_the_latch() {
     let (mut w, mut t2) = world_two_traders();
-    w.liquidate(false).unwrap();
+    // fixture: an asset already latched (production reaches it through a bankruptcy; A1-04)
+    w.liquidate_unilateral_fixture().unwrap();
     let (al, ash) = w.a();
     assert_eq!(al, ADL_ONE);
     assert!(ash < ADL_ONE, "latched by the unilateral close");
@@ -936,7 +1025,8 @@ fn f2_regression_matched_liquidation_on_a_latched_asset_neither_deepens_nor_lift
 #[test]
 fn f2_regression_unilateral_second_liquidation_deepens_the_latch() {
     let (mut w, mut t2) = world_two_traders();
-    w.liquidate(false).unwrap();
+    // fixture: an asset already latched (production reaches it through a bankruptcy; A1-04)
+    w.liquidate_unilateral_fixture().unwrap();
     let ash = w.a().1;
     liquidate_other(&mut w, &mut t2, false);
     assert!(w.a().1 < ash);

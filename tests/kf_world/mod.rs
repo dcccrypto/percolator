@@ -278,9 +278,20 @@ impl World {
         self.op(|m, a| m.full_account_refresh_not_atomic(&mut a[i]).map(|_| ()))
     }
 
+    /// `crank`, but through the S1(a)-exempt auto-crank (feature `s1a-exempt-test-support`): for
+    /// suites whose fixture needs a CLEAN unmatched liquidation close (A1-04, Lean 74d0e1b).
+    #[allow(dead_code)]
+    pub fn crank_s1a_exempt(&mut self, i: usize) {
+        self.crank_impl(i, true)
+    }
+
     /// Brings the account current through the permissionless auto-crank (the engine picks
     /// each step) instead of a direct refresh.
     pub fn crank(&mut self, i: usize) {
+        self.crank_impl(i, false)
+    }
+
+    fn crank_impl(&mut self, i: usize, s1a_exempt: bool) {
         let now_slot = self.slot;
         let observations: Vec<AutoCrankObservationV16> = self
             .px
@@ -295,14 +306,16 @@ impl World {
         for _ in 0..32 {
             let result = self
                 .op(|m, a| {
-                    m.permissionless_auto_crank_not_atomic(
-                        &mut a[i],
-                        AutoCrankWorkV16 {
-                            now_slot,
-                            observations: &observations,
-                            resolved_close_fee_rate_per_slot: 0,
-                        },
-                    )
+                    let work = AutoCrankWorkV16 {
+                        now_slot,
+                        observations: &observations,
+                        resolved_close_fee_rate_per_slot: 0,
+                    };
+                    if s1a_exempt {
+                        m.permissionless_auto_crank_s1a_exempt_not_atomic(&mut a[i], work)
+                    } else {
+                        m.permissionless_auto_crank_not_atomic(&mut a[i], work)
+                    }
                 })
                 .unwrap_or_else(|e| panic!("crank of account {i}: {e:?}"));
             if result.selected == AutoCrankPlanV16::NoAction {

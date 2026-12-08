@@ -112,8 +112,8 @@ fn opposite_winners(backing: Backing) -> World {
     w.trade(4, 0, 1, 15);
     w.trade(4, 2, 2, 15);
     rise(&mut w, 0, 4);
-    w.crank(0);
-    w.crank(1);
+    w.crank_s1a_exempt(0);
+    w.crank_s1a_exempt(1);
     w.trade(3, 2, 0, 9);
     let top = w.px[0];
     let mut px = top;
@@ -185,10 +185,10 @@ fn crank_with_keeper_expiry(w: &mut World, order: &[usize], n: usize) {
         }
     }
     for &i in order {
-        w.crank(i);
+        w.crank_s1a_exempt(i);
     }
     for i in 0..n {
-        w.crank(i);
+        w.crank_s1a_exempt(i);
     }
 }
 
@@ -274,7 +274,7 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
     for (backing, principal) in [(Backing::None, 0u128), (Backing::Live(50_000), 50_000)] {
         let mut w = insolvent_winner(backing);
         for i in [1, 0, 1, 0, 1, 2] {
-            w.crank(i);
+            w.crank_s1a_exempt(i);
         }
         let d = World::loss_domain(0, false);
         let (claims, held) = w.domain(d);

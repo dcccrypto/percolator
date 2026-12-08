@@ -1961,3 +1961,59 @@ Spec-compliant alternative: none needed.
 - Lean opcode numbers, `EvtTag`s and Lean account layouts: no v2.2 program, SDK, keeper or indexer reads
   them. Always write "Lean Op N" vs "tag N".
 - `MainnetFacts` removal and the proof-only commit `3b01d8a`: proofs only.
+
+### 11.2 A1-04: S1(a) bankruptcy-only ADL (port of percolator-lean 74d0e1b, 8 Dec 2026)
+
+Upstream `handleLiquidate` (74d0e1b, unchanged at 08abab6 :1737) requires `mode == 1 || shortfall > 0`:
+the proportional OI cut that derives `adl < ADL_ONE` (mode 0) runs only on a bankruptcy, and a solvent
+liquidation must be the mode-1 takeover, which leaves `oi`, raw basis and `adl` unchanged. Lean has no
+unilateral solvent close; owner exits are bilateral trades. `Promises.adl_only_on_own_market_bankruptcy_and_
+value_bounded` proves `adlTriggered -> shortfall > 0` on every step. Here a unilateral close
+(`reduce_position`) lowers the opposite side's `A`, and `require_asset_risk_change_allowed` then refuses every
+open until a side is flat (findings-vs-v22 A1-04: one unit of tag 44 was enough).
+
+**Rule (this engine).** A solvent unilateral close may not take an asset out of unit `A`
+(`kernel_s1a_unilateral_close_admitted`, `require_s1a_unilateral_close_admitted`). It is checked before the
+two production closes that can start from unit `A`: the owner's tag 44 (`rebalance_reduce_position_not_atomic`,
+never a bankruptcy close) and a liquidation close the counterparty did not take, which is "bankrupt" exactly
+when it is locked or books a residual, insurance, B or an explicit loss (the complement of the existing
+matched-close eligibility; Lean `shortfall > 0`). A refused close returns `NonProgress`. The matched close
+against the bound counterparty (`try_reduce_position_matched`, bigtest finding 2) is the mode-1 analogue and is
+unchanged. Tests: `tests/a104_s1a_bankruptcy_only_adl.rs` (RED on fe3927ec), `tests/bigtest_f2_liquidation_
+adl_latch.rs` (updated).
+
+**S1a-1. Error name.** Refused with the existing `NonProgress`; upstream uses `invalidParams`. A new variant would
+break the wrapper's exhaustive error map. ABI unchanged.
+
+**S1a-2. Inside an ADL episode the unilateral close still runs.** With either `A` already below `ADL_ONE` (after
+this port only a bankruptcy gets there), tag 44, an unmatched liquidation and tag 104 still close
+unilaterally. Matcher closes revert in that state (the LP's leg would grow) and the app routes exits to tag 44,
+so refusing would trap holders. The close drains an episode a bankruptcy started; it never starts one.
+Spec-compliant alternative: a takeover / matched exit that works inside the episode (Lean's mode 1 does).
+
+**S1a-3. A close that drains the opposite side to zero is admitted.** That is the full-drain side reset (both
+sides reach zero and reset), not a lingering haircut; opens resume once the reset finalises (keeper refresh +
+`finalize_side_reset`). Lean returns to unit the same way (`r' = 0 -> ADL_ONE`).
+
+**S1a-4. A solvent liquidation needs the bound counterparty (Khubair decision pending).** Upstream's mode 1 is a
+takeover by any liquidator that signs and posts IM. We have no takeover; the only mode-1 path is the matched
+close against the market's bound vault LP, which only the crank passes and which needs an opposite LP leg at least
+the size of the close. When it cannot take the close, the solvent liquidation is refused (upstream's rule)
+instead of haircutting the other side, so on a market with no bound vault LP, or with the LP on the victim's
+side, a below-maintenance account waits until it is bankrupt (then mode 0 runs as before). Spec-compliant
+alternative: port Lean mode 1 (a liquidator-takeover instruction). The refusal cannot stall the crank: the
+crank plans `Liquidate` only on a current certificate and the Refresh crank still certifies a liquidatable
+account (`a104_refused_solvent_liquidation_leaves_the_market_live`).
+
+**S1a-5. Tag 44 at unit A is refused.** The owner's matcher-free exit works only inside an episode (S1a-2) and
+for a full drain (S1a-3); otherwise owners close through the matcher, as in Lean. Not in Lean, so no
+spec-compliant alternative beyond this; an optional follow-up is tag 44 matched against the bound vault LP.
+
+**Test support.** Suites that need an ADL state only as a fixture call `*_s1a_exempt_not_atomic` (feature
+`s1a-exempt-test-support`, enabled only by this crate's self dev-dependency; `compile_error!` on
+`target_os = "solana"`). Same close code minus the admission check.
+
+**Fronting stays off in the 16 Dec RC (Khubair 8 Dec 04:14).** D1 / D7 stand: insurance never fronts a winner
+here (upstream's `maxFrontBps` up to 5000). percolator#419 / percolator-prog#820 (bounded insurance fronting) are
+not merged into the RC; the RC ships `max_front_bps = 0`, and the creator-cannot-enable rule is in the wrapper's
+launch path (percolator-prog#832). This is a temporary departure from upstream's live fronting.

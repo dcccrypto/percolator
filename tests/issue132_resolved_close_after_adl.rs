@@ -199,13 +199,13 @@ impl Book {
 
     fn liquidate(&mut self, account: usize) -> Result<LiquidationOutcomeV16, V16Error> {
         self.with(account, |m, a| {
-            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+            m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
         })
     }
 
     fn rebalance(&mut self, account: usize, reduce_q: u128) -> Result<u128, V16Error> {
         self.with(account, |m, a| {
-            m.rebalance_reduce_position_not_atomic(
+            m.rebalance_reduce_position_s1a_exempt_not_atomic(
                 a,
                 RebalanceRequestV16 {
                     asset_index: 0,
