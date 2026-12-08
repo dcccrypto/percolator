@@ -1707,7 +1707,7 @@ Implementations and public wrappers MUST test at least:
 
 These are the places where this engine knowingly differs from Toly's spec. The v2.2 launch line
 tracks percolator-lean `08abab6` (decision 8 Dec 2026); §11.1 at the end re-checks every entry
-against it and adds the new departures D10-D15. The entries themselves were written against
+against it and adds the new departures D10-D24. The entries themselves were written against
 `d5d3ee75` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`).
 First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee75`. The `d5d3ee75`
 delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
@@ -1952,6 +1952,120 @@ bleed (`d6d9c11`, boring_52). Our K is exact (`price_delta·A`, `ADL_ONE = 1e15`
 carries its remainder (`k_rem_num` / `f_rem_num`). Measured bleed is 0 atoms over 2,000 +-step cycles
 after a non-exact haircut (`tests/r5_post_adl_reduced_side_bleed.rs`, percolator#423).
 Spec-compliant alternative: none needed.
+
+**D16. A gain that cures a cross-asset debt settles at once; what its losers still owe is a routed
+receivable (one shared resolver on every path).** Upstream keeps `posPnl` per leg: a leg's loss burns
+only that leg's `posPnl`, then free capital, then its own `lockedMm`, and writes the rest off
+(`settleFirewallLoss` :656-677); a gain the pool cannot cover stays PENDING until the losers settle
+into `R_m` (`realizeWinnerPnl` :574, :592-608), also while the market is not Active (:583-584), and
+then pays out (`creditMarketFromLoser` :535-547 routes a loser's payment into its market). Here an
+account has one signed PnL, so a gain and a loss of different assets net in that one number
+(percolator#429; councils gainfix429 H1, gainfix429r2 H1', gainfix429r3 H-A/H-B; decisions recorded
+in the fix429 decision file, "orchestrator call under Khubair's 7 Dec 21:30 delegation"). Round 4
+(8 Dec 2026) replaces round 3's wait (a gain held unsettled in its leg: every remaining order
+dependence was a window of that wait) with the following:
+- *Routed receivable* (Lean's pending claim, moved to where the money is): when face of source
+  domain X nets against a debt or loss owed to loss domain Y of ANOTHER asset while X's loser side
+  still has a stale leg, the part real backing does not pay now is recorded as X's receivable owed
+  to Y (`kf_receivable_{long,short}`, up to 4 destinations per domain; layout append, +160 B per
+  asset slot; `kernel_kf_receivable_gate`, `kernel_kf_netting_receivable`). The account's value is
+  the honest one at once; the face is never burned and never credited to anyone but the domain the
+  account owed.
+- *One resolver*: every loser payment into X passes `route_kf_loser_payment_not_atomic` first
+  (capital reservation, support booking, the free-capital K/F payment, the R1 par-netting transfer,
+  principal paying a debt), which pays X's receivables, in entry order, straight into Y's fresh
+  backing (`kernel_kf_receivable_route`). So the netted face is resolved exactly when, and as far
+  as, its losers actually pay, whichever path settles them (refresh, any crank, liquidation, SettleB,
+  fee sync, tag 130, ADL, Recovery refresh) and in whatever lifecycle the gain's asset is in.
+  Receivables still owed when X's loser side has no stale leg left are dropped (nothing more can
+  arrive; see (b)).
+- *Gain at a debt* (site 2): valued with upstream Rust `adf5cb64`
+  (`source_domain_prospective_support_for_face`, ported verbatim); the backing it draws is booked to
+  Y (fork rule, Lean `creditMarketFromLoser`); never spent below par while routed
+  (`kernel_kf_routed_spend_allowed`: the whole netted face is routed instead).
+- *Loss against a claim on another asset* (site 1, an account touched between the two moves): the
+  upstream R1 netting already pays such a loss from free capital first whenever it prices the claim
+  below full backing (no transient dip; Lean's loss never touches another leg's `posPnl`), and nets
+  a fully backed claim first (D24). Round 4 adds only the tail: what capital cannot pay nets against
+  the claim at par (nothing spent below par while its losers are in flight) and is routed; backing
+  the burned face had behind it is routed at once (`route_kf_receivable_surplus_not_atomic`).
+  Applies when the account's whole positive PnL is an unliened claim on one source domain of
+  another asset.
+- *What still nets without a receivable (remaining departures)*: (a) a same-asset debt (the price
+  path reversing: the twin's losers net to a gain and never pay in; 9a681a69, #127; gw21; exact) and
+  an UNATTRIBUTABLE debt (two or more loss domains: no domain to route to; the netted face's
+  losers' payment stays in X and S1's payment is not split across the loss domains) - **NEEDS
+  KHUBAIR** (alternative: book pro rata to each loss domain, needs per-domain provenance); (b) once no
+  loser of X is stale, nothing more can arrive and the unsupported face nets 1:1 (a loser that could
+  not pay in full: the loss domain bears the shortfall instead of insurance; gw15 shows both orders
+  give the same state) - **NEEDS KHUBAIR** (Lean would keep the gain pending to `ResolveMarket` and
+  pay it pro rata); (c) site 1 for an account holding claims on two or more source domains, or
+  liened claim face: the ordinary netting (unchanged).
+Results of every order of every listed path are identical to the honest order
+(`tests/v22_gainwipe_verify_1208.rs`: gw12-gw29, `prop_r3`, `prop_r4` with Recovery of either asset
+at any step, a deposit, a touch between the moves, a second winner and partial payments).
+
+**D17. A partly backed gain is credited pro rata once its losers are done.** Upstream realizes
+`posPnl` 1:1 only when the pool covers ALL pending gains (`R_m >= totPnl`), else fronts it from
+insurance within `maxFrontBps` or leaves it pending. Here a claim is registered at face and paid at
+the domain's credit rate (`available / claims`, at most 1) when converted. While losers are in flight
+nothing is spent below par when a gain cures a cross-asset debt or a cross-asset loss reaches a claim
+(D16; this changes upstream's pinned site-1 spend at the stored rate,
+`tests/v16_kf_loss_domain_attribution.rs` `live_loss_beyond_free_capital...`, restated: 4M of
+half-backed face is no longer burned for 2M of support; the loss domain still receives the whole loss
+once the losers pay); once none is in flight, the support that exists is spent at the stored rate (adf5cb64). Spec-compliant alternative: refuse conversion below rate 1 (pending), with D1's insurance
+front. **NEEDS KHUBAIR** (keep).
+
+**D18. (Round 3's tag-130 wait: REMOVED in round 4.)** Tag 130 settles every leg of the account first
+(byte-identical to percolator#421, Lean `handleClearDeadLeg` + `checkAllLegsFreshLoop`), which nets a
+gain on another asset against the dead leg's loss through D16 (routed), then closes the leg. It never
+refuses to wait. In the gw12 market it charges nothing in either order (the honest result, no
+insurance), where Lean's firewall result in the losers-unpaid order is 102,500 to the trader and
+64,909 from the buffer. This still departs from Lean's firewall result for that order and from owner
+decision 4 (spec K3'', 6 Dec) as far as it applies to a dead leg beside an unpaid cross-asset gain.
+**NEEDS KHUBAIR** (orchestrator call: honest order, no insurance).
+
+**D19. (Round 3's liquidation wait: REMOVED in round 4.) Liquidation counts a routed gain like any
+in-flight claim.** Lean counts no other leg's pending `posPnl` toward a leg's liquidation equity
+(:1735 `eq = freeCap + legLock + posPnl` of that leg; portfolio IM :374-377 reads capital +
+`lockedMm`) and writes a shortfall off to the buffer (:705-711, :1733-1737), a result that depends on
+whether the gain's losers were cranked first. Here the gain has already cured the debt (D16), so the
+account's certificate counts its remaining claim as haircut-order fix B counts every in-flight claim
+(Khubair, 14 Nov 2026), there is no wait, an account insolvent even counting the gain is liquidated at
+once, and every order ends in the honest state with the honest insurance draw (gw17, gw27, prop_r4).
+**NEEDS KHUBAIR** (it departs from Lean's leg-local test and from round 3's "count exactly as Lean";
+it follows owner decision fix B and the owner's order-independence goal).
+
+**D20. A winner untouched for a whole bucket lifetime.** v2.2 counterparty backing buckets lapse
+(upstream v16 c09d4575 / #243; no Lean counterpart: `R_m` never lapses). If a gain's losers paid and the
+bucket lapses before the winner is touched at all after the moves, the backing returns to R and the
+gain then meets no backing (gw20: R 102,500, (0,Long) 200,000, vs 37,591 and 264,909 when the winner is
+touched once inside the lifetime, by any keeper crank). With round 4 a winner touched BEFORE its losers
+paid is unaffected (its losers' payment is routed on arrival; gw25). Kept as upstream's rule.
+**NEEDS KHUBAIR** (alternative: keep a bucket live while its winner side is stale, which changes
+upstream's expiry).
+
+**D21. At most four receivable destinations per source domain.** A fifth concurrent destination is
+not recorded (the netting proceeds as in (a): no receivable). It needs five loss domains of other
+assets netting unbacked face of one source domain in one stale cycle.
+
+**D22. Principal paying a plain debt (upstream rule, unchanged).** A deposit that pays a debt the
+account owes goes to the junior residual R, not to the debt's loss domain (upstream; trader TR5).
+Round 4 does not change it: the council's case (a deposit while the gain WAITED, TR2) is gone with the
+wait (gw26: exact honest result), and changing the generic rule would move upstream's provider and
+Resolved flows. **NEEDS KHUBAIR** (alternative: book principal paying a single-domain debt to that
+domain).
+
+**D24. A fully backed claim nets before capital (upstream rule).** When the claim a cross-asset
+loss reaches is already fully backed (or its losers are done), the loss nets against it first, as
+upstream does: its backing moves to the loss domain and the account keeps the same value as capital
+instead of as an equally backed claim. Only the form of that one account's equity depends on whether
+its claim was registered before the loss settled; every balance's value, every domain's backing
+against its claims, insurance and R are identical in every order (gw2, gw23, prop_r4 `same_value`).
+
+**D23. Layout.** `EngineAssetSlotV16Account` grows by 160 bytes per asset slot (the receivables,
+appended last). The wrapper needs a market migration like `migrate_market_4107` before an engine with
+this change is deployed over existing markets. **NEEDS KHUBAIR** (deploy sequencing).
 
 **Upstream changes with no counterpart here.**
 - The bad-debt buffer's orphan sweep at resolve (U8) and Ops 24/25: only with D8's alternative.

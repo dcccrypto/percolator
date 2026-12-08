@@ -219,11 +219,16 @@ fn live_cross_asset_loss_against_prior_face_backs_the_loss_domain() {
 /// Live, a loss beyond free capital. At 10% margin X (0) holds 100M of capital, is long 600 of
 /// asset 0 against Y (1) and long 400 of asset 1 against W (2). Asset 0 rises 4% and only X is
 /// refreshed: its 24M of face in domain 1 is half backed by a 12M provider there. Asset 1 then
-/// falls to 0.745 without X being liquidated: X owes 102M to domain 2. Free capital pays 100M
-/// and X's face pays the last 2M through support-and-burn (4M of half-backed face for 2M of
-/// support, the unchanged rate of that path). The 2M of counterparty backing that support
-/// consumed is owed to domain 2 like the rest of the loss: W's 102M gain is fully backed there
-/// and nothing is left in the junior residual, so domain 2's provider is not drawn on.
+/// falls to 0.745 without X being liquidated: X owes 102M to domain 2. Free capital pays 100M.
+///
+/// fix429 r4 (spec §11.1 D16/D17, percolator#429): before, X's face paid the last 2M through
+/// support-and-burn at the transient rate (4M of half-backed face for 2M of support) while Y,
+/// the face's loser, had not paid yet, so 2M of X's face was burned for nothing once Y paid
+/// (Lean never realizes below par, `realizeWinnerPnl` :585). Now nothing is spent below par
+/// while Y is in flight: the 2M nets one for one and is domain 1's routed receivable owed to
+/// domain 2; Y's payment pays it. End state: domain 2 has X's whole 102M (W fully backed, the
+/// provider there not drawn on), X keeps 22M of face, fully backed once Y paid, nothing in the
+/// junior residual. Same intent as the original pin (the loss domain receives the whole loss).
 #[test]
 fn live_loss_beyond_free_capital_books_its_consumed_support_for_the_loss_domain() {
     for loss_domain_provider in [0, 1_000 * M] {
@@ -250,12 +255,25 @@ fn live_loss_beyond_free_capital_books_its_consumed_support_for_the_loss_domain(
             w.describe()
         );
         assert_eq!(w.accts[0].capital.get(), 0, "{tag}");
-        assert_eq!(w.claim(0, 1), 20 * M, "{tag}");
-        // Domain 1 gave up 2M of the provider's 12M for the 4M of face it burned.
-        assert_eq!(w.domain(1), (20 * M, 10 * M), "{tag}");
-        // Domain 2 received X's whole 102M: 100M of capital and the 2M of support.
-        assert_eq!(w.domain(2), (0, loss_domain_provider + 102 * M), "{tag}");
+        assert_eq!(w.claim(0, 1), 22 * M, "{tag}: nothing burned below par");
+        assert_eq!(w.domain(1), (22 * M, 12 * M), "{tag}");
+        let r = w.markets[0].engine.kf_receivable_short[0];
+        assert_eq!(
+            (r.dest_plus_one.get(), r.amount.get()),
+            (3, 2 * M),
+            "{tag}: domain 1 owes domain 2 the netted 2M"
+        );
+        // Domain 2 has X's 100M of capital now; the other 2M come with Y's payment.
+        assert_eq!(w.domain(2), (0, loss_domain_provider + 100 * M), "{tag}");
         assert_eq!(w.junior_residual(), 0, "{tag}");
+        w.refresh(1);
+        let tag = format!("{tag}\nafter Y\n{}", w.describe());
+        assert_eq!(w.domain(2), (0, loss_domain_provider + 102 * M), "{tag}");
+        assert_eq!(
+            w.markets[0].engine.kf_receivable_short[0].amount.get(),
+            0,
+            "{tag}"
+        );
         w.refresh(2);
         assert_eq!(w.claim(2, 2), 102 * M, "{tag}");
         assert_eq!(
@@ -267,6 +285,11 @@ fn live_loss_beyond_free_capital_books_its_consumed_support_for_the_loss_domain(
             w.source(2).credit_rate_num,
             percolator::CREDIT_RATE_SCALE,
             "{tag}"
+        );
+        assert_eq!(
+            w.source(1).credit_rate_num,
+            percolator::CREDIT_RATE_SCALE,
+            "{tag}: X's 22M fully backed once Y paid"
         );
         assert_eq!(w.junior_residual(), 0, "{tag}");
     }

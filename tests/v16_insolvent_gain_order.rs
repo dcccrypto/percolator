@@ -16,8 +16,9 @@
 //! What the losers paid for a burned gain stays in the domain and lapses into the junior pool;
 //! with no claim left short it is retired at the terminal close.
 //!
-//! Open (rule B): the winner's own result still depends on the order (with a 50,000 bucket it is
-//! paid 852,131 when its loser is cranked first and nothing otherwise).
+//! Rule B (the winner's own result depended on the order: with a 50,000 bucket it was paid
+//! 852,131 when its loser was cranked first and nothing otherwise) is closed by fix429: the
+//! winner keeps 852,131 in every order (see `v16_live_provider_exit_after_a_burned_gain_...`).
 //!
 //! Written from the engine source and `tests/kf_world`.
 
@@ -266,9 +267,13 @@ fn v16_burned_gain_backing_stays_out_of_the_provider_exit_opposite_winners() {
     }
 }
 
-/// Live, every position settled after the winner was cranked first: the loser's payment sits in
-/// the domain under no claim. The provider exit refuses everything past provider principal,
-/// before it touches a byte, and pays the principal out.
+/// Live, every position settled after the winner was cranked first. fix429 (r4: the gain is never
+/// burned; what its losers had not paid yet is routed to the loss domain it cured and their
+/// payment pays it), so the loser's payment is no longer stranded in the domain under no claim:
+/// it backs the winner's 852,131 claim (1 atom short: the claim is the floor of the face, the
+/// payment the loser's rounded loss). The provider exit still refuses everything
+/// past what no claim needs, before it touches a byte; with a provider, its principal less the
+/// one atom of rounding the claim needs is what it can take out.
 #[test]
 fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
     for (backing, principal) in [(Backing::None, 0u128), (Backing::Live(50_000), 50_000)] {
@@ -279,26 +284,69 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
         let d = World::loss_domain(0, false);
         let (claims, held) = w.domain(d);
         assert_eq!(
-            claims, 0,
-            "{backing:?}: the burned gain left no claim on the domain"
+            claims, 852_131,
+            "{backing:?}: the winner keeps its claim on the domain"
         );
-        assert!(
-            held > principal + 800_000,
-            "{backing:?}: the loser's payment sits in the domain: {held}"
+        assert_eq!(w.engine_equity(1), 852_131, "{backing:?}: winner");
+        assert_eq!(
+            held,
+            claims - 1 + principal,
+            "{backing:?}: the loser's payment backs the claim, nothing sits unowned"
         );
         let before = (w.header, w.markets.clone());
-        for amount in [held, principal + 1] {
+        for amount in [held, principal + 1, principal] {
+            if amount == 0 {
+                continue;
+            }
             assert_eq!(
                 w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, amount)),
                 Err(V16Error::LockActive),
-                "{backing:?}: {amount} is past provider principal"
+                "{backing:?}: {amount} is past what no claim needs"
             );
             assert!(w.header == before.0 && w.markets == before.1);
         }
         if principal != 0 {
-            w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, principal))
-                .expect("a provider takes out what it put in");
-            assert_eq!(w.domain(d), (0, held - principal));
+            w.op(|m, _| m.withdraw_fresh_counterparty_backing_not_atomic(d, principal - 1))
+                .expect("a provider takes out what no claim needs");
+            assert_eq!(w.domain(d), (852_131, held - (principal - 1)));
+        }
+    }
+}
+
+/// fix429 liveness: two insolvent accounts whose gains are each other's debts (`mutual`). Nothing
+/// waits since r4 (round 3 held a gain while its losers were stale; this pinned that the hold
+/// never deadlocked), so every plain refresh settles every leg. Every order of plain refreshes ends with both accounts' legs K/F-current.
+#[test]
+fn v16_fix429_mutual_insolvency_does_not_deadlock_plain_refreshes() {
+    for backing in [Backing::None, Backing::Live(300_000)] {
+        for order in [[0usize, 1, 0, 1], [1, 0, 1, 0]] {
+            let mut w = mutual(backing);
+            for i in order {
+                w.refresh(i);
+            }
+            for (i, acct) in w.accts.iter().enumerate() {
+                for leg in acct.legs.iter().map(|l| l.try_to_runtime().unwrap()) {
+                    if !leg.active {
+                        continue;
+                    }
+                    let a = w.markets[leg.asset_index as usize]
+                        .engine
+                        .asset
+                        .try_to_runtime()
+                        .unwrap();
+                    let k = if leg.side == percolator::SideV16::Long {
+                        a.k_long
+                    } else {
+                        a.k_short
+                    };
+                    assert_eq!(
+                        leg.k_snap, k,
+                        "{backing:?} {order:?}: account {i} asset {} still pending",
+                        leg.asset_index
+                    );
+                }
+            }
+            w.validate().unwrap();
         }
     }
 }

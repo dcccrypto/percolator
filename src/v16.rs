@@ -2610,14 +2610,30 @@ impl V16Core {
     /// much of a new gain's face is kept and what the account's PnL becomes, once
     /// the support the gain could draw has been applied to the old loss
     /// (`support_consumed <= old_loss`, `remaining_loss = old_loss -
-    /// support_consumed`). The face burned is `burn_candidate`, or, when
-    /// `burn_all` (a Live gain without a source domain) or any loss still
-    /// remains, only the part of the new face above `old_loss` (fork rule: the
-    /// part that nets against the loss is the counterparty's loss realized
-    /// against a debt already owed and needs no source backing; upstream burns
-    /// the whole face here). A burn above the new face is an error. The PnL
-    /// becomes the kept face less the remaining loss. Pure scalar;
-    /// `apply_signed_kf_delta_to_pnl` calls exactly this for the arithmetic.
+    /// support_consumed`). The PnL becomes the kept face less the remaining loss.
+    /// Pure scalar; `apply_signed_kf_delta_to_pnl` calls exactly this for the
+    /// arithmetic. A burn above the new face is an error.
+    ///
+    /// * Source-attributed gain (`!burn_all`): only the support-matched face
+    ///   (`burn_candidate`, the face the consumed support stands for) is burned.
+    ///   The unsupported face is KEPT: it nets 1:1 against the remaining loss
+    ///   (fork rule 9a681a69: the counterparty's loss realized against a debt
+    ///   already owed; spec §11.1 D16) and any face above that loss stays the
+    ///   account's claim on its source domain, pending until the domain's losers
+    ///   pay in (Lean 08abab6 `realizeWinnerPnl`, Program.lean:604-608: "leave
+    ///   posPnl pending until losers settle into R_m"; nothing is burned).
+    /// * `burn_all` (a Live gain without a source domain, which cannot be held as
+    ///   a sourceless claim in Live): the support-matched face plus the part of the
+    ///   rest above `remaining_loss` is burned (unchanged).
+    ///
+    /// History. Upstream burns the whole face while any loss remains (and, since
+    /// adf5cb64, values the support with `source_domain_prospective_support_for_face`).
+    /// 9a681a69 (fork) burned only `face - old_loss`; with real support (0 < support <
+    /// old_loss) that kept the support-matched face as well as spending its support
+    /// (a double count, reachable on the base: gw6 failed there, L credited 99,999
+    /// against a cap of 837). A1-38 (#429 r1) removed the double count but burned the
+    /// unsupported face above the remaining loss (the refresh-order gain wipe, council
+    /// gainfix429 H1); fix429 keeps it.
     #[inline(always)]
     pub(crate) fn kernel_gain_against_loss_after_support(
         new_face_support: u128,
@@ -2626,9 +2642,16 @@ impl V16Core {
         old_loss: u128,
         remaining_loss: u128,
     ) -> V16Result<(u128, i128)> {
+        if remaining_loss > old_loss {
+            return Err(V16Error::ArithmeticOverflow);
+        }
         let mut junior_face_burned = burn_candidate;
-        if burn_all || remaining_loss != 0 {
-            junior_face_burned = new_face_support.saturating_sub(old_loss);
+        if burn_all {
+            let support_matched_face = burn_candidate.min(new_face_support);
+            let unsupported_face = new_face_support - support_matched_face;
+            junior_face_burned = support_matched_face
+                .checked_add(unsupported_face.saturating_sub(remaining_loss))
+                .ok_or(V16Error::ArithmeticOverflow)?;
         }
         if junior_face_burned > new_face_support {
             return Err(V16Error::ArithmeticOverflow);
@@ -2644,6 +2667,98 @@ impl V16Core {
             .checked_sub(remaining_i128)
             .ok_or(V16Error::ArithmeticOverflow)?;
         Ok((junior_face_burned, new_pnl))
+    }
+
+    /// PRODUCTION KERNEL (fix429 r4, the routed-receivable gate). Whether face of a source domain
+    /// on `source_asset` that nets against a loss owed to a loss domain on `dest_asset` (`None`:
+    /// no single loss domain) is ROUTED: recorded as a receivable of that source domain, so that
+    /// its losers' later payment goes to the loss domain instead of to nobody. Lean 08abab6 keeps
+    /// such a gain PENDING as the leg's `posPnl` until the losers pay into `R_m`
+    /// (`realizeWinnerPnl`, Program.lean:577-608, also while the market is not Active, :583-584)
+    /// and never lets another leg's loss touch it (`settleFirewallLoss`, :656-659). This engine
+    /// nets one account-wide PnL, so the not-yet-backed face cures the debt at once (the account's
+    /// value is the honest one); the receivable is what keeps the result independent of the
+    /// order: the losers' payment reaches the loss domain exactly as it would have through the
+    /// winner had they paid first (`creditMarketFromLoser`, :535-547, :676).
+    /// * Live only, before any payout snapshot (Resolved settles through the receipt ledger);
+    /// * a single loss domain of ANOTHER asset: a same-asset loss is the price path reversing
+    ///   (the twin's losers net to a gain and never pay in, 9a681a69 / issue #127), and an
+    ///   unattributable loss names no domain (spec §11.1 D16(a));
+    /// * the source domain's loser side still has a stale leg (`losers_stale != 0`): a payment
+    ///   can still arrive. With none left nothing will ever pay the receivable (D16(b)).
+    ///
+    /// Pure scalar; Kani target. `kf_receivable_dest` reads exactly these inputs.
+    #[inline(always)]
+    pub(crate) fn kernel_kf_receivable_gate(
+        live: bool,
+        snapshot_captured: bool,
+        source_asset: usize,
+        dest_asset: Option<usize>,
+        losers_stale: u64,
+    ) -> bool {
+        live && !snapshot_captured
+            && losers_stale != 0
+            && match dest_asset {
+                Some(a) => a != source_asset,
+                None => false,
+            }
+    }
+
+    /// PRODUCTION KERNEL (fix429 r4): whether a ROUTED netting may spend the source domain's
+    /// backing now. Never below par while the domain carries claims (`rate_num < par`): its
+    /// losers have not all paid in, and spending at that transient rate burns face worth more
+    /// once they have (Lean realizes only when `R_m >= P^+_m`, :585; council gainfix429 lp_p1/p3,
+    /// gw10). The whole netted face is then routed instead, at par. An unrouted netting keeps the
+    /// stored-rate spend (spec §11.1 D17). Pure scalar; Kani target.
+    #[inline(always)]
+    pub(crate) fn kernel_kf_routed_spend_allowed(
+        routed: bool,
+        rate_num: u128,
+        claims_num: u128,
+    ) -> bool {
+        !routed || claims_num == 0 || rate_num >= CREDIT_RATE_SCALE
+    }
+
+    /// PRODUCTION KERNEL (fix429 r4): the receivable a routed netting records: the face kept
+    /// without backing (`retained_face`) that nets one for one against what is left of the loss
+    /// (`remaining_loss`). Zero when the netting is not routed. Pure scalar; Kani target.
+    #[inline(always)]
+    pub(crate) fn kernel_kf_netting_receivable(
+        routed: bool,
+        retained_face: u128,
+        remaining_loss: u128,
+    ) -> u128 {
+        if routed {
+            retained_face.min(remaining_loss)
+        } else {
+            0
+        }
+    }
+
+    /// PRODUCTION KERNEL (fix429 r4, THE shared payment router): splits `amount` atoms that a
+    /// source domain's loser pays in over the domain's receivables, in entry order. `owed[i]` is
+    /// what entry `i` is still owed (0: empty), `open[i]` whether its loss domain can take a
+    /// booking now (a closed destination keeps its claim and is paid by a later payment). Returns
+    /// what each entry is paid and what is left for the source domain itself. Conserves
+    /// `amount` exactly and pays no entry above what it is owed. Pure scalar; Kani target.
+    #[inline(always)]
+    pub(crate) fn kernel_kf_receivable_route(
+        amount: u128,
+        owed: [u128; KF_RECEIVABLE_SLOTS],
+        open: [bool; KF_RECEIVABLE_SLOTS],
+    ) -> ([u128; KF_RECEIVABLE_SLOTS], u128) {
+        let mut left = amount;
+        let mut paid = [0u128; KF_RECEIVABLE_SLOTS];
+        let mut i = 0usize;
+        while i < KF_RECEIVABLE_SLOTS {
+            if open[i] {
+                let d = left.min(owed[i]);
+                paid[i] = d;
+                left -= d;
+            }
+            i += 1;
+        }
+        (paid, left)
     }
 
     /// PRODUCTION KERNEL (K/F settlement, a newly realized loss backed by
@@ -5575,16 +5690,6 @@ impl V16Core {
         ))
     }
 
-    fn source_credit_state_realizable_support_for_face(
-        state: SourceCreditStateV16,
-        face_claim: u128,
-    ) -> V16Result<u128> {
-        Self::source_credit_state_realizable_support_for_claim_num(
-            state,
-            Self::bound_num_from_amount(face_claim)?,
-        )
-    }
-
     fn target_effective_lag_loss_penalty(
         abs_pos_q: u128,
         side: SideV16,
@@ -6036,6 +6141,68 @@ pub fn kani_kernel_settle_principal(
     V16Core::kernel_settle_principal(capital, c_tot, pnl)
 }
 
+/// fix429: the K/F gain-against-loss kernel (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_gain_against_loss_after_support(
+    new_face_support: u128,
+    burn_candidate: u128,
+    burn_all: bool,
+    old_loss: u128,
+    remaining_loss: u128,
+) -> V16Result<(u128, i128)> {
+    V16Core::kernel_gain_against_loss_after_support(
+        new_face_support,
+        burn_candidate,
+        burn_all,
+        old_loss,
+        remaining_loss,
+    )
+}
+
+/// fix429 r4: the routed-receivable gate (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_kf_receivable_gate(
+    live: bool,
+    snapshot_captured: bool,
+    source_asset: usize,
+    dest_asset: Option<usize>,
+    losers_stale: u64,
+) -> bool {
+    V16Core::kernel_kf_receivable_gate(
+        live,
+        snapshot_captured,
+        source_asset,
+        dest_asset,
+        losers_stale,
+    )
+}
+
+/// fix429 r4: the routed spend rule (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_kf_routed_spend_allowed(routed: bool, rate_num: u128, claims_num: u128) -> bool {
+    V16Core::kernel_kf_routed_spend_allowed(routed, rate_num, claims_num)
+}
+
+/// fix429 r4: the receivable a routed netting records (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_kf_netting_receivable(
+    routed: bool,
+    retained_face: u128,
+    remaining_loss: u128,
+) -> u128 {
+    V16Core::kernel_kf_netting_receivable(routed, retained_face, remaining_loss)
+}
+
+/// fix429 r4: the shared payment router's split (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_kf_receivable_route(
+    amount: u128,
+    owed: [u128; KF_RECEIVABLE_SLOTS],
+    open: [bool; KF_RECEIVABLE_SLOTS],
+) -> ([u128; KF_RECEIVABLE_SLOTS], u128) {
+    V16Core::kernel_kf_receivable_route(amount, owed, open)
+}
+
 #[cfg(kani)]
 pub fn kani_kernel_initial_margin_gate(cert: HealthCertV16) -> V16Result<()> {
     V16Core::kernel_initial_margin_gate(cert)
@@ -6261,7 +6428,12 @@ pub fn kani_source_credit_state_realizable_support_for_face(
     state: SourceCreditStateV16,
     face_claim: u128,
 ) -> V16Result<u128> {
-    V16Core::source_credit_state_realizable_support_for_face(state, face_claim)
+    // The production `_for_face` wrapper was removed with the prospective-support
+    // rework (issue #172, upstream adf5cb64); the proofs still exercise this composition directly.
+    V16Core::source_credit_state_realizable_support_for_claim_num(
+        state,
+        V16Core::bound_num_from_amount(face_claim)?,
+    )
 }
 
 /// Haircut-order fix B: the liquidation-only in-flight support kernel.
@@ -10598,6 +10770,21 @@ impl AssetStateV16Account {
     }
 }
 
+/// fix429 r4: routed receivables per source domain (`EngineAssetSlotV16Account::kf_receivable_long`).
+pub const KF_RECEIVABLE_SLOTS: usize = 4;
+
+/// fix429 r4: one routed receivable of a source domain `X`: the next `amount` atoms that `X`'s
+/// losers pay in belong to the loss domain `dest_plus_one - 1` (another asset's domain), because
+/// a winner on `X` used that much of its not-yet-backed face to pay a debt it owed there (see
+/// `MarketGroupV16ViewMut::route_kf_loser_payment_not_atomic`). `dest_plus_one == 0` is an empty
+/// entry, and an empty entry has `amount == 0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Zeroable, bytemuck::Pod)]
+pub struct KfReceivableV16Account {
+    pub dest_plus_one: V16PodU32,
+    pub amount: V16PodU128,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Zeroable, bytemuck::Pod)]
 pub struct EngineAssetSlotV16Account {
@@ -10668,6 +10855,15 @@ pub struct EngineAssetSlotV16Account {
     /// draws) do not move it.
     pub provider_protection_floor_long_num: V16PodU128,
     pub provider_protection_floor_short_num: V16PodU128,
+    /// fix429 r4 (appended LAST, +160 B per slot): routed receivables of the long-loser domain
+    /// (`2*asset`) and the short-loser domain (`2*asset + 1`), see `KfReceivableV16Account`.
+    /// Written only by `record_kf_receivable_not_atomic` (a winner nets not-yet-backed face of
+    /// this domain against a debt owed to another asset's domain), by the shared payment router
+    /// `route_kf_loser_payment_not_atomic` (every loser payment into this domain pays the
+    /// receivables first), and cleared once the domain's loser side has no stale leg left (no
+    /// payment can still arrive) and by the asset reset.
+    pub kf_receivable_long: [KfReceivableV16Account; KF_RECEIVABLE_SLOTS],
+    pub kf_receivable_short: [KfReceivableV16Account; KF_RECEIVABLE_SLOTS],
 }
 
 /// fix/v21-funding-scale: per-side K/F drift generation, the state behind the O(1) bound on
@@ -10867,7 +11063,9 @@ impl EngineAssetSlotV16Account {
             && self.provider_principal_long.get() == 0
             && self.provider_principal_short.get() == 0
             && self.provider_protection_floor_long_num.get() == 0
-            && self.provider_protection_floor_short_num.get() == 0)
+            && self.provider_protection_floor_short_num.get() == 0
+            && self.kf_receivable_long == [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS]
+            && self.kf_receivable_short == [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS])
     }
 
     /// `(protection, floor)` of one of the asset's two source domains, BOUND_SCALE-scaled:
@@ -10942,6 +11140,8 @@ impl EngineAssetSlotV16Account {
             provider_principal_short: V16PodU128::new(0),
             provider_protection_floor_long_num: V16PodU128::new(0),
             provider_protection_floor_short_num: V16PodU128::new(0),
+            kf_receivable_long: [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS],
+            kf_receivable_short: [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS],
         }
     }
 
@@ -11614,6 +11814,8 @@ impl MarketGroupV16HeaderAccount {
             provider_principal_short: V16PodU128::new(0),
             provider_protection_floor_long_num: V16PodU128::new(0),
             provider_protection_floor_short_num: V16PodU128::new(0),
+            kf_receivable_long: [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS],
+            kf_receivable_short: [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS],
         };
         self.next_market_id = V16PodU64::new(next_market_id);
         self.current_slot = V16PodU64::new(now_slot);
@@ -15322,7 +15524,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.burn_account_source_claim_bound_num(account, fallback_burn_num, None)
     }
 
-    fn source_domain_realizable_support_for_face(
+    /// Support a gain that is about to become a claim in `domain` could realize: the incoming
+    /// face at the domain's current credit rate, capped by available backing. Unlike
+    /// `source_domain_realizable_support_for_face`, this does not require the domain to already
+    /// carry registered claims. A gain arriving at an account with an outstanding loss is such
+    /// a prospective claim; treating it as unsupported whenever the domain had no other claims
+    /// burned backed gains in full and ratcheted the loss (issue #172, site 2).
+    ///
+    /// fix429: ported verbatim from upstream adf5cb64 (aeyakovenko/percolator, issue #172); it
+    /// replaces this fork's own A1-38 helper (`source_credit_state_new_gain_support_for_claim_num`).
+    fn source_domain_prospective_support_for_face(
         &self,
         domain: usize,
         face_claim: u128,
@@ -15331,10 +15542,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(0);
         }
         self.validate_source_domain_ledger_current(domain)?;
-        V16Core::source_credit_state_realizable_support_for_face(
-            self.source_credit_for_domain(domain)?,
-            face_claim,
-        )
+        let state = self.source_credit_for_domain(domain)?;
+        // Only fresh, unexpired counterparty backing may cure a loss here. Consuming it records
+        // the matching provider receivable; insurance-backed credit is not drawn by this path.
+        let bucket = self.backing_bucket_for_domain(domain)?;
+        if bucket.status != BackingBucketStatusV16::Fresh
+            || bucket.expiry_slot <= self.header.current_slot.get()
+        {
+            return Ok(0);
+        }
+        let fresh_num = bucket.fresh_unliened_backing_num.min(
+            V16Core::available_backing_num_for_source_credit_state(state)?,
+        );
+        // Credit on the incoming face at the domain's rate, bounded by the fresh backing it
+        // consumes one atom per atom of credit.
+        let face_limited = V16Core::mul_div_floor_u128_or_wide(
+            V16Core::bound_num_from_amount(face_claim)?,
+            state.credit_rate_num,
+            CREDIT_RATE_SCALE,
+        )? / BOUND_SCALE;
+        Ok(face_limited.min(fresh_num / BOUND_SCALE))
     }
 
     fn account_source_realizable_support(
@@ -17866,11 +18093,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 } else {
                     batch.expiry_slot
                 };
-                self.add_fresh_counterparty_backing_unchecked(
-                    loss_domain,
-                    batch.transfer_num,
-                    expiry_slot,
-                )?;
+                // fix429 r4: a loser's payment pays the domain's routed receivables first
+                // (whole atoms; a fractional remainder stays with the loss domain).
+                let whole = batch.transfer_num / BOUND_SCALE;
+                let left = self.route_kf_loser_payment_not_atomic(loss_domain, whole)?;
+                let transfer_left = batch
+                    .transfer_num
+                    .checked_sub(V16Core::bound_num_from_amount(whole - left)?)
+                    .ok_or(V16Error::CounterUnderflow)?;
+                if transfer_left != 0 {
+                    self.add_fresh_counterparty_backing_unchecked(
+                        loss_domain,
+                        transfer_left,
+                        expiry_slot,
+                    )?;
+                }
             }
             let netted_i128 =
                 i128::try_from(batch.netted).map_err(|_| V16Error::ArithmeticOverflow)?;
@@ -18233,8 +18470,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // (`reserve_new_capital_backed_loss_for_source_domain_not_atomic`).
             self.book_realized_loss_backing_for_domain_not_atomic(loss_domain, paid)?;
         } else {
-            let expiry_slot = self.fresh_counterparty_backing_expiry_slot(loss_domain)?;
-            self.add_fresh_counterparty_backing_unchecked(loss_domain, paid_num, expiry_slot)?;
+            // fix429 r4: a loser's payment pays the domain's routed receivables first.
+            let left = self.route_kf_loser_payment_not_atomic(loss_domain, paid)?;
+            if left != 0 {
+                let expiry_slot = self.fresh_counterparty_backing_expiry_slot(loss_domain)?;
+                self.add_fresh_counterparty_backing_unchecked(
+                    loss_domain,
+                    if left == paid {
+                        paid_num
+                    } else {
+                        V16Core::bound_num_from_amount(left)?
+                    },
+                    expiry_slot,
+                )?;
+            }
         }
         Self::record_account_residual_crystallized_loss(account, paid)?;
         account.header.health_cert.valid = 0;
@@ -18257,6 +18506,28 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             None,
             realized_by,
             kf_loss_domain,
+            true,
+        )
+    }
+
+    /// fix429 r4: `apply_haircut_bounded_close_loss_to_pnl` for a K/F loss whose netting is routed
+    /// (`kf_cross_asset_claim_domain`): with `allow_source_support == false` the account's claim
+    /// backing is not spent (`kernel_kf_routed_spend_allowed`) and the claim face nets one for one.
+    fn apply_haircut_bounded_close_loss_to_pnl_routed(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        loss_abs: u128,
+        realized_by: Option<usize>,
+        kf_loss_domain: Option<usize>,
+        allow_source_support: bool,
+    ) -> V16Result<SupportLossApplicationV16> {
+        self.apply_haircut_bounded_close_loss_to_pnl_in_loss_domain(
+            account,
+            loss_abs,
+            None,
+            realized_by,
+            kf_loss_domain,
+            allow_source_support,
         )
     }
 
@@ -18306,9 +18577,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(core::cmp::min(v.max(0) as u128, claims))
     }
 
-    /// S9: `kf_pending_credit <= claims` after a claim burn.
+    /// S9: `kf_pending_credit <= claims` after a claim burn (fix429 r4: the claims plus the
+    /// routed receivables the domain's losers still owe, which count like credited claims).
     fn clamp_kf_pending_credit_to_claims(&mut self, domain: usize) -> V16Result<()> {
-        let claims = self.source_credit_for_domain_shape(domain)?.positive_claim_bound_num;
+        let claims = self
+            .source_credit_for_domain_shape(domain)?
+            .positive_claim_bound_num
+            .checked_add(V16Core::bound_num_from_amount(
+                self.kf_receivable_total(domain)?,
+            )?)
+            .ok_or(V16Error::ArithmeticOverflow)?;
         let claims_i = i128::try_from(claims).unwrap_or(i128::MAX);
         let (asset_index, side) = self.domain_asset_side(domain)?;
         let slot = self.markets[asset_index].engine_slot_mut();
@@ -18347,6 +18625,297 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
+    /// fix429 r4: the routed receivables of `domain` (`EngineAssetSlotV16Account::kf_receivable_long`).
+    fn kf_receivables_for_domain(
+        &self,
+        domain: usize,
+    ) -> V16Result<[KfReceivableV16Account; KF_RECEIVABLE_SLOTS]> {
+        let (asset_index, side) = self.domain_asset_side(domain)?;
+        let slot = self.markets[asset_index].engine_slot();
+        Ok(match side {
+            SideV16::Long => slot.kf_receivable_long,
+            SideV16::Short => slot.kf_receivable_short,
+        })
+    }
+
+    fn set_kf_receivables_for_domain(
+        &mut self,
+        domain: usize,
+        entries: [KfReceivableV16Account; KF_RECEIVABLE_SLOTS],
+    ) -> V16Result<()> {
+        let (asset_index, side) = self.domain_asset_side(domain)?;
+        let slot = self.markets[asset_index].engine_slot_mut();
+        match side {
+            SideV16::Long => slot.kf_receivable_long = entries,
+            SideV16::Short => slot.kf_receivable_short = entries,
+        }
+        Ok(())
+    }
+
+    /// fix429 r4: atoms `domain` still owes through its routed receivables.
+    fn kf_receivable_total(&self, domain: usize) -> V16Result<u128> {
+        let entries = self.kf_receivables_for_domain(domain)?;
+        let mut total = 0u128;
+        for e in entries.iter() {
+            total = total
+                .checked_add(e.amount.get())
+                .ok_or(V16Error::ArithmeticOverflow)?;
+        }
+        Ok(total)
+    }
+
+    /// fix429 r4: the loss domain a netting of `source_domain` face against a loss owed to
+    /// `loss_domain` is routed to (`kernel_kf_receivable_gate` on exactly the stored inputs), or
+    /// `None`. Read-only.
+    fn kf_receivable_dest(
+        &self,
+        source_domain: usize,
+        loss_domain: Option<usize>,
+    ) -> V16Result<Option<usize>> {
+        let (source_asset, loser_side) = self.domain_asset_side(source_domain)?;
+        let dest_asset = match loss_domain {
+            Some(d) => Some(self.domain_asset_side(d)?.0),
+            None => None,
+        };
+        let asset = self.asset_state(source_asset)?;
+        let losers_stale = match loser_side {
+            SideV16::Long => asset.stale_account_count_long,
+            SideV16::Short => asset.stale_account_count_short,
+        };
+        let routed = V16Core::kernel_kf_receivable_gate(
+            decode_market_mode(self.header.mode)? == MarketModeV16::Live,
+            decode_bool(self.header.payout_snapshot_captured)?,
+            source_asset,
+            dest_asset,
+            losers_stale,
+        );
+        Ok(if routed { loss_domain } else { None })
+    }
+
+    /// fix429 r4: records that the next `amount` atoms `source_domain`'s losers pay in belong to
+    /// `dest` (merged into `dest`'s entry, else the first empty one). Returns what was recorded:
+    /// `amount`, or 0 when every entry already names another destination (spec §11.1 D21). The
+    /// routed face is a claim the source domain's losers still owe, so with `newly_credited` (a
+    /// gain that was never a registered claim) it counts in the domain's `kf_pending_credit` like
+    /// a credited claim (their payment lowers it again); face that was already a registered claim
+    /// (site 1) was counted when it registered.
+    fn record_kf_receivable_not_atomic(
+        &mut self,
+        source_domain: usize,
+        dest: usize,
+        amount: u128,
+        newly_credited: bool,
+    ) -> V16Result<u128> {
+        if amount == 0 {
+            return Ok(0);
+        }
+        self.domain_asset_side(dest)?;
+        let tag = u32::try_from(dest.checked_add(1).ok_or(V16Error::ArithmeticOverflow)?)
+            .map_err(|_| V16Error::ArithmeticOverflow)?;
+        let mut entries = self.kf_receivables_for_domain(source_domain)?;
+        let mut target = None;
+        for (i, e) in entries.iter().enumerate() {
+            if e.dest_plus_one.get() == tag {
+                target = Some(i);
+                break;
+            }
+        }
+        if target.is_none() {
+            target = entries.iter().position(|e| e.dest_plus_one.get() == 0);
+        }
+        let Some(i) = target else {
+            return Ok(0);
+        };
+        entries[i].dest_plus_one = V16PodU32::new(tag);
+        entries[i].amount = V16PodU128::new(
+            entries[i]
+                .amount
+                .get()
+                .checked_add(amount)
+                .ok_or(V16Error::ArithmeticOverflow)?,
+        );
+        self.set_kf_receivables_for_domain(source_domain, entries)?;
+        if newly_credited {
+            let amount_num = i128::try_from(V16Core::bound_num_from_amount(amount)?)
+                .map_err(|_| V16Error::ArithmeticOverflow)?;
+            self.add_kf_pending_credit(source_domain, amount_num)?;
+        }
+        Ok(amount)
+    }
+
+    /// fix429 r4: THE shared resolver of a routed (pending) gain. Every payment a loser makes
+    /// into its loss domain `domain` passes here first: `book_realized_loss_backing_for_domain_not_atomic`
+    /// (capital reservations, support a gain or a claim pays toward a debt, principal paid on a
+    /// debt), the free-capital payment of a K/F loss and the R1 par-netting transfer. The
+    /// receivables are paid first, in entry order, straight into their loss domains' fresh
+    /// backing (no further routing); a destination that cannot take a booking now keeps its claim
+    /// for a later payment. Returns the atoms left for `domain` itself. Live only, before any
+    /// payout snapshot (otherwise nothing is routed). This is the only place a receivable is paid,
+    /// so a routed gain is resolved exactly when, and as far as, its losers actually pay.
+    fn route_kf_loser_payment_not_atomic(
+        &mut self,
+        domain: usize,
+        amount: u128,
+    ) -> V16Result<u128> {
+        if amount == 0
+            || decode_market_mode(self.header.mode)? != MarketModeV16::Live
+            || decode_bool(self.header.payout_snapshot_captured)?
+        {
+            return Ok(amount);
+        }
+        let mut entries = self.kf_receivables_for_domain(domain)?;
+        if entries.iter().all(|e| e.dest_plus_one.get() == 0) {
+            return Ok(amount);
+        }
+        let mut owed = [0u128; KF_RECEIVABLE_SLOTS];
+        let mut open = [false; KF_RECEIVABLE_SLOTS];
+        for (i, e) in entries.iter().enumerate() {
+            let tag = e.dest_plus_one.get() as usize;
+            if tag != 0 {
+                owed[i] = e.amount.get();
+                open[i] = self.loss_domain_accepts_realized_backing(tag - 1)?;
+            }
+        }
+        let (paid, left) = V16Core::kernel_kf_receivable_route(amount, owed, open);
+        for (i, e) in entries.iter_mut().enumerate() {
+            if paid[i] == 0 {
+                continue;
+            }
+            let dest = e.dest_plus_one.get() as usize - 1;
+            let expiry_slot = self.fresh_counterparty_backing_expiry_slot(dest)?;
+            self.add_fresh_counterparty_backing_unchecked(
+                dest,
+                V16Core::bound_num_from_amount(paid[i])?,
+                expiry_slot,
+            )?;
+            let rest = e
+                .amount
+                .get()
+                .checked_sub(paid[i])
+                .ok_or(V16Error::CounterUnderflow)?;
+            *e = if rest == 0 {
+                KfReceivableV16Account::default()
+            } else {
+                KfReceivableV16Account {
+                    dest_plus_one: e.dest_plus_one,
+                    amount: V16PodU128::new(rest),
+                }
+            };
+        }
+        self.set_kf_receivables_for_domain(domain, entries)?;
+        Ok(left)
+    }
+
+    /// fix429 r4: pays `domain`'s routed receivables from backing in `domain` that no registered
+    /// claim can call on (fresh unliened loser cash above the domain's claims, exactly the S10
+    /// "excess" rule, `rebalance_unclaimed_backing_across_asset_domains_not_atomic`). Such backing
+    /// exists right after a routed netting burned registered face whose losers had partly paid
+    /// in: what stood behind that face belongs to the receivable, not to the claims left. Moves
+    /// whole atoms only, in entry order, each to a destination that can take a booking now.
+    fn route_kf_receivable_surplus_not_atomic(&mut self, domain: usize) -> V16Result<()> {
+        if decode_market_mode(self.header.mode)? != MarketModeV16::Live
+            || decode_bool(self.header.payout_snapshot_captured)?
+            || self.kf_receivable_total(domain)? == 0
+        {
+            return Ok(());
+        }
+        let now = self.header.current_slot.get();
+        let b_src = self.backing_bucket_for_domain(domain)?;
+        if b_src.status != BackingBucketStatusV16::Fresh || b_src.expiry_slot <= now {
+            return Ok(());
+        }
+        let s_src = self.source_credit_for_domain(domain)?;
+        let loser_cash = b_src
+            .fresh_unliened_backing_num
+            .saturating_sub(Self::provider_fresh_num(
+                self.provider_principal_for_domain(domain)?,
+                b_src,
+            ));
+        let excess_atoms = core::cmp::min(
+            loser_cash,
+            V16Core::available_backing_num_for_source_credit_state(s_src)?
+                .saturating_sub(s_src.positive_claim_bound_num),
+        ) / BOUND_SCALE;
+        if excess_atoms == 0 {
+            return Ok(());
+        }
+        let mut entries = self.kf_receivables_for_domain(domain)?;
+        let mut owed = [0u128; KF_RECEIVABLE_SLOTS];
+        let mut open = [false; KF_RECEIVABLE_SLOTS];
+        for (i, e) in entries.iter().enumerate() {
+            let tag = e.dest_plus_one.get() as usize;
+            if tag != 0 {
+                owed[i] = e.amount.get();
+                open[i] = self.loss_domain_accepts_realized_backing(tag - 1)?
+                    && self.backing_bucket_for_domain(tag - 1)?.status
+                        != BackingBucketStatusV16::Impaired;
+            }
+        }
+        let (paid, _) = V16Core::kernel_kf_receivable_route(excess_atoms, owed, open);
+        for (i, e) in entries.iter_mut().enumerate() {
+            if paid[i] == 0 {
+                continue;
+            }
+            let dest = e.dest_plus_one.get() as usize - 1;
+            let moved = V16Core::bound_num_from_amount(paid[i])?;
+            let expiry = self.fresh_counterparty_backing_expiry_slot(dest)?;
+            let (b_src, s_src) = V16Core::prepare_counterparty_backing_withdraw_delta(
+                self.backing_bucket_for_domain(domain)?,
+                self.source_credit_for_domain(domain)?,
+                now,
+                moved,
+            )?;
+            let (b_dst, s_dst) = V16Core::prepare_counterparty_backing_add_delta(
+                self.backing_bucket_for_domain(dest)?,
+                self.source_credit_for_domain(dest)?,
+                moved,
+                now,
+                expiry,
+            )?;
+            self.set_backing_bucket_for_domain(domain, b_src)?;
+            self.set_source_credit_for_domain(domain, s_src)?;
+            self.set_backing_bucket_for_domain(dest, b_dst)?;
+            self.set_source_credit_for_domain(dest, s_dst)?;
+            self.recompute_source_credit_domain_after_mutation(domain)?;
+            self.recompute_source_credit_domain_after_mutation(dest)?;
+            self.reservation_encumbrance_proof_for_domain(domain)?
+                .validate()?;
+            self.reservation_encumbrance_proof_for_domain(dest)?
+                .validate()?;
+            let rest = e
+                .amount
+                .get()
+                .checked_sub(paid[i])
+                .ok_or(V16Error::CounterUnderflow)?;
+            *e = if rest == 0 {
+                KfReceivableV16Account::default()
+            } else {
+                KfReceivableV16Account {
+                    dest_plus_one: e.dest_plus_one,
+                    amount: V16PodU128::new(rest),
+                }
+            };
+        }
+        // `kf_pending_credit` is unchanged: the losers that paid this surplus were already counted
+        // as realized, and what they still owe is exactly what is still pending.
+        self.set_kf_receivables_for_domain(domain, entries)
+    }
+
+    /// fix429 r4: a domain whose loser side has no stale leg left can receive no further loser
+    /// payment, so what its receivables are still owed never arrives (a loser that could not pay
+    /// in full; spec §11.1 D16(b)). They are dropped (and with them the pending credit they
+    /// carried), so a later price cycle's losers never pay an old debt.
+    fn clear_kf_receivables_for_domain(&mut self, domain: usize) -> V16Result<()> {
+        if self.kf_receivable_total(domain)? == 0 {
+            return Ok(());
+        }
+        self.set_kf_receivables_for_domain(
+            domain,
+            [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS],
+        )?;
+        self.clamp_kf_pending_credit_to_claims(domain)
+    }
+
     /// R1: whether this settlement books its loss into `loss_domain` at all (Live and the
     /// domain's bucket takes a booking right now). A Resolved market, a lapsed or impaired
     /// bucket keeps the stored rate, i.e. the pre-R1 behaviour. HOW MUCH books is computed by
@@ -18371,6 +18940,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         loss_domain: Option<usize>,
         realized_by: Option<usize>,
         kf_loss_domain: Option<usize>,
+        allow_source_support: bool,
     ) -> V16Result<SupportLossApplicationV16> {
         if loss_abs == 0 {
             return Ok(SupportLossApplicationV16 {
@@ -18399,7 +18969,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut counterparty_support_consumed = 0u128;
         let (support_consumed, support_face_burned, preburned_source_claim_num) =
             if has_source_claims {
-                let source_support_limit = loss_abs.min(old_positive_face);
+                let source_support_limit = if allow_source_support {
+                    loss_abs.min(old_positive_face)
+                } else {
+                    0
+                };
                 let unliened_face =
                     Self::account_unliened_source_face_atoms(&account.as_view())?
                         .min(old_positive_face);
@@ -18543,11 +19117,41 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             });
         }
 
-        let old_loss = account.header.pnl.get().unsigned_abs();
+        let old_pnl = account.header.pnl.get();
+        let old_loss = old_pnl.unsigned_abs();
         let new_face_support = delta as u128;
+        // A1-38: read before the PnL write below, which may clear the record.
+        let old_provenance = effective_loss_provenance(
+            decode_loss_provenance(account.header.loss_provenance.get())?,
+            old_pnl,
+        );
+        // A1-38 (gain-wipe fix, Lean 08abab6 `realizeWinnerPnl` Program.lean:585-590): the gain
+        // is valued against its source domain's backing as a registered claim would be, also
+        // when it is the domain's first claim (before: 0, so a gain whose losers had already
+        // paid in was burned against the debt and their payment stranded in the domain).
+        // fix429 r4 (council gainfix429r3): a gain of `domain` netting against a debt owed to
+        // another asset's loss domain is ROUTED while `domain`'s losers are in flight: the face
+        // it cannot pay from real backing now cures the debt one for one and becomes that loss
+        // domain's receivable, paid by those losers when they pay (the shared router
+        // `route_kf_loser_payment_not_atomic`). Below par, nothing is spent at the transient rate.
+        let routed_dest = match (source_domain, old_provenance) {
+            (Some(domain), LossProvenanceV16::Domain(loss_domain)) => {
+                self.kf_receivable_dest(domain, Some(loss_domain))?
+            }
+            _ => None,
+        };
         let (effective_available, source_support_domain) = if let Some(domain) = source_domain {
+            let state = self.source_credit_for_domain(domain)?;
             (
-                self.source_domain_realizable_support_for_face(domain, new_face_support)?,
+                if V16Core::kernel_kf_routed_spend_allowed(
+                    routed_dest.is_some(),
+                    state.credit_rate_num,
+                    state.positive_claim_bound_num,
+                ) {
+                    self.source_domain_prospective_support_for_face(domain, new_face_support)?
+                } else {
+                    0
+                },
                 Some(domain),
             )
         } else if decode_market_mode(self.header.mode)? == MarketModeV16::Live {
@@ -18567,10 +19171,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let remaining_loss = old_loss
             .checked_sub(support_consumed)
             .ok_or(V16Error::ArithmeticOverflow)?;
+        let mut counterparty_support_consumed = 0u128;
         let burn_candidate = if let Some(domain) = source_support_domain {
-            self.consume_source_domain_credit_for_effective_not_atomic(domain, support_consumed)?
-                .face_burn
-                .min(new_face_support)
+            let consumption = self
+                .consume_source_domain_credit_for_effective_not_atomic(domain, support_consumed)?;
+            counterparty_support_consumed = consumption.counterparty_credit_consumed;
+            consumption.face_burn.min(new_face_support)
         } else if support_consumed == 0 {
             0
         } else {
@@ -18603,12 +19209,43 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         } else {
             self.set_account_pnl(account, new_pnl)?;
         }
+        if let (Some(domain), Some(dest)) = (source_domain, routed_dest) {
+            let retained_face = new_face_support
+                .checked_sub(junior_face_burned)
+                .ok_or(V16Error::CounterUnderflow)?;
+            let receivable =
+                V16Core::kernel_kf_netting_receivable(true, retained_face, remaining_loss);
+            self.record_kf_receivable_not_atomic(domain, dest, receivable, true)?;
+        }
+        // A1-38: the counterparty backing this gain just paid toward the account's debt is
+        // owed to the domain the debt was realized in (Lean `settleFirewallLoss` ->
+        // `creditMarketFromLoser`, Program.lean:656-677: the loser's market receives the
+        // loss). The #299 loss provenance names that domain when exactly one loss domain
+        // realized the debt; then the atoms are booked there, as the reverse order already
+        // does (`support_paid`, upstream 487b49c0). An unattributable debt, a bucket that
+        // cannot take a booking now (F-5), Recovery, or a captured payout snapshot leave
+        // them in the junior residual, as before this fix.
+        let mut booked = 0u128;
+        if counterparty_support_consumed != 0 {
+            if let LossProvenanceV16::Domain(loss_domain) = old_provenance {
+                if decode_market_mode(self.header.mode)? != MarketModeV16::Recovery
+                    && !decode_bool(self.header.payout_snapshot_captured)?
+                    && self.loss_domain_accepts_realized_backing(loss_domain)?
+                {
+                    self.book_kf_loss_support_for_source_domain_not_atomic(
+                        loss_domain,
+                        counterparty_support_consumed,
+                    )?;
+                    booked = counterparty_support_consumed;
+                }
+            }
+        }
         Ok(SupportLossApplicationV16 {
             support_consumed,
             junior_face_burned,
-            // A gain curing an outstanding negative PnL: which domain that older loss
-            // was owed to is no longer known, so nothing is attributed here.
-            counterparty_support_consumed: 0,
+            // A1-38: what was booked to the debt's loss domain above (already booked; the
+            // caller must not book it again).
+            counterparty_support_consumed: booked,
         })
     }
 
@@ -18966,6 +19603,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         domain: usize,
         amount: u128,
     ) -> V16Result<()> {
+        // fix429 r4: a loser's payment pays the domain's routed receivables first.
+        let amount = self.route_kf_loser_payment_not_atomic(domain, amount)?;
         if amount == 0 {
             return Ok(());
         }
@@ -19436,6 +20075,53 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         ))
     }
 
+    /// fix429 r4 (site 1): the source domain a K/F loss owed to `loss_domain` would net against
+    /// in `account`, when the account's whole positive PnL is an unliened claim on exactly ONE
+    /// source domain of ANOTHER asset (Live, before any payout snapshot). Such a claim is the
+    /// account's gain on another asset; Lean keeps that gain in its own leg and never lets this
+    /// loss touch it (`settleFirewallLoss`, Program.lean:656-659): the loss is paid from free
+    /// capital first, as the honest order (losses settle before gains in one refresh) does, and
+    /// only the part capital cannot pay nets against the claim, routed while its losers are in
+    /// flight (`kf_receivable_dest`). `None`: the loss takes the ordinary path. Read-only.
+    fn kf_cross_asset_claim_domain(
+        &self,
+        account: &PortfolioV16View<'_>,
+        loss_domain: usize,
+    ) -> V16Result<Option<usize>> {
+        if account.header.pnl.get() <= 0
+            || decode_market_mode(self.header.mode)? != MarketModeV16::Live
+            || decode_bool(self.header.payout_snapshot_captured)?
+        {
+            return Ok(None);
+        }
+        let (loss_asset, _) = self.domain_asset_side(loss_domain)?;
+        let mut found = None;
+        let mut slot = 0usize;
+        while slot < PORTFOLIO_SOURCE_DOMAIN_CAP {
+            let source = account.header.source_domains[slot];
+            if source.is_sparse_tail_default() {
+                break;
+            }
+            if source.is_occupied() {
+                if found.is_some()
+                    || source.source_claim_liened_num.get() != 0
+                    || source.source_claim_impaired_num.get() != 0
+                {
+                    return Ok(None);
+                }
+                found = Some(source.domain.get() as usize);
+            }
+            slot += 1;
+        }
+        let Some(domain) = found else {
+            return Ok(None);
+        };
+        if self.domain_asset_side(domain)?.0 == loss_asset {
+            return Ok(None);
+        }
+        Ok(Some(domain))
+    }
+
     fn apply_account_kf_settlement_entry(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
@@ -19476,6 +20162,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             } else {
                 let negative_before = account.header.pnl.get().min(0).unsigned_abs();
                 let loss_abs = prepared.net.unsigned_abs();
+                // fix429 r4 (site 1, council gainfix429r3 H-B D16(c)): a loss against a gain the
+                // account holds on ANOTHER asset whose losers have not paid is already paid from
+                // free capital first by the R1 netting below (claims are priced without the
+                // transient dip, so such face counts as kept; Lean `settleFirewallLoss`
+                // :656-677); only what capital cannot pay reaches the claim, routed below.
                 let netted = self.settle_kf_loss_before_support_not_atomic(
                     account,
                     source_domain,
@@ -19496,12 +20187,53 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     let kf_loss_domain = (decode_market_mode(self.header.mode)?
                         == MarketModeV16::Live)
                         .then_some(source_domain);
-                    let support = self.apply_haircut_bounded_close_loss_to_pnl(
+                    // fix429 r4 (site 1): the claim on another asset that this tail nets against,
+                    // the receivable that netting is routed to, and whether the claim's backing
+                    // may be spent now (never below par while routed).
+                    let face_before = account.header.pnl.get().max(0) as u128;
+                    let route = match self
+                        .kf_cross_asset_claim_domain(&account.as_view(), source_domain)?
+                    {
+                        Some(claim_domain) => self
+                            .kf_receivable_dest(claim_domain, Some(source_domain))?
+                            .map(|dest| (claim_domain, dest)),
+                        None => None,
+                    };
+                    let allow_support = match route {
+                        Some((claim_domain, _)) => {
+                            let state = self.source_credit_for_domain(claim_domain)?;
+                            V16Core::kernel_kf_routed_spend_allowed(
+                                true,
+                                state.credit_rate_num,
+                                state.positive_claim_bound_num,
+                            )
+                        }
+                        None => true,
+                    };
+                    let support = self.apply_haircut_bounded_close_loss_to_pnl_routed(
                         account,
                         remaining_loss,
                         Some(source_domain),
                         kf_loss_domain,
+                        allow_support,
                     )?;
+                    if let Some((claim_domain, dest)) = route {
+                        // The claim face this tail ate one for one (a loss beyond the face is the
+                        // account's debt, not netting: capped at the face).
+                        let tail = remaining_loss
+                            .saturating_sub(support.support_consumed)
+                            .min(face_before);
+                        let receivable = V16Core::kernel_kf_netting_receivable(true, tail, tail);
+                        self.record_kf_receivable_not_atomic(
+                            claim_domain,
+                            dest,
+                            receivable,
+                            false,
+                        )?;
+                        // backing the burned face had behind it (losers partly paid) is owed
+                        // to the receivable now
+                        self.route_kf_receivable_surplus_not_atomic(claim_domain)?;
+                    }
                     // Once the resolved payout snapshot is captured the junior residual is
                     // committed to receipts, so nothing is taken back out of it.
                     if support.counterparty_support_consumed != 0
@@ -22824,6 +23556,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         let old_blockers =
             slot_resolved_payout_blockers_v16(self.markets[asset_index].engine_slot())?;
+        let old_stale = {
+            let old = &self.markets[asset_index].engine_slot().asset;
+            (
+                old.stale_account_count_long.get(),
+                old.stale_account_count_short.get(),
+            )
+        };
         let new_blockers = {
             let slot = self.markets[asset_index].engine_slot_mut();
             let old_asset = slot.asset;
@@ -22837,6 +23576,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
         };
         self.update_resolved_payout_blocker_total(old_blockers, new_blockers)?;
+        // fix429 r4: the last stale loser leg of a side has settled; its domain's routed
+        // receivables can receive nothing more (`clear_kf_receivables_for_domain`).
+        if old_stale.0 != 0 && asset.stale_account_count_long == 0 {
+            let domain = self.insurance_domain_index(asset_index, SideV16::Long)?;
+            self.clear_kf_receivables_for_domain(domain)?;
+        }
+        if old_stale.1 != 0 && asset.stale_account_count_short == 0 {
+            let domain = self.insurance_domain_index(asset_index, SideV16::Short)?;
+            self.clear_kf_receivables_for_domain(domain)?;
+        }
         Ok(())
     }
 
@@ -23375,7 +24124,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     fn kf_pending_credit_above_claims(&self, asset_index: usize) -> V16Result<bool> {
         for side in [SideV16::Long, SideV16::Short] {
             let domain = self.insurance_domain_index(asset_index, side)?;
-            let claims = self.source_credit_for_domain_shape(domain)?.positive_claim_bound_num;
+            let claims = self
+                .source_credit_for_domain_shape(domain)?
+                .positive_claim_bound_num
+                .checked_add(V16Core::bound_num_from_amount(
+                    self.kf_receivable_total(domain)?,
+                )?)
+                .ok_or(V16Error::ArithmeticOverflow)?;
             let claims_i = i128::try_from(claims).unwrap_or(i128::MAX);
             let slot = self.markets[asset_index].engine_slot();
             let pending = match side {
@@ -31239,6 +31994,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         slot.kf_pending_credit_short = V16PodI128::new(0);
         slot.provider_principal_long = V16PodU128::new(0);
         slot.provider_principal_short = V16PodU128::new(0);
+        slot.kf_receivable_long = [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS];
+        slot.kf_receivable_short = [KfReceivableV16Account::default(); KF_RECEIVABLE_SLOTS];
         self.validate_shape()
     }
 
@@ -31890,16 +32647,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         let mut kf_net_settled = 0i128;
         if exit == RecoveryLegExitV16::CloseAtMark {
-            // Ordinary K/F (and rent) settlement of THIS leg only, as a crank would do it:
-            // a gain becomes a source-attributed claim, a loss is netted/realized. After this the
-            // leg is K/F-current, so the forfeit step below has nothing left to drop.
-            self.reconcile_account_impaired_counterparty_liens_not_atomic(account)?;
+            // Ordinary K/F (and rent) settlement, as a crank would do it: a gain becomes a
+            // source-attributed claim, a loss is netted/realized. After this the leg is
+            // K/F-current, so the forfeit step below has nothing left to drop.
+            //
+            // R2 (Toly 08abab6 fix #25.2, `handleClearDeadLeg` + `checkAllLegsFreshLoop`): EVERY
+            // open leg of the account is settled here, not only this one. Settling this leg
+            // alone let an unsettled gain on another asset sit out the waterfall below: the dead
+            // leg's shortfall was charged to this asset's insurance / B index and the owner
+            // realized the other gain afterwards ("selective bankruptcy", boring_57; pinned by
+            // tests/r2_cross_margin_dead_leg_clear.rs). Upstream instead REQUIRES the other legs
+            // to be refreshed in the same slot with their markets passed, which percolator-lean
+            // #34 shows can block the clear; all our assets live in this market account, so we
+            // settle them in place and the clear never needs another account, a same-slot
+            // refresh or a fresh oracle. This is the refresh crank's own settlement
+            // (`settle_account_kf_effects_not_atomic`, no oracle / B-current / freshness gate),
+            // so it adds no way for the clear to fail. A loss realized on another asset together
+            // with this one is recorded by the usual provenance rule and is then not this leg's
+            // to charge (`recovery_leg_exit_residual_charge`).
             let leg_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
-            let (entry, prepared) =
+            // THIS leg's K/F net, reported as before (the prepare also runs the exhausted-side
+            // normalization once, so the account-wide prepare below sees the same targets).
+            let (_, prepared) =
                 self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
             kf_net_settled = prepared.net;
-            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8)?;
+            self.settle_account_kf_effects_not_atomic(account, true, &mut 0u8)?;
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
@@ -33580,6 +34353,8 @@ pub fn kani_eq_engine_asset_slot_v16_account(
         && a.provider_protection_floor_long_num.get() == b.provider_protection_floor_long_num.get()
         && a.provider_protection_floor_short_num.get()
             == b.provider_protection_floor_short_num.get()
+        && a.kf_receivable_long == b.kf_receivable_long
+        && a.kf_receivable_short == b.kf_receivable_short
 }
 
 #[cfg(kani)]

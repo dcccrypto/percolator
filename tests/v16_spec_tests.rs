@@ -17463,10 +17463,13 @@ fn s16ac_excess_late_loss_funds_junior_residual_once_creditors_are_final() {
 /// empty. With the Resolved K/F netting (i457 fix) both are below every earlier value: 20,010
 /// and 19,108; with upstream 78d180f2 part 2 lower again: 18,459 and 19,098. With upstream
 /// add1d027 (loss weight kept until losses opposite are booked) lower again: 11,114 and 6,939.
+/// With fix429 (a refresh leaves a K/F gain that cannot yet pay a cross-asset debt at par
+/// pending instead of netting it with no backing moved; the kernel no longer burns the
+/// unsupported face) lower again: 4,454 and 271.
 #[test]
 fn s16ac_resolved_close_walk_is_live_conserving_and_pinned() {
-    // pre-add1d027: (80, 18_459), (0, 19_098)
-    for (steps, want_left) in [(80usize, 11_114u128), (0, 6_939)] {
+    // pre-add1d027: (80, 18_459), (0, 19_098); pre-fix429: (80, 11_114), (0, 6_939)
+    for (steps, want_left) in [(80usize, 4_454u128), (0, 271)] {
         let (built, stuck, leaky, left) = s16ac_walk_stats(steps);
         eprintln!("S16AC steps {steps}: built {built} stuck {stuck:?} leaky {leaky:?} left {left}");
         assert!(built > 5000, "vacuity: {built} scenarios built");
