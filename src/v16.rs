@@ -31904,10 +31904,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // #34 shows can block the clear; all our assets live in this market account, so we
             // settle them in place and the clear never needs another account, a same-slot
             // refresh or a fresh oracle. This is the refresh crank's own settlement
-            // (`settle_account_kf_effects_not_atomic`, no oracle / B-current / freshness gate),
-            // so it adds no way for the clear to fail. A loss realized on another asset together
-            // with this one is recorded by the usual provenance rule and is then not this leg's
-            // to charge (`recovery_leg_exit_residual_charge`).
+            // (`settle_account_kf_effects_not_atomic`, no oracle / B-current / freshness gate;
+            // its one lapsed-backing gate is cleared just below). A loss realized on another
+            // asset together with this one is recorded by the usual provenance rule and is then
+            // not this leg's to charge (`recovery_leg_exit_residual_charge`).
+            //
+            // Lapsed backing first (fix421): settling another leg's gain against this leg's loss
+            // reads that gain's counterparty backing bucket, and a bucket past its expiry slot
+            // that nobody has expired yet refuses `Stale` (`validate_source_domain_ledger_current`).
+            // The refresh crank commits that expiry before it settles (permissionless; wrapper
+            // tag 89 `ExpireBackingBucket` does the same), so commit it here for every lapsed
+            // bucket the account's settlement reads (its source roster and each leg's latent
+            // favorable domain). The clear then still takes ONE call, and its result equals the
+            // honest keeper order (expire, refresh, tag 130), pinned by
+            // `r2c_lapsed_backing_on_other_leg_does_not_block_the_clear`. Each expiry moves one
+            // Fresh bucket out of Fresh, so the loop ends; the cap is the scan's own domain bound.
+            let mut expiries = 0usize;
+            while self
+                .expire_first_lapsed_source_backing_for_account_not_atomic(&account.as_view())?
+                .is_some()
+            {
+                expiries += 1;
+                if expiries > PORTFOLIO_SOURCE_DOMAIN_CAP + V16_MAX_PORTFOLIO_ASSETS_N {
+                    return Err(V16Error::NonProgress);
+                }
+            }
             let leg_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
             // THIS leg's K/F net, reported as before (the prepare also runs the exhausted-side

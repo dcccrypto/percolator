@@ -1836,7 +1836,15 @@ market account, so the close needs no other account, no same-slot refresh and no
 gap percolator-lean #34 reports against upstream's check does not arise. Departure (D14): we settle in place
 instead of requiring freshness. Pinned by `tests/r2_cross_margin_dead_leg_clear.rs`
 (`r2a_*` red on e0f4a026, `r2b_*` liveness: a dead bankrupt leg next to a winning, losing or long-unrefreshed
-leg, and two dead legs in either order, always clear in one call).
+leg, and two dead legs in either order, always clear; with the counterparties current, in one call. If a
+pending-gain wait rule is in force (percolator#429 D18), the only refusal allowed is `NonProgress` while the
+other leg's gain is unpaid, lifted by one permissionless crank of that gain's loser, never by the owner).
+Lapsed backing (fix421, 8 Dec): settling another leg's gain reads its counterparty backing bucket, and a bucket
+past its expiry slot that nobody has expired refuses `Stale`. The close first commits the expiry of every
+lapsed bucket the account's settlement reads (the refresh crank and wrapper tag 89 `ExpireBackingBucket` do the
+same, permissionlessly), so it still clears in one call and charges exactly what the honest keeper order
+(expire, refresh, tag 130) charges (`r2c_lapsed_backing_on_other_leg_does_not_block_the_clear`; RED on the
+first #421 head bdc7a472).
 
 Loss provenance on this path (council r2 veto): `k3_cross_asset_deficit_not_charged_to_recovery_asset`,
 `k3_beneficiary_cannot_move_its_haircut_to_the_recovery_asset`,
@@ -1957,10 +1965,16 @@ alternative: none needed.
 (#25.2, :1875-1887 with `checkAllLegsFreshLoop` :341-357) refuses a shortfall-producing Op 13 unless
 every other open leg was refreshed in the same slot and its market passed. Public issue percolator-lean
 #34 shows that check can block clearing a cross-margin account's dead leg. Our tag 130 (since
-percolator#421) runs the refresh crank's own all-legs K/F settlement before charging the shortfall.
-All assets live in one market account, so this needs no other account and no fresh oracle. It gives
-the same protection against selective bankruptcy without the liveness gap. Spec-compliant alternative:
-copy upstream's freshness refusal.
+percolator#421) runs the refresh crank's own all-legs K/F settlement before charging the shortfall. All
+assets live in one market account, so this needs no other account and no fresh oracle. It gives the same
+protection against selective bankruptcy without the liveness gap. What it does not copy: upstream also
+wants each other market same-slot post-oracle; ours settles each other leg at that asset's last accrued
+K/F (the price the market has already accepted), exactly what a refresh crank in that slot would book. A
+move on another asset since its last accrual is counted at that asset's next accrual, in both
+directions; its size is bounded by the per-slot price-move cap times the slots since that accrual.
+Requiring same-slot accrual of every other asset would let a dead or slow oracle on one asset block the
+exit of another asset's dead leg (the #34 gap). Spec-compliant alternative: copy upstream's freshness
+refusal.
 
 **D15. No `K_SCALE`.** Upstream divides settlement by `POS_SCALE·K_SCALE` to stop post-ADL rounding
 bleed (`d6d9c11`, boring_52). Our K is exact (`price_delta·A`, `ADL_ONE = 1e15`) and each settlement
