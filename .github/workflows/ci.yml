@@ -8,11 +8,27 @@ name: CI
 # The job NAMES below are chosen to match those required contexts exactly. Renaming a job
 # here silently re-blocks every PR, so don't.
 
+# 2026-12-08 (v22dev/dev-prog, readiness item 6): the v2.2 engine bases had NO CI -- PRs into
+# them (e.g. #419, #421-#424) went in on local-suite evidence only. The v2.2 bases below now get
+# the same jobs as main. workflow_dispatch lets a base tip be re-checked by hand.
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - sync/v22-engine-sync-514e416d
+      - feat/v22-rebase-08abab6
+      - feat/v22-engine-rc23-2026-10-22
+      - release/v22-engine
   pull_request:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - sync/v22-engine-sync-514e416d
+      - feat/v22-rebase-08abab6
+      - feat/v22-engine-rc23-2026-10-22
+      - release/v22-engine
+  workflow_dispatch:
 
 permissions:
   contents: read
