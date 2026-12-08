@@ -44,11 +44,11 @@ impl Book {
         let mut markets: Vec<Market<u64>> = (0..2u64)
             .map(|i| Market::new(i, EngineAssetSlotV16Account::default()))
             .collect();
-        for i in 0..2 {
+        for (i, market) in markets.iter_mut().enumerate() {
             header
                 .activate_empty_asset_slot_not_atomic(
                     i as u32,
-                    &mut markets[i].engine,
+                    &mut market.engine,
                     PRICE,
                     1 + 2 * i as u64,
                 )
@@ -83,12 +83,12 @@ impl Book {
             b.dep(W, RICH);
             b.trade(W, S1, 1, 1_000);
         }
-        for a in 0..2 {
-            if ins[a] != 0 {
+        for (a, &amount) in ins.iter().enumerate() {
+            if amount != 0 {
                 b.m()
-                    .deposit_domain_insurance_not_atomic(long_draw_domain(a), ins[a])
+                    .deposit_domain_insurance_not_atomic(long_draw_domain(a), amount)
                     .unwrap();
-                b.deposited += ins[a];
+                b.deposited += amount;
             }
         }
         b
@@ -201,22 +201,6 @@ impl Book {
             .iter()
             .map(|l| l.try_to_runtime().unwrap())
             .any(|l| l.active && l.asset_index == asset as u32 && l.basis_pos_q != 0)
-    }
-    /// Everything asset `a`'s long-loss domain can be charged: remaining insurance budget,
-    /// global insurance, and the asset's B indices.
-    fn charge_state(&self, a: usize) -> (u128, u128, u128, u128) {
-        let mut h = self.header;
-        let mut mk = self.markets.clone();
-        let budget = MarketGroupV16ViewMut::new(&mut h, &mut mk)
-            .domain_insurance_budget_remaining(long_draw_domain(a))
-            .unwrap();
-        let s = self.asset(a);
-        (
-            budget,
-            self.header.insurance.get(),
-            s.b_short_num,
-            s.b_long_num,
-        )
     }
     fn conservation(&mut self, label: &str) {
         assert_eq!(
