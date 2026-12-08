@@ -36,6 +36,10 @@ impl Book {
     }
     /// `with_w`: a fourth account W, also long 1,000 on asset 1 against S1.
     fn build(l_dep: u128, ins: [u128; 2], with_w: bool) -> Self {
+        Self::build_s1(l_dep, ins, with_w, RICH)
+    }
+    /// `build` with S1's deposit set (fix429 gw15: a thin, bankruptable S1).
+    fn build_s1(l_dep: u128, ins: [u128; 2], with_w: bool, s1_dep: u128) -> Self {
         let mut cfg = V16Config::public_user_fund_with_market_slots(2, 2, 0, 10);
         cfg.initial_margin_bps = MARGIN_BPS;
         cfg.maintenance_margin_bps = MARGIN_BPS;
@@ -76,7 +80,7 @@ impl Book {
         };
         b.dep(L, l_dep);
         b.dep(S0, RICH);
-        b.dep(S1, RICH);
+        b.dep(S1, s1_dep);
         b.trade(L, S0, 0, 1_000);
         b.trade(L, S1, 1, 1_000);
         if with_w {
@@ -833,16 +837,6 @@ fn indep(b: &mut Book, label: &str) -> Fin {
     f
 }
 
-/// The honest order: the losers (S0, S1) are refreshed first, then the winners.
-fn honest_after_moves(b: &mut Book, with_w: bool) {
-    b.refresh(S0).unwrap();
-    b.refresh(S1).unwrap();
-    if with_w {
-        b.refresh(W).unwrap();
-    }
-    b.refresh(L).unwrap();
-}
-
 /// L's asset-1 leg still holds its K/F gain: its snapshot has not moved since the trade.
 fn l_gain_pending(b: &Book) -> bool {
     let leg = b.accounts[L]
@@ -881,9 +875,26 @@ fn gw7_l_refreshed_before_s1_pays_keeps_the_gain_pending() {
         assert!(l_gain_pending(&b), "{label}: the gain stays pending in its leg");
         assert_eq!(dom(&b, 1, true), (0, 0, RATE_ONE), "{label}: nothing burned");
         assert_eq!(dom(&b, 0, false), (200_000, 264_908, 754_979_087_079));
-        // A second refresh before S1 pays changes nothing.
+        // A second refresh before S1 pays changes nothing, and neither does the refresh crank
+        // (what a keeper runs): both leave the gain pending.
         b.refresh(L).unwrap();
         assert_eq!(fin(&b), mid, "{label}: idempotent while S1 has not paid");
+        let (slot, p1) = (b.slot, b.p[1]);
+        let crank = b.tx(L, |m, a| {
+            m.permissionless_crank_not_atomic(
+                a,
+                percolator::PermissionlessCrankRequestV16 {
+                    now_slot: slot,
+                    asset_index: 1,
+                    effective_price: p1,
+                    funding_rate_e9: 0,
+                    action: percolator::PermissionlessCrankActionV16::Refresh,
+                },
+            )
+        });
+        assert!(crank.is_ok(), "{label}: refresh crank {crank:?}");
+        assert!(l_gain_pending(&b), "{label}: the crank leaves it pending too");
+        assert_eq!(fin(&b), mid, "{label}: crank changed nothing");
         b.refresh(S1).unwrap();
         indep(&mut b, &format!("{label}: after S1"));
         assert_eq!(dom(&b, 1, true), (102_500, 0, RATE_ONE), "{label}: S1 paid");
@@ -1150,6 +1161,101 @@ fn gw12_tag130_while_the_gain_is_pending_equals_tag130_without_a_refresh() {
     assert_eq!((fa.capital[L], fa.pnl[L]), (0, 102_500));
     assert_eq!(dom(&a, 1, true), (102_500, 102_500, RATE_ONE), "S1's payment owned by L");
     assert_eq!(fa.insurance, ins[0] + ins[1] - 64_909);
+}
+
+/// Forced settlement (council L3 / C8 fallback, spec §11.1 D16): a forced path (here the
+/// permissionless fee sync; also liquidation, position actions, tag 130, SettleB) settles every
+/// leg at once, so a gain that is still waiting is settled with the support it has. S1 has paid
+/// only half: adf5cb64 values the gain at the 50,000 S1
+/// paid, that pays 50,000 of L's 64,909 debt (booked to (0,Long)), and the unsupported 52,500 of
+/// face is KEPT: 14,909 nets against the rest of the debt (fork rule 9a681a69) and 37,591 stays
+/// L's claim. L's own value is the honest 37,591 (before fix429 the kernel burned the 37,591 and
+/// L ended at 0). The departure that remains: S1's later 52,500 meets only 37,591 of claims, so
+/// 14,909 sits in (1,Short) under no claim (lapses into R) and (0,Long) stays 14,908 short.
+#[test]
+fn gw13_forced_settlement_keeps_the_unsupported_face() {
+    let mut b = Book::new(200_000, [1_000_000, 1_000_000]);
+    b.step(1, true);
+    b.refresh(S1).unwrap();
+    b.step(1, true);
+    for _ in 0..6 {
+        b.step(0, false);
+    }
+    b.refresh(S0).unwrap();
+    b.recover(0);
+    b.refresh(L).unwrap();
+    assert!(l_gain_pending(&b));
+    // A forced settlement of L alone (the permissionless fee sync settles every leg first; S1,
+    // the loser, is not touched and has still paid only half).
+    let to = b.slot + 1;
+    idle_to(&mut b, to);
+    let now = b.slot;
+    b.tx(L, |m, a| m.sync_account_fee_to_slot_not_atomic(a, now, 0))
+        .unwrap();
+    let f = indep(&mut b, "gw13 after forced settle");
+    assert!(!l_gain_pending(&b));
+    assert_eq!(f.capital[L] as i128 + f.pnl[L], 37_591, "L keeps capital + gain - loss");
+    assert_eq!(dom(&b, 0, false).0, 250_000, "200,000 capital + 50,000 support booked");
+    b.refresh(S1).unwrap();
+    let g = indep(&mut b, "gw13 after S1 pays");
+    let (fresh, claims, _) = dom(&b, 1, true);
+    assert_eq!(fresh - claims, 14_909, "the netted face's backing has no owner (D16)");
+    assert_eq!(g.capital[L] as i128 + g.pnl[L], 37_591);
+}
+
+/// Site 1 (spec §11.1 D16, pinned departure): L is refreshed BETWEEN the moves while S1 has not
+/// paid, so its gain is registered as an unbacked claim (L has no debt then: nothing waits); the
+/// loss then arrives at an account holding that face. Capital pays first and keeps the face
+/// (#457 step 3); the tail nets 1:1 against the unbacked face (9a681a69). L's own value is the
+/// honest 37,591, but S1's later payment for the netted 64,909 meets no claim in (1,Short).
+#[test]
+fn gw14_site1_mid_refresh_before_s1_pays_is_the_recorded_departure() {
+    let mut b = Book::new(200_000, [1_000_000, 1_000_000]);
+    b.step(1, true);
+    b.step(1, true);
+    b.refresh(L).unwrap(); // L registers 102,500 unbacked (S1 has not paid)
+    assert_eq!(b.accounts[L].pnl.get(), 102_500);
+    for _ in 0..6 {
+        b.step(0, false);
+    }
+    b.refresh(S0).unwrap();
+    b.recover(0);
+    b.refresh(L).unwrap();
+    b.refresh(S1).unwrap();
+    b.refresh(L).unwrap();
+    let f = indep(&mut b, "gw14");
+    assert_eq!(f.capital[L] as i128 + f.pnl[L], 37_591, "L's value is the honest one");
+    let (fresh, claims, _) = dom(&b, 1, true);
+    assert_eq!(fresh - claims, 64_909, "the netted face's backing has no owner (D16)");
+}
+
+/// fix429 liveness (spec §11.1 D16): a gain waits only while its source domain's losers can still
+/// pay in. S1 (deposit 100,000, the initial margin) is bankrupt after 4 rises: it pays its
+/// 100,000 and owes the rest. Once S1 has settled no loser of (1,Short) is stale, so L's gain no
+/// longer waits for backing that cannot come: the refresh consumes the 100,000 for L's debt
+/// (booked to (0,Long)), the other 1,663 of debt nets 1:1 against the unsupported face, and L
+/// keeps 200,000 + 215,506 - 301,663 = 113,843. Before S1 settles, L waits.
+#[test]
+fn gw15_gain_does_not_wait_once_no_loser_can_pay() {
+    let mut b = Book::build_s1(200_000, [1_000_000, 1_000_000], false, 100_000);
+    for _ in 0..4 {
+        b.step(1, true);
+    }
+    for _ in 0..7 {
+        b.step(0, false);
+    }
+    b.refresh(S0).unwrap();
+    b.recover(0);
+    b.refresh(L).unwrap();
+    assert!(l_gain_pending(&b), "S1 is stale: L waits");
+    b.refresh(S1).unwrap();
+    indep(&mut b, "gw15 after S1");
+    assert_eq!(dom(&b, 1, true).0, 100_000, "all S1 could pay");
+    b.refresh(L).unwrap();
+    let f = indep(&mut b, "gw15 after L");
+    assert!(!l_gain_pending(&b), "nothing more can arrive: L settles");
+    assert_eq!((f.capital[L], f.pnl[L]), (0, 113_843));
+    assert_eq!(dom(&b, 0, false).0, 300_000, "capital + S1's 100,000 booked to (0,Long)");
 }
 
 mod prop {

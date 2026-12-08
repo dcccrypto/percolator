@@ -311,3 +311,30 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
     }
 }
 
+
+/// fix429 liveness: two insolvent accounts whose gains are each other's debts (`mutual`). A plain
+/// refresh leaves a gain pending only while its source domain's losers still have stale legs;
+/// once the other account has settled, nothing more can arrive, so the next refresh settles the
+/// gain (no deadlock). Every order of plain refreshes ends with both accounts' legs K/F-current.
+#[test]
+fn v16_fix429_mutual_insolvency_does_not_deadlock_plain_refreshes() {
+    for backing in [Backing::None, Backing::Live(300_000)] {
+        for order in [[0usize, 1, 0, 1], [1, 0, 1, 0]] {
+            let mut w = mutual(backing);
+            for i in order {
+                w.refresh(i);
+            }
+            for (i, acct) in w.accts.iter().enumerate() {
+                for leg in acct.legs.iter().map(|l| l.try_to_runtime().unwrap()) {
+                    if !leg.active {
+                        continue;
+                    }
+                    let a = w.markets[leg.asset_index as usize].engine.asset.try_to_runtime().unwrap();
+                    let k = if leg.side == percolator::SideV16::Long { a.k_long } else { a.k_short };
+                    assert_eq!(leg.k_snap, k, "{backing:?} {order:?}: account {i} asset {} still pending", leg.asset_index);
+                }
+            }
+            w.validate().unwrap();
+        }
+    }
+}

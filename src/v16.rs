@@ -6086,6 +6086,46 @@ pub fn kani_kernel_settle_principal(
     V16Core::kernel_settle_principal(capital, c_tot, pnl)
 }
 
+/// fix429: the K/F gain-against-loss kernel (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_gain_against_loss_after_support(
+    new_face_support: u128,
+    burn_candidate: u128,
+    burn_all: bool,
+    old_loss: u128,
+    remaining_loss: u128,
+) -> V16Result<(u128, i128)> {
+    V16Core::kernel_gain_against_loss_after_support(
+        new_face_support,
+        burn_candidate,
+        burn_all,
+        old_loss,
+        remaining_loss,
+    )
+}
+
+/// fix429: the refresh pending rule (Kani target).
+#[cfg(kani)]
+pub fn kani_kernel_kf_gain_waits_for_backing(
+    debt_cross_asset: bool,
+    losers_in_flight: bool,
+    face: u128,
+    debt: u128,
+    support: u128,
+    rate_num: u128,
+    claims_num: u128,
+) -> bool {
+    V16Core::kernel_kf_gain_waits_for_backing(
+        debt_cross_asset,
+        losers_in_flight,
+        face,
+        debt,
+        support,
+        rate_num,
+        claims_num,
+    )
+}
+
 #[cfg(kani)]
 pub fn kani_kernel_initial_margin_gate(cert: HealthCertV16) -> V16Result<()> {
     V16Core::kernel_initial_margin_gate(cert)
