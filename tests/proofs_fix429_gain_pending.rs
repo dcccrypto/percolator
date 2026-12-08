@@ -227,6 +227,13 @@ fn one_market() -> (
 /// loss domain, is booked there; the face matched to it is burned and NOTHING else is: the PnL
 /// ends at exactly `gain - debt`. Domain 1 = (asset 0, Short) is the gain's source, domain 0 the
 /// loss domain.
+///
+/// STATUS (fix429 r3, honest): NOT VERIFIED and NOT in the CI Kani job. It runs the whole market
+/// view (validation scans, source-credit ledger) under CBMC: round 2 ran out of memory after 62 min
+/// (amounts <= 8); round 3 cut the amounts to <= 2 and it still had no verdict at the 15-minute cap
+/// with CBMC at 22 GB (out/fix429-logs/r3/kani/run.log). The properties it targets are proved in
+/// isolation instead (the kernel and resolver harnesses above, all VERIFIED and run in CI), and the
+/// view path is pinned by exact-value tests (gw1, gw5, gw6, gw22) and the K1 / C / R1 mutants.
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
