@@ -20163,45 +20163,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 let negative_before = account.header.pnl.get().min(0).unsigned_abs();
                 let loss_abs = prepared.net.unsigned_abs();
                 // fix429 r4 (site 1, council gainfix429r3 H-B D16(c)): a loss against a gain the
-                // account holds on ANOTHER asset is paid from free capital first (the honest
-                // order's result, Lean `settleFirewallLoss` :656-677), and only what capital
-                // cannot pay nets against that claim, routed (below) while its losers are in
-                // flight.
-                // Only when that claim cannot pay at par now (its losers are still in flight and
-                // its realizable support is below the face): a fully backed claim nets first as
-                // upstream does (its backing moves to the loss domain; value-identical, spec
-                // §11.1 D24).
-                let face_now = account.header.pnl.get().max(0) as u128;
-                let capital_first =
-                    match self.kf_cross_asset_claim_domain(&account.as_view(), source_domain)? {
-                        Some(claim_domain)
-                            if self
-                                .kf_receivable_dest(claim_domain, Some(source_domain))?
-                                .is_some()
-                                && self.account_source_realizable_support(
-                                    &account.as_view(),
-                                    face_now,
-                                )? < face_now =>
-                        {
-                            self.pay_kf_loss_from_free_capital_not_atomic(
-                                account,
-                                source_domain,
-                                loss_abs,
-                            )?
-                        }
-                        _ => 0,
-                    };
-                let netted = capital_first
-                    .checked_add(
-                        self.settle_kf_loss_before_support_not_atomic(
-                            account,
-                            source_domain,
-                            loss_abs
-                                .checked_sub(capital_first)
-                                .ok_or(V16Error::CounterUnderflow)?,
-                        )?,
-                    )
-                    .ok_or(V16Error::ArithmeticOverflow)?;
+                // account holds on ANOTHER asset whose losers have not paid is already paid from
+                // free capital first by the R1 netting below (claims are priced without the
+                // transient dip, so such face counts as kept; Lean `settleFirewallLoss`
+                // :656-677); only what capital cannot pay reaches the claim, routed below.
+                let netted = self.settle_kf_loss_before_support_not_atomic(
+                    account,
+                    source_domain,
+                    loss_abs,
+                )?;
                 let remaining_loss = loss_abs
                     .checked_sub(netted)
                     .ok_or(V16Error::CounterUnderflow)?;
@@ -20248,12 +20218,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                         allow_support,
                     )?;
                     if let Some((claim_domain, dest)) = route {
-                        // The claim face this tail ate one for one (loss beyond the face is the
-                        // account's debt, not netting).
-                        let past_face = account.header.pnl.get().min(0).unsigned_abs();
+                        // The claim face this tail ate one for one (a loss beyond the face is the
+                        // account's debt, not netting: capped at the face).
                         let tail = remaining_loss
                             .saturating_sub(support.support_consumed)
-                            .saturating_sub(past_face)
                             .min(face_before);
                         let receivable = V16Core::kernel_kf_netting_receivable(true, tail, tail);
                         self.record_kf_receivable_not_atomic(

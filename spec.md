@@ -1983,14 +1983,14 @@ dependence was a window of that wait) with the following:
   (`source_domain_prospective_support_for_face`, ported verbatim); the backing it draws is booked to
   Y (fork rule, Lean `creditMarketFromLoser`); never spent below par while routed
   (`kernel_kf_routed_spend_allowed`: the whole netted face is routed instead).
-- *Loss against a claim on another asset* (site 1, an account touched between the two moves), when
-  that claim cannot pay at par now (its losers are in flight and its realizable support is below its
-  face): free capital pays first (the honest order's form: losses settle before gains in one
-  refresh; Lean's loss never touches another leg's `posPnl`), only what capital cannot pay nets
-  against the claim, routed, nothing of the claim is spent below par, and backing the burned face
-  had behind it is routed at once (`route_kf_receivable_surplus_not_atomic`). Applies when the
-  account's whole positive PnL is an unliened claim on one source domain of another asset. A FULLY
-  backed claim nets first as upstream does (D24).
+- *Loss against a claim on another asset* (site 1, an account touched between the two moves): the
+  upstream R1 netting already pays such a loss from free capital first whenever it prices the claim
+  below full backing (no transient dip; Lean's loss never touches another leg's `posPnl`), and nets
+  a fully backed claim first (D24). Round 4 adds only the tail: what capital cannot pay nets against
+  the claim at par (nothing spent below par while its losers are in flight) and is routed; backing
+  the burned face had behind it is routed at once (`route_kf_receivable_surplus_not_atomic`).
+  Applies when the account's whole positive PnL is an unliened claim on one source domain of
+  another asset.
 - *What still nets without a receivable (remaining departures)*: (a) a same-asset debt (the price
   path reversing: the twin's losers net to a gain and never pay in; 9a681a69, #127; gw21; exact) and
   an UNATTRIBUTABLE debt (two or more loss domains: no domain to route to; the netted face's

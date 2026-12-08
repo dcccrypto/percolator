@@ -2526,3 +2526,46 @@ fn gw30_site1_on_a_partly_paid_pool_routes_the_surplus_and_only_the_face() {
         assert_eq!(got, reference, "falls {falls} paid {paid}");
     }
 }
+
+/// r4-8 (router guard, mutant N11; spec §11.1 D20): the receivable's destination cannot take a
+/// booking when the losers pay (here (0,Long)'s bucket has lapsed: L was routed, then nothing
+/// touched (0,Long) for a whole bucket lifetime). The router never books into a closed bucket: S1's
+/// settlement succeeds, (0,Long) is untouched, S1's payment stays in (1,Short), and the receivable
+/// is dropped with S1's last stale leg (nothing else can pay it). A bucket-lifetime case (D20).
+#[test]
+fn gw31_router_never_pays_a_destination_that_cannot_take_a_booking() {
+    let mut b = r3_book(200_000, 6, 2, 0, false, false, [0, 0], None);
+    b.refresh(S0).unwrap();
+    b.refresh(L).unwrap();
+    assert_eq!(receivables(&b, DOM_L_GAIN_SRC), vec![(0, 64_909)]);
+    let exp0 = b.markets[0]
+        .engine
+        .backing_long
+        .try_to_runtime()
+        .unwrap()
+        .expiry_slot;
+    idle_to(&mut b, exp0 + 1);
+    let d0 = dom(&b, 0, false);
+    b.refresh(S1)
+        .expect("S1's settlement never fails on a closed destination");
+    let f = indep(&mut b, "gw31 S1 paid");
+    assert_eq!(
+        dom(&b, 0, false),
+        d0,
+        "(0,Long) untouched: its bucket cannot take a booking"
+    );
+    assert_eq!(
+        dom(&b, 1, true).0,
+        102_500,
+        "S1's whole payment stays in (1,Short)"
+    );
+    assert!(
+        receivables(&b, DOM_L_GAIN_SRC).is_empty(),
+        "dropped with S1's last stale leg"
+    );
+    assert_eq!(
+        f.capital[L] as i128 + f.pnl[L],
+        37_591,
+        "L's own value unchanged"
+    );
+}
