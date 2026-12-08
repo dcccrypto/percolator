@@ -311,7 +311,6 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
     }
 }
 
-
 /// fix429 liveness: two insolvent accounts whose gains are each other's debts (`mutual`). A plain
 /// refresh leaves a gain pending only while its source domain's losers still have stale legs;
 /// once the other account has settled, nothing more can arrive, so the next refresh settles the
@@ -329,9 +328,21 @@ fn v16_fix429_mutual_insolvency_does_not_deadlock_plain_refreshes() {
                     if !leg.active {
                         continue;
                     }
-                    let a = w.markets[leg.asset_index as usize].engine.asset.try_to_runtime().unwrap();
-                    let k = if leg.side == percolator::SideV16::Long { a.k_long } else { a.k_short };
-                    assert_eq!(leg.k_snap, k, "{backing:?} {order:?}: account {i} asset {} still pending", leg.asset_index);
+                    let a = w.markets[leg.asset_index as usize]
+                        .engine
+                        .asset
+                        .try_to_runtime()
+                        .unwrap();
+                    let k = if leg.side == percolator::SideV16::Long {
+                        a.k_long
+                    } else {
+                        a.k_short
+                    };
+                    assert_eq!(
+                        leg.k_snap, k,
+                        "{backing:?} {order:?}: account {i} asset {} still pending",
+                        leg.asset_index
+                    );
                 }
             }
             w.validate().unwrap();

@@ -15444,9 +15444,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return Ok(0);
         }
-        let fresh_num = bucket
-            .fresh_unliened_backing_num
-            .min(V16Core::available_backing_num_for_source_credit_state(state)?);
+        let fresh_num = bucket.fresh_unliened_backing_num.min(
+            V16Core::available_backing_num_for_source_credit_state(state)?,
+        );
         // Credit on the incoming face at the domain's rate, bounded by the fresh backing it
         // consumes one atom per atom of credit.
         let face_limited = V16Core::mul_div_floor_u128_or_wide(
@@ -19695,7 +19695,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // source domain until it lapsed into R: the result depended on the refresh order.
         if defer_unbacked_kf_gain
             && prepared.net > 0
-            && self.kf_gain_waits_for_backing(account, source_domain, prepared.net.unsigned_abs(), asset, leg)?
+            && self.kf_gain_waits_for_backing(
+                account,
+                source_domain,
+                prepared.net.unsigned_abs(),
+                asset,
+                leg,
+            )?
         {
             return Ok(());
         }
@@ -20006,7 +20012,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
             let (entry, prepared) =
                 self.prepare_account_kf_settlement_entry(account, slot, normalize_exhausted_sides)?;
-            return self.apply_account_kf_settlement_entry(account, entry, prepared, s10_budget, defer_unbacked_kf_gain);
+            return self.apply_account_kf_settlement_entry(
+                account,
+                entry,
+                prepared,
+                s10_budget,
+                defer_unbacked_kf_gain,
+            );
         }
         let mut plan = [None; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut prepared_by_slot =
@@ -20033,7 +20045,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if leg_slot >= V16_MAX_PORTFOLIO_ASSETS_N {
                 return Err(V16Error::InvalidLeg);
             }
-            self.apply_account_kf_settlement_entry(account, entry, prepared_by_slot[leg_slot], s10_budget, defer_unbacked_kf_gain)?;
+            self.apply_account_kf_settlement_entry(
+                account,
+                entry,
+                prepared_by_slot[leg_slot],
+                s10_budget,
+                defer_unbacked_kf_gain,
+            )?;
             index += 1;
         }
         Ok(())
@@ -20140,7 +20158,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         s10_budget: &mut u8,
     ) -> V16Result<HealthCertV16> {
-        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, s10_budget, true)? {
+        match self
+            .refresh_account_and_certify_not_atomic(account, None, 0, false, s10_budget, true)?
+        {
             AccountRefreshCertOutcomeV16::Certified(cert) => Ok(cert),
             AccountRefreshCertOutcomeV16::BChunk(_) => Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => Err(V16Error::Stale),
@@ -20192,7 +20212,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if decode_bool(account.header.b_stale_state)? && !allow_b_chunk {
             return Err(V16Error::BStale);
         }
-        self.settle_account_kf_effects_not_atomic(account, true, s10_budget, defer_unbacked_kf_gain)?;
+        self.settle_account_kf_effects_not_atomic(
+            account,
+            true,
+            s10_budget,
+            defer_unbacked_kf_gain,
+        )?;
         let config = self.header.config.try_to_runtime_shape()?;
         let mut initial_req = 0u128;
         let mut maintenance_req = 0u128;
@@ -26533,7 +26558,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         {
             return account.header.health_cert.try_to_runtime();
         }
-        match self.refresh_account_and_certify_not_atomic(account, None, 0, false, &mut 0u8, false)? {
+        match self
+            .refresh_account_and_certify_not_atomic(account, None, 0, false, &mut 0u8, false)?
+        {
             AccountRefreshCertOutcomeV16::Certified(cert) => Ok(cert),
             AccountRefreshCertOutcomeV16::BChunk(_) => Err(V16Error::BStale),
             AccountRefreshCertOutcomeV16::SourceBackingExpired(_) => Err(V16Error::Stale),

@@ -723,7 +723,11 @@ fn gw6_partial_support_is_not_counted_twice() {
     b.refresh(S0).unwrap();
     b.recover(0);
     let d3 = dom(&b, 1, true);
-    assert_eq!(d3, (100_000, 102_500, 975_609_756_097), "(1,Short) partly backed");
+    assert_eq!(
+        d3,
+        (100_000, 102_500, 975_609_756_097),
+        "(1,Short) partly backed"
+    );
     let w_before = (b.accounts[W].capital.get(), b.accounts[W].pnl.get());
     assert_eq!(w_before.1, 102_500);
     let pre = indep(&mut b, "gw6 pre");
@@ -735,22 +739,40 @@ fn gw6_partial_support_is_not_counted_twice() {
         (0, 200_000 - L_LOSS_7_FALLS),
         "L's capital paid its loss; the debt waits for the gain"
     );
-    assert!(l_gain_pending(&b), "the gain is not spent at the transient rate");
+    assert!(
+        l_gain_pending(&b),
+        "the gain is not spent at the transient rate"
+    );
     assert_eq!(dom(&b, 1, true), d3, "W's pool untouched");
     assert_eq!((post.capital[W], post.pnl[W]), w_before, "W untouched");
-    assert_eq!(post.fresh[0], pre.fresh[0] + 200_000, "L's capital booked to (0,Long)");
+    assert_eq!(
+        post.fresh[0],
+        pre.fresh[0] + 200_000,
+        "L's capital booked to (0,Long)"
+    );
     assert_eq!(post.vault, pre.vault);
     assert_eq!(post.r, pre.r, "nothing pushed into R");
 
     b.refresh(S1).unwrap();
     b.refresh(L).unwrap();
     let end = indep(&mut b, "gw6 end");
-    assert_eq!((end.capital[L], end.pnl[L]), (0, 837), "200,000 + 102,500 - 301,663");
-    assert_eq!(dom(&b, 1, true), (103_337, 103_337, RATE_ONE), "W 102,500 + L 837, all owned");
-    assert_eq!(dom(&b, 0, false), (301_663, 301_662, RATE_ONE), "S0 fully backed");
+    assert_eq!(
+        (end.capital[L], end.pnl[L]),
+        (0, 837),
+        "200,000 + 102,500 - 301,663"
+    );
+    assert_eq!(
+        dom(&b, 1, true),
+        (103_337, 103_337, RATE_ONE),
+        "W 102,500 + L 837, all owned"
+    );
+    assert_eq!(
+        dom(&b, 0, false),
+        (301_663, 301_662, RATE_ONE),
+        "S0 fully backed"
+    );
     assert_eq!(end.r, 0);
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // fix429 (v22fix, 2026-12-08), council gainfix429 H1/M3/L1/L3: the result must not depend on the
@@ -831,7 +853,10 @@ fn indep(b: &mut Book, label: &str) -> Fin {
     let i = h.insurance.get();
     let p = h.backing_provider_earnings_total.get();
     let r = v as i128 - (c + i + p + bfresh) as i128;
-    assert!(r >= 0, "{label}: R >= 0 (V {v} < C {c} + I {i} + P {p} + Bfresh {bfresh})");
+    assert!(
+        r >= 0,
+        "{label}: R >= 0 (V {v} < C {c} + I {i} + P {p} + Bfresh {bfresh})"
+    );
     assert_eq!(f.r, r, "{label}: R");
     b.conservation(label);
     f
@@ -872,8 +897,15 @@ fn gw7_l_refreshed_before_s1_pays_keeps_the_gain_pending() {
             (0, -64_909),
             "{label}: capital paid the loss, the debt waits for the gain"
         );
-        assert!(l_gain_pending(&b), "{label}: the gain stays pending in its leg");
-        assert_eq!(dom(&b, 1, true), (0, 0, RATE_ONE), "{label}: nothing burned");
+        assert!(
+            l_gain_pending(&b),
+            "{label}: the gain stays pending in its leg"
+        );
+        assert_eq!(
+            dom(&b, 1, true),
+            (0, 0, RATE_ONE),
+            "{label}: nothing burned"
+        );
         assert_eq!(dom(&b, 0, false), (200_000, 264_908, 754_979_087_079));
         // A second refresh before S1 pays changes nothing, and neither does the refresh crank
         // (what a keeper runs): both leave the gain pending.
@@ -893,7 +925,10 @@ fn gw7_l_refreshed_before_s1_pays_keeps_the_gain_pending() {
             )
         });
         assert!(crank.is_ok(), "{label}: refresh crank {crank:?}");
-        assert!(l_gain_pending(&b), "{label}: the crank leaves it pending too");
+        assert!(
+            l_gain_pending(&b),
+            "{label}: the crank leaves it pending too"
+        );
         assert_eq!(fin(&b), mid, "{label}: crank changed nothing");
         b.refresh(S1).unwrap();
         indep(&mut b, &format!("{label}: after S1"));
@@ -902,10 +937,18 @@ fn gw7_l_refreshed_before_s1_pays_keeps_the_gain_pending() {
         let end = indep(&mut b, &format!("{label}: after 2nd L"));
         assert!(!l_gain_pending(&b), "{label}: credited");
         assert_eq!((end.capital[L], end.pnl[L]), (0, 37_591), "{label}");
-        assert_eq!(dom(&b, 1, true), (37_591, 37_591, RATE_ONE), "{label}: owned");
+        assert_eq!(
+            dom(&b, 1, true),
+            (37_591, 37_591, RATE_ONE),
+            "{label}: owned"
+        );
         assert_eq!(dom(&b, 0, false), (264_909, 264_908, RATE_ONE), "{label}");
         assert_eq!(end.r, 0, "{label}: nothing in R");
-        assert_eq!(end.insurance, ins[0] + ins[1], "{label}: insurance untouched");
+        assert_eq!(
+            end.insurance,
+            ins[0] + ins[1],
+            "{label}: insurance untouched"
+        );
 
         let mut h = Book::new(200_000, ins);
         h.step(1, true);
@@ -924,7 +967,11 @@ fn gw7_l_refreshed_before_s1_pays_keeps_the_gain_pending() {
         assert_eq!(charged(&o), 0, "{label}: no deficit left to charge");
         let out = exit_l(&mut b, &label);
         assert_eq!(out, 37_591, "{label}");
-        assert_eq!(dom(&b, 1, true).0, 0, "{label}: (1,Short) paid out to its owner");
+        assert_eq!(
+            dom(&b, 1, true).0,
+            0,
+            "{label}: (1,Short) paid out to its owner"
+        );
         let to = b.slot.max(40);
         idle_to(&mut b, to);
         let s = b.slot;
@@ -953,12 +1000,20 @@ fn gw8_partial_s1_payment_waits_then_credits_in_full() {
         }
         b.refresh(S0).unwrap();
         b.recover(0);
-        assert_eq!(dom(&b, 1, true), (50_000, 0, RATE_ONE), "{label}: half paid");
+        assert_eq!(
+            dom(&b, 1, true),
+            (50_000, 0, RATE_ONE),
+            "{label}: half paid"
+        );
         b.refresh(L).unwrap();
         let mid = indep(&mut b, &format!("{label}: after L"));
         assert_eq!((mid.capital[L], mid.pnl[L]), (0, -64_909), "{label}");
         assert!(l_gain_pending(&b), "{label}");
-        assert_eq!(dom(&b, 1, true), (50_000, 0, RATE_ONE), "{label}: untouched");
+        assert_eq!(
+            dom(&b, 1, true),
+            (50_000, 0, RATE_ONE),
+            "{label}: untouched"
+        );
         b.refresh(S1).unwrap();
         b.refresh(L).unwrap();
         let end = indep(&mut b, &format!("{label}: end"));
@@ -1018,21 +1073,40 @@ fn gw10_earlier_claimant_on_a_partly_paid_pool() {
             // Adversarial: L refreshed while (1,Short) is partly paid.
             let mut b = thin_pool_book(ins, rises, 1, 7);
             let (f0, c0, r0) = dom(&b, 1, true);
-            assert!(f0 != 0 && r0 < RATE_ONE && f0 < c0, "{label}: partly paid {f0} {c0} {r0}");
+            assert!(
+                f0 != 0 && r0 < RATE_ONE && f0 < c0,
+                "{label}: partly paid {f0} {c0} {r0}"
+            );
             let w_before = (b.accounts[W].capital.get(), b.accounts[W].pnl.get());
             b.refresh(L).unwrap();
             let mid = indep(&mut b, &format!("{label}: after L"));
-            assert_eq!((mid.capital[L], mid.pnl[L]), (0, -101_663), "{label}: debt waits");
+            assert_eq!(
+                (mid.capital[L], mid.pnl[L]),
+                (0, -101_663),
+                "{label}: debt waits"
+            );
             assert!(l_gain_pending(&b), "{label}");
             assert_eq!(dom(&b, 1, true), (f0, c0, r0), "{label}: pool untouched");
-            assert_eq!((mid.capital[W], mid.pnl[W]), w_before, "{label}: W untouched");
+            assert_eq!(
+                (mid.capital[W], mid.pnl[W]),
+                w_before,
+                "{label}: W untouched"
+            );
             b.refresh(S1).unwrap();
             b.refresh(W).unwrap();
             b.refresh(L).unwrap();
             let end = indep(&mut b, &format!("{label}: end"));
-            assert_eq!((end.capital[L], end.pnl[L]), (0, fair), "{label}: L == fair");
+            assert_eq!(
+                (end.capital[L], end.pnl[L]),
+                (0, fair),
+                "{label}: L == fair"
+            );
             let (f1, c1, r1) = dom(&b, 1, true);
-            assert_eq!((f1, r1), (c1, RATE_ONE), "{label}: no unowned atoms in (1,Short)");
+            assert_eq!(
+                (f1, r1),
+                (c1, RATE_ONE),
+                "{label}: no unowned atoms in (1,Short)"
+            );
             assert_eq!(end.pnl[W], gain, "{label}: W keeps its whole gain");
             assert_eq!(end.r, 0, "{label}");
             let o = b.close_leg(L, 0).unwrap();
@@ -1121,7 +1195,10 @@ fn gw11_winner_refresh_order_strands_nothing() {
     assert_eq!(a, c, "winner refresh order");
     assert_eq!((a.capital[L], a.pnl[L]), (0, 37_591));
     assert_eq!(unowned(&a), unowned(&c));
-    assert_eq!(a.fresh[DOM_L_GAIN_SRC], a.claims[DOM_L_GAIN_SRC], "(1,Short) fully owned");
+    assert_eq!(
+        a.fresh[DOM_L_GAIN_SRC], a.claims[DOM_L_GAIN_SRC],
+        "(1,Short) fully owned"
+    );
 }
 
 /// Product call (decision file, NEEDS KHUBAIR): tag 130 on L's dead leg while L's gain is still
@@ -1159,7 +1236,11 @@ fn gw12_tag130_while_the_gain_is_pending_equals_tag130_without_a_refresh() {
     let fc = indep(&mut c, "130-only");
     assert_eq!(fa, fc);
     assert_eq!((fa.capital[L], fa.pnl[L]), (0, 102_500));
-    assert_eq!(dom(&a, 1, true), (102_500, 102_500, RATE_ONE), "S1's payment owned by L");
+    assert_eq!(
+        dom(&a, 1, true),
+        (102_500, 102_500, RATE_ONE),
+        "S1's payment owned by L"
+    );
     assert_eq!(fa.insurance, ins[0] + ins[1] - 64_909);
 }
 
@@ -1194,12 +1275,24 @@ fn gw13_forced_settlement_keeps_the_unsupported_face() {
         .unwrap();
     let f = indep(&mut b, "gw13 after forced settle");
     assert!(!l_gain_pending(&b));
-    assert_eq!(f.capital[L] as i128 + f.pnl[L], 37_591, "L keeps capital + gain - loss");
-    assert_eq!(dom(&b, 0, false).0, 250_000, "200,000 capital + 50,000 support booked");
+    assert_eq!(
+        f.capital[L] as i128 + f.pnl[L],
+        37_591,
+        "L keeps capital + gain - loss"
+    );
+    assert_eq!(
+        dom(&b, 0, false).0,
+        250_000,
+        "200,000 capital + 50,000 support booked"
+    );
     b.refresh(S1).unwrap();
     let g = indep(&mut b, "gw13 after S1 pays");
     let (fresh, claims, _) = dom(&b, 1, true);
-    assert_eq!(fresh - claims, 14_909, "the netted face's backing has no owner (D16)");
+    assert_eq!(
+        fresh - claims,
+        14_909,
+        "the netted face's backing has no owner (D16)"
+    );
     assert_eq!(g.capital[L] as i128 + g.pnl[L], 37_591);
 }
 
@@ -1224,9 +1317,17 @@ fn gw14_site1_mid_refresh_before_s1_pays_is_the_recorded_departure() {
     b.refresh(S1).unwrap();
     b.refresh(L).unwrap();
     let f = indep(&mut b, "gw14");
-    assert_eq!(f.capital[L] as i128 + f.pnl[L], 37_591, "L's value is the honest one");
+    assert_eq!(
+        f.capital[L] as i128 + f.pnl[L],
+        37_591,
+        "L's value is the honest one"
+    );
     let (fresh, claims, _) = dom(&b, 1, true);
-    assert_eq!(fresh - claims, 64_909, "the netted face's backing has no owner (D16)");
+    assert_eq!(
+        fresh - claims,
+        64_909,
+        "the netted face's backing has no owner (D16)"
+    );
 }
 
 /// fix429 liveness (spec §11.1 D16): a gain waits only while its source domain's losers can still
@@ -1255,7 +1356,11 @@ fn gw15_gain_does_not_wait_once_no_loser_can_pay() {
     let f = indep(&mut b, "gw15 after L");
     assert!(!l_gain_pending(&b), "nothing more can arrive: L settles");
     assert_eq!((f.capital[L], f.pnl[L]), (0, 113_843));
-    assert_eq!(dom(&b, 0, false).0, 300_000, "capital + S1's 100,000 booked to (0,Long)");
+    assert_eq!(
+        dom(&b, 0, false).0,
+        300_000,
+        "capital + S1's 100,000 booked to (0,Long)"
+    );
 }
 
 mod prop {

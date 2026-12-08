@@ -45,7 +45,10 @@ fn proof_fix429_gain_kernel_keeps_unsupported_face() {
         support == 0 && remaining > 0 && face > remaining,
         "no support, face above the debt: the excess stays a pending claim (was burned)"
     );
-    kani::cover!(support == old_loss && old_loss > 0 && face > burn, "debt fully paid");
+    kani::cover!(
+        support == old_loss && old_loss > 0 && face > burn,
+        "debt fully paid"
+    );
 }
 
 /// `burn_all` (a Live gain without a source domain) is unchanged: the support-matched face plus
@@ -60,8 +63,7 @@ fn proof_fix429_gain_kernel_burn_all_unchanged() {
     kani::assume(support <= old_loss && burn <= face);
     let remaining = old_loss - support;
     let (burned, new_pnl) =
-        kani_kernel_gain_against_loss_after_support(face, burn, true, old_loss, remaining)
-            .unwrap();
+        kani_kernel_gain_against_loss_after_support(face, burn, true, old_loss, remaining).unwrap();
     let matched = burn.min(face);
     assert_eq!(burned, matched + (face - matched).saturating_sub(remaining));
     if remaining > 0 {
@@ -78,8 +80,10 @@ fn proof_fix429_gain_kernel_rejects_remaining_above_old_loss() {
     let remaining = kani::any::<u8>() as u128;
     let burn_all: bool = kani::any();
     kani::assume(remaining > old_loss);
-    assert!(kani_kernel_gain_against_loss_after_support(face, 0, burn_all, old_loss, remaining)
-        .is_err());
+    assert!(
+        kani_kernel_gain_against_loss_after_support(face, 0, burn_all, old_loss, remaining)
+            .is_err()
+    );
 }
 
 /// The pending rule, exactly: a gain waits iff the debt is cross-asset, losers are still in
@@ -105,18 +109,31 @@ fn proof_fix429_wait_rule_exact() {
         && (support < face.min(debt) || (claims != 0 && below_par));
     assert_eq!(waits, expected);
     if debt == 0 || !cross || !in_flight {
-        assert!(!waits, "nothing new can freeze an account without a cross-asset debt");
+        assert!(
+            !waits,
+            "nothing new can freeze an account without a cross-asset debt"
+        );
     }
     if cross && in_flight && face != 0 && debt != 0 && !waits {
         assert!(support >= face.min(debt));
         assert!(claims == 0 || !below_par);
     }
     kani::cover!(waits && support > 0, "partly backed: waits");
-    kani::cover!(waits && claims != 0 && below_par && support >= face.min(debt), "below par: waits");
-    kani::cover!(!waits && cross && in_flight && debt != 0 && face != 0, "backed at par: settles");
+    kani::cover!(
+        waits && claims != 0 && below_par && support >= face.min(debt),
+        "below par: waits"
+    );
+    kani::cover!(
+        !waits && cross && in_flight && debt != 0 && face != 0,
+        "backed at par: settles"
+    );
 }
 
-fn one_market() -> (MarketGroupV16HeaderAccount, [Market<u64>; 1], PortfolioAccountV16Account) {
+fn one_market() -> (
+    MarketGroupV16HeaderAccount,
+    [Market<u64>; 1],
+    PortfolioAccountV16Account,
+) {
     let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
     let mut header = MarketGroupV16HeaderAccount::new_dynamic([1; 32], cfg, 1, 0).unwrap();
     let mut markets = [Market::new(0u64, EngineAssetSlotV16Account::default())];
@@ -160,28 +177,71 @@ fn proof_fix429_gain_against_debt_view_path() {
             .deposit_fresh_counterparty_backing_not_atomic(1, backing, u64::MAX / 2)
             .unwrap();
     }
-    let fresh0_before = market.markets[0].engine.source_credit_long.fresh_reserved_backing_num.get();
-    let fresh1_before = market.markets[0].engine.source_credit_short.fresh_reserved_backing_num.get();
+    let fresh0_before = market.markets[0]
+        .engine
+        .source_credit_long
+        .fresh_reserved_backing_num
+        .get();
+    let fresh1_before = market.markets[0]
+        .engine
+        .source_credit_short
+        .fresh_reserved_backing_num
+        .get();
     let mut acct = PortfolioV16ViewMut::new(&mut account);
     let (support, burned) = market
         .kani_apply_signed_kf_delta_to_pnl(&mut acct, delta as i128, Some(1))
         .unwrap();
     let expected_support = delta.min(backing).min(debt);
-    assert_eq!(support, expected_support, "adf5cb64: fresh backing at rate 1, first claim");
-    assert_eq!(burned, expected_support, "only the support-matched face is burned");
-    assert_eq!(acct.header.pnl.get(), delta as i128 - debt as i128, "gain - debt, nothing wiped");
-    let fresh0 = market.markets[0].engine.source_credit_long.fresh_reserved_backing_num.get();
-    let fresh1 = market.markets[0].engine.source_credit_short.fresh_reserved_backing_num.get();
-    assert_eq!(fresh1_before - fresh1, expected_support * BOUND_SCALE, "consumed from the source");
+    assert_eq!(
+        support, expected_support,
+        "adf5cb64: fresh backing at rate 1, first claim"
+    );
+    assert_eq!(
+        burned, expected_support,
+        "only the support-matched face is burned"
+    );
+    assert_eq!(
+        acct.header.pnl.get(),
+        delta as i128 - debt as i128,
+        "gain - debt, nothing wiped"
+    );
+    let fresh0 = market.markets[0]
+        .engine
+        .source_credit_long
+        .fresh_reserved_backing_num
+        .get();
+    let fresh1 = market.markets[0]
+        .engine
+        .source_credit_short
+        .fresh_reserved_backing_num
+        .get();
+    assert_eq!(
+        fresh1_before - fresh1,
+        expected_support * BOUND_SCALE,
+        "consumed from the source"
+    );
     if attributed {
-        assert_eq!(fresh0 - fresh0_before, expected_support * BOUND_SCALE, "booked to the loss domain");
+        assert_eq!(
+            fresh0 - fresh0_before,
+            expected_support * BOUND_SCALE,
+            "booked to the loss domain"
+        );
     } else {
-        assert_eq!(fresh0, fresh0_before, "unattributable: junior residual, as before");
+        assert_eq!(
+            fresh0, fresh0_before,
+            "unattributable: junior residual, as before"
+        );
     }
     kani::cover!(
         expected_support > 0 && expected_support < debt && attributed,
         "support > 0 branch with a remaining loss, booked to the loss domain"
     );
-    kani::cover!(expected_support > 0 && delta > debt, "debt cured, a claim remains");
-    kani::cover!(backing == 0 && delta > debt, "no backing: the excess stays a claim");
+    kani::cover!(
+        expected_support > 0 && delta > debt,
+        "debt cured, a claim remains"
+    );
+    kani::cover!(
+        backing == 0 && delta > debt,
+        "no backing: the excess stays a claim"
+    );
 }
