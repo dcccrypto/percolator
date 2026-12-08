@@ -1703,9 +1703,11 @@ Implementations and public wrappers MUST test at least:
 
 ---
 
-## 11. Flagged departures from upstream (percolator-lean d5d3ee75)
+## 11. Flagged departures from upstream (percolator-lean 08abab6; entries below first written against d5d3ee75)
 
-These are the places where this engine knowingly differs from Toly's spec at percolator-lean
+These are the places where this engine knowingly differs from Toly's spec. The v2.2 launch line
+tracks percolator-lean `08abab6` (decision 8 Dec 2026); §11.1 at the end re-checks every entry
+against it and adds the new departures D10-D15. The entries themselves were written against
 `d5d3ee75` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`).
 First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee75`. The `d5d3ee75`
 delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
@@ -1859,3 +1861,103 @@ of maintenance (`proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded`), so u
 zero-margin dust leg has no counterpart. In ACTIVE, upstream's `Op 13` clears a leg whose side's OI was
 taken to 0 by ADL. Here that leg becomes a prior-epoch reset obligation settled by the crank and
 `FinalizeResetSide`.
+
+### 11.1 Re-check against percolator-lean 08abab6 (v2.2 launch rebase, 8 Dec 2026)
+
+Upstream range `d5d3ee75..08abab6` is six commits: `a603814` (Change 2: per-market bad-debt
+buffer, Ops 24/25, `deficitMode` and the ramp cooldown deleted), `d6d9c11` (`K_SCALE = 10_000`,
+keeper assumption, Proofs A-D, open spread cap decoupled), `dcf6996` (`openCapBps` to matchers,
+reduce-only OracleAmm exits unbanded), `06b4f17` (slim core: 21 ops, external funding hook, #24
+`insFronted` zeroed at resolve), `3b01d8a` (proof-only) and `08abab6` (#25 OracleAdapter funding
+gate/clamp and Op 13 cross-margin freshness, #30 OracleAmm `lpPfl` pin). Line refs below are
+`08abab6` `Percolator/Program.lean` unless another file is named. The full mapping is
+`v22launch-1208/out/port-plan-08abab6.md` (ops ledger).
+
+**Entries above, restated at 08abab6.**
+- **D1 / D7 (insurance fronting).** Upstream fronting is now live and insurance is fronting-only
+  (`maxFrontBps` up to 5000 on the funded markets; the ramp cooldown and the ADL==ONE gate are
+  deleted). Our optional bounded insurance fronting is percolator#419 / percolator-prog#820 (it drops
+  the ramp cooldown, writes unrepaid front off at resolve as #24 does, and keeps the ADL==ONE gate).
+  Until they land, D1 and D7 stand as written.
+- **D8 (insurance is first-loss).** Upstream now has a separate per-market bad-debt buffer that pays
+  bad debt first (`writeOffShortfall` charges `min(sf, buffer)`, :618-628), with its own frozen
+  authority (Ops 24/25). Insurance never pays bad debt. Ours: the per-domain insurance budget does the
+  buffer's job, so we have one pot where upstream has two. Whether to port the separate pot is open
+  (Khubair Q1). The sentence "written off ... `deficitMode`" in K3'' and D8 now refers to deleted
+  upstream code: upstream writes off through the buffer and, when the buffer is empty, D10.
+- **D9 (cross-margin principal draw).** Unchanged upstream; stands.
+- **K3 (no deficit latch).** Upstream deleted `deficitMode`. See D10 for what replaced it.
+- **K3'' window row.** Upstream deleted the Op 13 exit window (`06b4f17`, U6): `MIN_EXIT_WINDOW` is
+  no longer read and Op 13 needs no wait. Our tag 130 keeps `max(force_close_delay_slots, 10)`. Our
+  Recovery is one asset inside a Live market, so a grace period after the last good price still
+  protects absent owners. The 10-slot floor no longer has an upstream source. It stays as our own
+  choice.
+- **K3'' D8 row ("Op 13 settles ONLY the closed leg").** At 08abab6 Op 13 also refuses a
+  shortfall-producing clear unless every other open leg was refreshed in the same slot and its market
+  passed (#25.2). Our answer is D14.
+- **Not a departure (tag 64 kept).** Unchanged.
+
+**New departures.**
+
+**D10. No automatic wind-down when the first-loss pot is empty.** Upstream flips an ACTIVE market to
+WINDDOWN in the same instruction when a bad-debt charge leaves `buffer == 0` (:704-710); a just-wound-down
+market closes the bankrupt leg single-leg instead of running ADL (:1806-1812). Here an uncovered
+residual is socialised through the B index in bounded chunks and the market keeps trading. Recovery is
+declared only when no one can absorb the loss. Spec-compliant alternative: on an uncovered residual
+with the asset's insurance domain empty, move the asset to Recovery at once (Khubair Q2).
+
+**D11. Funding is computed on-chain, not supplied by the oracle authority.** Upstream deleted
+built-in funding (06b4f17). Op 4 accepts an external `(fundSign, fundE6)` only with `fundingCfg != 0`,
+bounded by `maxFund8hBps·dt` and the remaining move budget (:894-950). 08abab6 #25.1 fixes the
+adapter's inverted gate and adds the `dt` clamp (`OracleAdapter.lean:606-637`). Ours is the
+premium/skew rate computed by the wrapper, with `|rate| <= max_abs_funding_e9_per_slot` per accrual
+step (`v16.rs` funding checks in `accrue_asset_to_not_atomic`) and the price and funding budgets
+validated together by the solvency envelope (`validate_exact_solvency_envelope`). A zero cap means no
+funding. Spec-compliant alternative: take the rate as an oracle-authority input with upstream's cap
+(Khubair Q3; it makes the keeper a trusted rate source).
+
+**D12. The matcher execution band is not tied to `imBps - mmBps`, and reduce-only fills are banded.**
+Upstream caps the open spread at `openCapBps = imBps - mmBps` (:1218-1227, passed to matchers) and
+exempts reduce-only OracleAmm fills from the band (`dcf6996`). Ours bands every matcher fill at the
+per-asset `exec_band_bps` (default 500, max 10,000; wrapper tag 93). The band has a different job
+here: the engine uses `exec_price` only for trade notional and fee, and a position opens at the mark
+through K. A fill 5% above or below the mark leaves both accounts' capital and PnL exactly as a fill
+at the mark does (measured 8 Dec 2026 on e0f4a026). So a matcher's spread cannot cost a trader
+margin at entry, which is what upstream's `imBps - mmBps` cap guards. A matcher can charge a trader
+only through the fee channel, bounded by the engine's `max_trading_fee_bps` and the wrapper's
+per-asset `max_requested_fee_bps`. Spec-compliant alternative: refuse `exec_band_bps > im - mm`
+for opens and unband reduce-only fills (wrapper). Not needed for value safety; the reduce-only
+exemption stays a product question (rebase plan R10).
+
+**D13. The liquidation fee is a clamp, charged only out of capital.** Upstream charges
+`min(notional·liqFeeBps, freeCap + lockedMm)` (`handleLiquidate`). Ours is
+`clamp(ceil(N·bps/1e4), min_liquidation_abs, liquidation_fee_cap)` (`liquidation_fee_for_close`),
+charged as `min(fee, capital)` and not at all on negative PnL (`kernel_charge_account_fee`), after
+principal settlement. The config envelope also refuses fee settings that do not fit inside maintenance.
+The property upstream wants (a fee never becomes bad debt) holds: the fee never creates or grows a
+shortfall (`tests/r4_liquidation_fee_never_grows_shortfall.rs`, percolator#422). Spec-compliant
+alternative: none needed.
+
+**D14. Tag 130 settles every leg in place; upstream requires same-slot freshness.** Upstream 08abab6
+(#25.2, :1875-1887 with `checkAllLegsFreshLoop` :341-357) refuses a shortfall-producing Op 13 unless
+every other open leg was refreshed in the same slot and its market passed. Public issue percolator-lean
+#34 shows that check can block clearing a cross-margin account's dead leg. Our tag 130 (since
+percolator#421) runs the refresh crank's own all-legs K/F settlement before charging the shortfall.
+All assets live in one market account, so this needs no other account and no fresh oracle. It gives
+the same protection against selective bankruptcy without the liveness gap. Spec-compliant alternative:
+copy upstream's freshness refusal.
+
+**D15. No `K_SCALE`.** Upstream divides settlement by `POS_SCALE·K_SCALE` to stop post-ADL rounding
+bleed (`d6d9c11`, boring_52). Our K is exact (`price_delta·A`, `ADL_ONE = 1e15`) and each settlement
+carries its remainder (`k_rem_num` / `f_rem_num`). Measured bleed is 0 atoms over 2,000 +-step cycles
+after a non-exact haircut (`tests/r5_post_adl_reduced_side_bleed.rs`, percolator#423).
+Spec-compliant alternative: none needed.
+
+**Upstream changes with no counterpart here.**
+- The bad-debt buffer's orphan sweep at resolve (U8) and Ops 24/25: only with D8's alternative.
+- The Op 18 tombstone deleted: tag 13 `CloseSlab` already closes a drained Resolved market in one step.
+- OracleAmm `lpPfl` pin (#30): our matcher pins its LP (`percolator-match` `vamm.rs`, `lp_pda` checked on
+  every call) and the wrapper binds the matcher triple to the LP's signed config and sequence.
+- Lean opcode numbers, `EvtTag`s and Lean account layouts: no v2.2 program, SDK, keeper or indexer reads
+  them. Always write "Lean Op N" vs "tag N".
+- `MainnetFacts` removal and the proof-only commit `3b01d8a`: proofs only.
