@@ -1,0 +1,85 @@
+name: fuzz v2.2 (property rounds)
+
+# 2026-12-08 (v22dev/dev-prog, plan A5 scaffolding). The engine's property/fuzz suites hard-code
+# their case counts (ProptestConfig::with_cases), so PROPTEST_CASES cannot deepen them. What CAN
+# is fresh seeds: proptest draws new random inputs on every run (failures persist to
+# tests/*.proptest-regressions). This workflow runs the money-path property suites ROUNDS times,
+# with the O(N) invariant scans on (audit-scan) and the zero-copy fuzz facade on (fuzz), and uploads
+# any new regression seed so a red run is reproducible.
+#
+# Triggers: every push to the v2.2 base (3 rounds), workflow_dispatch (choose rounds), and a PR that
+# edits this file (self-test, 3 rounds).
+# NOTE: GitHub fires `schedule:` only from the DEFAULT branch (main). A true nightly needs this file
+# (with `ref:` pointing at the v2.2 base) on main; until then, dispatch it by hand or let base
+# pushes run it.
+on:
+  push:
+    branches: [sync/v22-engine-sync-514e416d, feat/v22-rebase-08abab6]
+  # self-test: a PR that edits this workflow runs it
+  pull_request:
+    branches: [sync/v22-engine-sync-514e416d]
+    paths: [".github/workflows/fuzz-v22.yml"]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Rounds of every suite (fresh random seeds each round)"
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+  # suites that read it (v21_funding_scale_*); the rest hard-code their cases
+  PROPTEST_CASES: "2000"
+  # money-path property suites (every one exists on the v2.2 base at ee9e9192)
+  SUITES: >-
+    v16_fuzzing rounding_residue_fuzz resolved_insolvent_fuzz backing_double_claim_fuzz
+    e299_loss_provenance s10_analogue_no_zero_effective_leg s10_analogue_recovery_pair_close
+    v22_band_rent sec_v22b_adv v21_funding_scale_solvency v21_funding_scale_adversarial
+    bankrupt_two_trade_close_residual_gap v16_lien_claim_rate p2b_lock_exits
+    k3_recovery_single_leg_close gh292_locked_liquidation_recovery
+
+jobs:
+  fuzz:
+    name: property rounds
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the property suites (fuzz + audit-scan)
+        run: |
+          args=""; for s in $SUITES; do args="$args --test $s"; done
+          cargo test --features "fuzz audit-scan" --no-run $args
+      - name: Run rounds
+        run: |
+          set -uo pipefail
+          ROUNDS="${{ github.event.inputs.rounds || '3' }}"
+          args=""; for s in $SUITES; do args="$args --test $s"; done
+          fail=0
+          for r in $(seq 1 "$ROUNDS"); do
+            echo "::group::round $r/$ROUNDS"
+            if ! cargo test --features "fuzz audit-scan" --no-fail-fast $args 2>&1 | tee "/tmp/fuzz-round-$r.log" | grep -E "^test result|FAILED|panicked"; then :; fi
+            if grep -qE "test result: FAILED|error: [0-9]+ targets? failed" "/tmp/fuzz-round-$r.log"; then
+              echo "::error::round $r failed — see the log and the uploaded proptest-regressions"
+              fail=1
+            fi
+            echo "::endgroup::"
+            [ "$fail" = 1 ] && break
+          done
+          exit $fail
+      - name: Upload new regression seeds and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-v22-regressions-${{ github.run_id }}
+          path: |
+            tests/*.proptest-regressions
+            /tmp/fuzz-round-*.log
