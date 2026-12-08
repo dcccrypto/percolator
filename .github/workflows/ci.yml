@@ -209,7 +209,7 @@ jobs:
       # What it actually buys, stated plainly so nobody mistakes it for more:
       #   - Kani still installs and the crate still codegens under cfg(kani)
       #   - the proof harnesses still compile (`--tests` builds the whole test target)
-      #   - the harnesses below still verify, and are still NON-VACUOUS (the six fix429
+      #   - the harnesses below still verify, and are still NON-VACUOUS (the seven fix429
       #     ones, percolator#429, are pure kernels: each measured under 2s locally)
       # What it does NOT buy: any assurance about the other ~238 harnesses.
       #
@@ -235,9 +235,10 @@ jobs:
             proof_fix429_gain_kernel_keeps_unsupported_face \
             proof_fix429_gain_kernel_burn_all_unchanged \
             proof_fix429_gain_kernel_rejects_remaining_above_old_loss \
-            proof_fix429_wait_rule_exact \
-            proof_fix429_r3_resolver_settles_only_backed_gains \
-            proof_fix429_r3_resolver_never_freezes_without_inflight_cross_debt
+            proof_fix429_r4_receivable_gate_exact \
+            proof_fix429_r4_routed_spend_rule_exact \
+            proof_fix429_r4_netting_routes_every_unbacked_atom \
+            proof_fix429_r4_router_conserves_and_pays_owed_first
           do
             echo "=== $H ==="
             # --features fuzz is REQUIRED: `--tests` builds every test target, and the

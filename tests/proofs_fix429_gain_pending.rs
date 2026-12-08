@@ -1,14 +1,17 @@
-//! fix429 (council gainfix429 M4): Kani harnesses for the changed K/F gain-against-loss branch,
-//! the refresh pending rule, and the view path that values a gain with upstream adf5cb64's
+//! fix429 (council gainfix429 M4; round 4: council gainfix429r3 M-new-4): Kani harnesses for the
+//! changed K/F gain-against-loss branch, the round-4 routed-receivable gate, netting split, spend
+//! rule and the shared payment router (full-width inputs where the kernel is linear), and the view path that values a gain with upstream adf5cb64's
 //! `source_domain_prospective_support_for_face` and books what it pays to the debt's loss domain.
 //! Small and bounded on purpose (u8 amounts): each covers the branch the council found unreached.
 #![cfg(kani)]
 
 use percolator::v16::{
-    kani_kernel_gain_against_loss_after_support, kani_kernel_kf_gain_waits_for_backing,
-    EngineAssetSlotV16Account, Market, MarketGroupV16HeaderAccount, MarketGroupV16ViewMut,
-    PortfolioAccountV16Account, PortfolioV16ViewMut, ProvenanceHeaderV16,
-    ProvenanceHeaderV16Account, V16Config, V16PodI128, V16PodU32, V16PodU64,
+    kani_kernel_gain_against_loss_after_support, kani_kernel_kf_netting_receivable,
+    kani_kernel_kf_receivable_gate, kani_kernel_kf_receivable_route,
+    kani_kernel_kf_routed_spend_allowed, EngineAssetSlotV16Account, Market,
+    MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, PortfolioAccountV16Account,
+    PortfolioV16ViewMut, ProvenanceHeaderV16, ProvenanceHeaderV16Account, V16Config, V16PodI128,
+    V16PodU32, V16PodU64, KF_RECEIVABLE_SLOTS,
 };
 use percolator::BOUND_SCALE;
 
@@ -86,117 +89,141 @@ fn proof_fix429_gain_kernel_rejects_remaining_above_old_loss() {
     );
 }
 
-/// The pending rule, exactly: a gain waits iff the debt is cross-asset, losers are still in
-/// flight, and it would pay the debt with less than min(face, debt) of real backing or below par
-/// on a domain that carries claims. Liveness side: no debt, a same-asset/unattributable debt, or
-/// nothing in flight never waits; a gain that does settle pays min(face, debt) at par.
+/// fix429 r4: the routed-receivable gate, EXACTLY, on full-width inputs (any asset indices, any
+/// stale count). Routed iff Live, no payout snapshot, a single loss domain of ANOTHER asset, and a
+/// loser of the source domain still stale. `kf_receivable_dest` feeds it exactly these stored
+/// inputs (mutants on those reads: out/fix429-logs/r4/mutants).
 #[kani::proof]
-fn proof_fix429_wait_rule_exact() {
-    let cross: bool = kani::any();
-    let in_flight: bool = kani::any();
-    let face = kani::any::<u8>() as u128;
-    let debt = kani::any::<u8>() as u128;
-    let support = kani::any::<u8>() as u128;
-    let below_par: bool = kani::any();
-    let rate = if below_par { RATE_ONE - 1 } else { RATE_ONE };
-    let claims = kani::any::<u8>() as u128;
-    let waits =
-        kani_kernel_kf_gain_waits_for_backing(cross, in_flight, face, debt, support, rate, claims);
-    let expected = cross
-        && in_flight
-        && face != 0
-        && debt != 0
-        && (support < face.min(debt) || (claims != 0 && below_par));
-    assert_eq!(waits, expected);
-    if debt == 0 || !cross || !in_flight {
-        assert!(
-            !waits,
-            "nothing new can freeze an account without a cross-asset debt"
-        );
-    }
-    if cross && in_flight && face != 0 && debt != 0 && !waits {
-        assert!(support >= face.min(debt));
-        assert!(claims == 0 || !below_par);
-    }
-    kani::cover!(waits && support > 0, "partly backed: waits");
+fn proof_fix429_r4_receivable_gate_exact() {
+    let live: bool = kani::any();
+    let snap: bool = kani::any();
+    let source_asset: usize = kani::any();
+    let has_dest: bool = kani::any();
+    let dest_asset: usize = kani::any();
+    let stale: u64 = kani::any();
+    let dest = if has_dest { Some(dest_asset) } else { None };
+    let routed = kani_kernel_kf_receivable_gate(live, snap, source_asset, dest, stale);
+    assert_eq!(
+        routed,
+        live && !snap && has_dest && dest_asset != source_asset && stale != 0
+    );
+    kani::cover!(routed, "cross-asset debt, losers in flight: routed");
     kani::cover!(
-        waits && claims != 0 && below_par && support >= face.min(debt),
-        "below par: waits"
+        !routed && live && !snap && has_dest && dest_asset == source_asset && stale != 0,
+        "same-asset reversal: not routed"
     );
     kani::cover!(
-        !waits && cross && in_flight && debt != 0 && face != 0,
-        "backed at par: settles"
+        !routed && live && !snap && has_dest && dest_asset != source_asset && stale == 0,
+        "no loser left to pay: not routed"
+    );
+    kani::cover!(
+        !routed && !has_dest && live && !snap && stale != 0,
+        "unattributable: not routed"
     );
 }
 
-/// fix429 r3: the shared resolver composed with the settlement kernel it guards. For a gain of
-/// `face` (credited at par: its prospective support is at most the face) arriving at a
-/// cross-asset debt while the source domain's losers are in flight, the resolver keeps the gain
-/// PENDING exactly when settling it now would net some UNBACKED face against the debt (the
-/// refresh-order gain wipe); a gain it lets settle pays the debt only with real backing (the
-/// unsupported face that nets is 0) and the account gains exactly what the backing paid plus the
-/// face it keeps (value moves, never appears). So the gain is resolved only when its matching
-/// loss is actually paid, and a pending gain is never burned or netted (the caller returns
-/// before the kernel; `apply_account_kf_settlement_entry`).
+/// fix429 r4: the routed spend rule exactly (full width): a routed netting never spends a domain's
+/// backing below par while the domain carries claims; an unrouted one is unchanged.
 #[kani::proof]
-fn proof_fix429_r3_resolver_settles_only_backed_gains() {
-    let face = kani::any::<u8>() as u128;
-    let debt = kani::any::<u8>() as u128;
-    let support = kani::any::<u8>() as u128;
-    let claims = kani::any::<u8>() as u128;
-    kani::assume(face != 0 && debt != 0 && support <= face);
-    let pending =
-        kani_kernel_kf_gain_waits_for_backing(true, true, face, debt, support, RATE_ONE, claims);
-    // what the settlement would do now (rate 1: the face burned for the support is the support)
+fn proof_fix429_r4_routed_spend_rule_exact() {
+    let routed: bool = kani::any();
+    let rate: u128 = kani::any();
+    let claims: u128 = kani::any();
+    let allowed = kani_kernel_kf_routed_spend_allowed(routed, rate, claims);
+    assert_eq!(allowed, !routed || claims == 0 || rate >= RATE_ONE);
+    kani::cover!(!allowed, "routed below par: nothing spent");
+    kani::cover!(allowed && routed && claims != 0, "routed at par: spends");
+}
+
+/// fix429 r4: the gain-against-debt netting composed with the receivable it records (the exact
+/// arithmetic of `apply_signed_kf_delta_to_pnl`, rate 1). Whatever part of `min(face, debt)` real
+/// backing does not pay is EXACTLY the receivable: every atom of the debt the gain cures is either
+/// paid now from backing or owed to the loss domain by the source domain's losers (nothing netted
+/// is left without an owner), the face is never burned beyond the backing it drew, and the account
+/// ends at exactly `face - debt` (value moves, never appears). Unrouted, no receivable.
+#[kani::proof]
+fn proof_fix429_r4_netting_routes_every_unbacked_atom() {
+    let face = kani::any::<u64>() as u128;
+    let debt = kani::any::<u64>() as u128;
+    let support = kani::any::<u64>() as u128;
+    let routed: bool = kani::any();
+    kani::assume(support <= face);
     let consumed = support.min(debt);
     let remaining = debt - consumed;
     let (burned, new_pnl) =
         kani_kernel_gain_against_loss_after_support(face, consumed, false, debt, remaining)
             .unwrap();
-    let unbacked_netted = (face - burned).min(remaining);
+    let receivable = kani_kernel_kf_netting_receivable(routed, face - burned, remaining);
+    assert_eq!(burned, consumed, "only the backed face is burned");
     assert_eq!(
-        pending,
-        unbacked_netted != 0,
-        "pending exactly when settling would net unbacked face"
+        new_pnl,
+        face as i128 - debt as i128,
+        "value moves, never appears"
     );
-    if !pending {
-        assert_eq!(unbacked_netted, 0);
+    if routed {
         assert_eq!(
-            new_pnl + debt as i128,
-            face as i128,
-            "value moves, never appears"
+            consumed + receivable,
+            face.min(debt),
+            "every cured atom is paid or owed"
         );
-        assert!(
-            remaining == 0 || burned == face,
-            "a remaining debt only once the whole face is spent"
-        );
+    } else {
+        assert_eq!(receivable, 0);
     }
-    kani::cover!(pending && support > 0, "partly backed: pending");
-    kani::cover!(pending && support == 0, "unbacked: pending");
-    kani::cover!(!pending && face > debt, "debt paid, claim remains");
-    kani::cover!(!pending && face < debt, "whole face backed, debt remains");
+    kani::cover!(
+        routed && receivable != 0 && consumed != 0,
+        "partly backed: rest routed"
+    );
+    kani::cover!(
+        routed && receivable == debt && debt != 0,
+        "unbacked: whole debt routed"
+    );
+    kani::cover!(
+        routed && receivable == 0 && debt != 0,
+        "fully backed: nothing routed"
+    );
 }
 
-/// fix429 r3: liveness side of the resolver. Without a cross-asset debt, or with no loser of the
-/// source domain still in flight, nothing is held pending (an account cannot be frozen by a
-/// payment that can no longer arrive; two insolvent accounts never deadlock).
+/// fix429 r4: THE shared payment router's split (any payment, any receivables, any open set):
+/// conserves the payment exactly, pays no entry above what it is owed and nothing to a closed
+/// destination, and leaves something for the source domain only once every open receivable is
+/// paid in full (receivables are senior to the domain's own claimants for the routed face).
 #[kani::proof]
-fn proof_fix429_r3_resolver_never_freezes_without_inflight_cross_debt() {
-    let cross: bool = kani::any();
-    let in_flight: bool = kani::any();
-    let face = kani::any::<u8>() as u128;
-    let debt = kani::any::<u8>() as u128;
-    let support = kani::any::<u8>() as u128;
-    let claims = kani::any::<u8>() as u128;
-    let below_par: bool = kani::any();
-    let rate = if below_par { RATE_ONE - 1 } else { RATE_ONE };
-    kani::assume(!cross || !in_flight || debt == 0 || face == 0);
-    assert!(!kani_kernel_kf_gain_waits_for_backing(
-        cross, in_flight, face, debt, support, rate, claims
-    ));
+#[kani::unwind(5)]
+fn proof_fix429_r4_router_conserves_and_pays_owed_first() {
+    let amount = kani::any::<u64>() as u128;
+    let mut owed = [0u128; KF_RECEIVABLE_SLOTS];
+    let mut open = [false; KF_RECEIVABLE_SLOTS];
+    for i in 0..KF_RECEIVABLE_SLOTS {
+        owed[i] = kani::any::<u64>() as u128;
+        open[i] = kani::any();
+    }
+    let (paid, left) = kani_kernel_kf_receivable_route(amount, owed, open);
+    let mut total = left;
+    for i in 0..KF_RECEIVABLE_SLOTS {
+        assert!(paid[i] <= owed[i]);
+        if !open[i] {
+            assert_eq!(paid[i], 0);
+        }
+        if left != 0 && open[i] {
+            assert_eq!(
+                paid[i], owed[i],
+                "something left only once every open entry is paid"
+            );
+        }
+        total += paid[i];
+    }
+    assert_eq!(total, amount, "conserved exactly");
     kani::cover!(
-        cross && !in_flight && debt != 0 && face != 0 && support == 0,
-        "losers gone: settles unbacked"
+        left == 0 && paid[0] != 0 && paid[1] != 0,
+        "payment split over two entries"
+    );
+    kani::cover!(
+        left != 0 && paid[0] != 0,
+        "receivable paid, rest to the domain"
+    );
+    kani::cover!(
+        !open[0] && owed[0] != 0 && paid[1] != 0,
+        "closed destination skipped"
     );
 }
 

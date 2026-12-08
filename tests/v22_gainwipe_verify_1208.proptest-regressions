@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc df411ae6391adaf5438036a5eb0d7e8b660d999e1c2d8031c3c0963706cfe6f8 # shrinks to l_dep = 200000, falls = 5, rises = 1, paid_raw = 0, with_w = false, mid = None, evs = [], recover = None, deposit = Some((10000, 0)), ins0 = 1000000
+cc ccabfbc1839e0d392c225616684e43a71dea4a279036386960de4c62cdd5e500 # shrinks to l_dep = 200000, falls = 6, rises = 2, paid_raw = 1, with_w = false, mid = Some(Refresh(0)), evs = [SettleB(0, 0)], recover = None, deposit = None, ins0 = 1000000
+cc 7de04289ed9f85eddd2c1ad382aacb6bccd8c0fe658442da5d46ce2380e87e2a # shrinks to l_dep = 200000, falls = 8, rises = 3, paid_raw = 1, with_w = false, mid = Some(Refresh(2)), evs = [], recover = None, deposit = None, ins0 = 1000000
+cc 7375a9fd5ae4affd0f2d90f76ea750a71267d92cfc89b21a8ccc90516788761d # shrinks to l_dep = 200000, falls = 6, rises = 1, paid_raw = 0, with_w = false, mid = None, evs = [Liquidate(0, 0)], recover = None, deposit = Some((10000, 1)), ins0 = 1000000
