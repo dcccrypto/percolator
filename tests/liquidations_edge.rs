@@ -321,7 +321,8 @@ fn liq_edge_flat_account_is_refused() {
     let mut g = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
     let mut fv = PortfolioV16ViewMut::new(&mut flat);
     g.deposit_not_atomic(&mut fv, 1_000).unwrap();
-    let out = g.liquidate_account_s1a_exempt_not_atomic(&mut fv, LiquidationRequestV16 { asset_index: 0 });
+    let out = g
+        .liquidate_account_s1a_exempt_not_atomic(&mut fv, LiquidationRequestV16 { asset_index: 0 });
     assert_eq!(
         out.unwrap_err(),
         V16Error::InvalidLeg,

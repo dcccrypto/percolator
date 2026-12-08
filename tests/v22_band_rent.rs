@@ -926,7 +926,10 @@ fn band_liq_pending_blocks_advance_until_liquidated_then_no_bad_debt() {
                 assert_eq!(w.asset().band_epoch, e, "liq-pending blocks (I-B3)");
                 let out = w
                     .with(i, |m, a| {
-                        m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                        m.liquidate_account_s1a_exempt_not_atomic(
+                            a,
+                            LiquidationRequestV16 { asset_index: 0 },
+                        )
                     })
                     .unwrap();
                 assert_eq!(
@@ -1000,7 +1003,10 @@ fn band_liq_pending_blocks_advance_even_after_the_leg_was_certified() {
             );
             let out = w
                 .with(0, |m, a| {
-                    m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                    m.liquidate_account_s1a_exempt_not_atomic(
+                        a,
+                        LiquidationRequestV16 { asset_index: 0 },
+                    )
                 })
                 .unwrap();
             assert_eq!(
@@ -1997,7 +2003,10 @@ fn sec_lunge(
         if cert.certified_liq_deficit != 0 {
             let out = w
                 .with(i, |m, a| {
-                    m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                    m.liquidate_account_s1a_exempt_not_atomic(
+                        a,
+                        LiquidationRequestV16 { asset_index: 0 },
+                    )
                 })
                 .map_err(|e| format!("liq blocker {e:?}"))?;
             assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0),
@@ -2043,7 +2052,10 @@ fn sec_lunge(
     if cert.certified_liq_deficit != 0 {
         let out = w
             .with(0, |m, a| {
-                m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                m.liquidate_account_s1a_exempt_not_atomic(
+                    a,
+                    LiquidationRequestV16 { asset_index: 0 },
+                )
             })
             .map_err(|e| format!("liq {e:?}"))?;
         assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0),
@@ -2518,7 +2530,10 @@ fn sec3_does_an_ordinary_liquidation_also_scale_a() {
     if cert.certified_liq_deficit != 0 {
         let out = w
             .with(0, |m, a| {
-                m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                m.liquidate_account_s1a_exempt_not_atomic(
+                    a,
+                    LiquidationRequestV16 { asset_index: 0 },
+                )
             })
             .unwrap();
         let a = w.asset();

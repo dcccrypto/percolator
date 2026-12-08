@@ -196,12 +196,14 @@ fn run_lapsed_after_liquidation(loser_first: bool) -> Result<WindDown, String> {
         w.step(0, px, 0);
     }
     let crank = |w: &mut World, i: usize| -> Result<(), String> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.crank_s1a_exempt(i))).map_err(|_| {
-            format!(
-                "crank of account {i} failed at slot {} (loser_first={loser_first})",
-                w.slot
-            )
-        })
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.crank_s1a_exempt(i))).map_err(
+            |_| {
+                format!(
+                    "crank of account {i} failed at slot {} (loser_first={loser_first})",
+                    w.slot
+                )
+            },
+        )
     };
     if loser_first {
         crank(&mut w, 0)?;

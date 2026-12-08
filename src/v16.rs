@@ -22470,9 +22470,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     // would roll the declaration back on SVM, so the account never
                     // moves. Convert it to progress -- but ONLY when this same call
                     // left a complete Recovery marker behind.
-                    if let Err(error) =
-                        self.liquidate_account_inner_not_atomic(account, counterparty, liq, enforce_s1a)
-                    {
+                    if let Err(error) = self.liquidate_account_inner_not_atomic(
+                        account,
+                        counterparty,
+                        liq,
+                        enforce_s1a,
+                    ) {
                         let mode = decode_market_mode(self.header.mode)?;
                         let reason = self.header.recovery_reason.try_to_runtime()?;
                         return V16Core::kernel_commit_declared_liquidation_recovery(
@@ -26275,7 +26278,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // (Lean has no unilateral solvent close; owner exits are bilateral trades), so at unit
         // `A` it may not leave the opposite side haircut. Close through the matcher instead.
         if enforce_s1a {
-            self.require_s1a_unilateral_close_admitted(request.asset_index, leg.side, reduce_q, false)?;
+            self.require_s1a_unilateral_close_admitted(
+                request.asset_index,
+                leg.side,
+                reduce_q,
+                false,
+            )?;
         }
         self.reduce_position(account, request.asset_index, reduce_q)?;
         // The entry validation and canonical reduction establish the core preconditions. The

@@ -244,7 +244,10 @@ impl World {
     fn liquidate_unilateral_fixture(&mut self) -> Result<LiquidationOutcomeV16, V16Error> {
         let mut market = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
         let mut tv = PortfolioV16ViewMut::new(&mut self.trader);
-        market.liquidate_account_s1a_exempt_not_atomic(&mut tv, LiquidationRequestV16 { asset_index: 0 })
+        market.liquidate_account_s1a_exempt_not_atomic(
+            &mut tv,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
     }
 }
 
@@ -392,7 +395,10 @@ fn f2_a104_unilateral_clean_liquidation_is_refused_and_the_asset_stays_open() {
     open_new_short(&mut w).expect("no latch: the refused instruction reverts on SVM");
     // the plain auto-crank (wrapper tag 5 without the vault LP) refuses the same close
     let mut c = world();
-    assert_eq!(c.crank_to_liquidation_result(None), Err(V16Error::NonProgress));
+    assert_eq!(
+        c.crank_to_liquidation_result(None),
+        Err(V16Error::NonProgress)
+    );
     assert_eq!(c.a(), (ADL_ONE, ADL_ONE));
 }
 
@@ -487,7 +493,11 @@ fn f2_counterparty_without_an_opposite_leg_falls_back_to_the_unilateral_close() 
     std::mem::swap(&mut fb.lp, &mut fb.l2);
     let ou = uni.liquidate_unilateral_fixture().unwrap();
     let mut refused = fb.fork();
-    assert_eq!(refused.liquidate(true), Err(V16Error::NonProgress), "A1-04: S1(a) refusal");
+    assert_eq!(
+        refused.liquidate(true),
+        Err(V16Error::NonProgress),
+        "A1-04: S1(a) refusal"
+    );
     assert_eq!(refused.a(), (ADL_ONE, ADL_ONE));
     let of = fb.liquidate_unilateral_fixture().unwrap();
     assert_eq!(of, ou);
@@ -678,7 +688,9 @@ impl World {
                     S10_MAX_MOVES_PER_INSTRUCTION,
                 )
             }
-            None if s1a_exempt => market.permissionless_auto_crank_s1a_exempt_not_atomic(&mut tv, work),
+            None if s1a_exempt => {
+                market.permissionless_auto_crank_s1a_exempt_not_atomic(&mut tv, work)
+            }
             None => market.permissionless_auto_crank_s10_not_atomic(
                 &mut tv,
                 work,
@@ -776,8 +788,14 @@ fn f2_auto_crank_counterparty_bound_to_another_asset_is_ignored() {
     // ran the unilateral close). The counterparty is never touched.
     let mut other = base.fork();
     let mut plain = base.fork();
-    assert_eq!(other.crank_to_liquidation_result(Some(1)), Err(V16Error::NonProgress));
-    assert_eq!(plain.crank_to_liquidation_result(None), Err(V16Error::NonProgress));
+    assert_eq!(
+        other.crank_to_liquidation_result(Some(1)),
+        Err(V16Error::NonProgress)
+    );
+    assert_eq!(
+        plain.crank_to_liquidation_result(None),
+        Err(V16Error::NonProgress)
+    );
     assert_eq!(other.a(), (ADL_ONE, ADL_ONE));
     assert_eq!(other.a(), plain.a());
     assert_eq!(
@@ -821,7 +839,10 @@ fn f2_b_stale_counterparty_falls_back_without_failing_the_liquidation() {
     // not the counterparty's BStale), so the counterparty's state still decides nothing.
     let mut refused = fb.fork();
     assert_eq!(refused.liquidate(true), Err(V16Error::NonProgress));
-    assert!(bytemuck_eq(&refused.lp, &lp0), "counterparty untouched by the refusal");
+    assert!(
+        bytemuck_eq(&refused.lp, &lp0),
+        "counterparty untouched by the refusal"
+    );
     let of = fb
         .liquidate_unilateral_fixture()
         .expect("a B-stale counterparty must not revert the liquidation");

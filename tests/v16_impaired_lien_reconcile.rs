@@ -205,8 +205,11 @@ impl World {
 
     fn liquidate(&mut self, i: usize, asset: usize) -> V16Result<()> {
         self.on(i, |m, a| {
-            m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: asset })
-                .map(|_| ())
+            m.liquidate_account_s1a_exempt_not_atomic(
+                a,
+                LiquidationRequestV16 { asset_index: asset },
+            )
+            .map(|_| ())
         })
     }
 

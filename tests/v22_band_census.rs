@@ -511,7 +511,10 @@ fn census_liquidation_partial_full_rebalance_and_adl_wind_down() {
                 let before = w.leg(i).basis_pos_q.unsigned_abs();
                 let out = w
                     .one(i, |m, a| {
-                        m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                        m.liquidate_account_s1a_exempt_not_atomic(
+                            a,
+                            LiquidationRequestV16 { asset_index: 0 },
+                        )
                     })
                     .unwrap();
                 assert_eq!(

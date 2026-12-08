@@ -3680,7 +3680,10 @@ fn v16_post_quantity_adl_bankrupt_effective_full_close_stays_live() {
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let outcome = market
-        .liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 0 })
+        .liquidate_account_s1a_exempt_not_atomic(
+            &mut short,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
         .expect("the full live exposure must remain liquidatable after quantity ADL");
 
     assert_eq!(outcome.closed_q, OPEN_Q - REDUCTION_Q);
@@ -5090,7 +5093,10 @@ fn v16_exact_oi_liquidation_close_starts_reset_for_adl_basis_residue() {
         )
         .unwrap();
     let outcome = market
-        .liquidate_account_s1a_exempt_not_atomic(&mut survivor, LiquidationRequestV16 { asset_index: 0 })
+        .liquidate_account_s1a_exempt_not_atomic(
+            &mut survivor,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
         .unwrap();
 
     // The close exhausts effective OI on both sides; the residue reset that
@@ -7026,7 +7032,10 @@ fn v16_public_liquidation_on_unfunded_domain_cannot_drain_shared_insurance() {
     let vault_before = market.header.vault.get();
 
     let out = market
-        .liquidate_account_s1a_exempt_not_atomic(&mut account, LiquidationRequestV16 { asset_index: 0 })
+        .liquidate_account_s1a_exempt_not_atomic(
+            &mut account,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
         .expect("liquidation should progress by booking residual, not draining other domains");
 
     assert_eq!(out.insurance_used, 0);
@@ -7117,7 +7126,10 @@ fn v16_liquidation_engine_selects_healthy_partial_before_margin_floor() {
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut account = PortfolioV16ViewMut::new(&mut account_header);
     let out = market
-        .liquidate_account_s1a_exempt_not_atomic(&mut account, LiquidationRequestV16 { asset_index: 0 })
+        .liquidate_account_s1a_exempt_not_atomic(
+            &mut account,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
         .unwrap();
 
     assert_eq!(out.closed_q, EXPECTED_CLOSE_Q); // 981, NOT 10_000 (full close)
@@ -7207,7 +7219,10 @@ fn maintenance_boundary_liquidation(capital: u128) -> (Result<percolator::Liquid
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut account = PortfolioV16ViewMut::new(&mut account_header);
-    let out = market.liquidate_account_s1a_exempt_not_atomic(&mut account, LiquidationRequestV16 { asset_index: 0 });
+    let out = market.liquidate_account_s1a_exempt_not_atomic(
+        &mut account,
+        LiquidationRequestV16 { asset_index: 0 },
+    );
     (out, account.header.capital.get())
 }
 
@@ -14740,8 +14755,10 @@ fn v16_liquidation_of_unattributed_deficit_never_charges_the_surviving_domain() 
         let insurance_before = market.header.insurance.get();
         let vault_before = market.header.vault.get();
         let asset1_before = markets_snapshot(&market, 1);
-        let outcome =
-            market.liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 1 });
+        let outcome = market.liquidate_account_s1a_exempt_not_atomic(
+            &mut short,
+            LiquidationRequestV16 { asset_index: 1 },
+        );
         let asset1_after = markets_snapshot(&market, 1);
         assert!(
             !asset1_after.close_ledger_side_1_touched && !asset1_before.close_ledger_side_1_touched,
@@ -16836,7 +16853,10 @@ fn v16_issue289_forfeited_bankruptcy_claim_recredits_paired_insurance_at_termina
     }
     market.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(FINAL_PRICE);
     let liq = market
-        .liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 0 })
+        .liquidate_account_s1a_exempt_not_atomic(
+            &mut short,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
         .expect("the bankrupt short must be liquidatable");
     // Short lost 30M on 10M capital: insurance on the winner-side domain funds 20M.
     assert_eq!(liq.insurance_used, 20_000_000);
@@ -17616,7 +17636,10 @@ fn gh292_drive<R>(
     open_unattributed_deficit(&mut market, &mut long, &mut short);
     assert_eq!(short.header.liquidation_lock, 1);
     // Liquidation may legitimately return Err(RecoveryRequired) under an escalating fix.
-    let _ = market.liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 1 });
+    let _ = market.liquidate_account_s1a_exempt_not_atomic(
+        &mut short,
+        LiquidationRequestV16 { asset_index: 1 },
+    );
     for _ in 0..4 {
         let slot = market.header.current_slot.get();
         let _ = market.permissionless_auto_crank_not_atomic(
@@ -17746,8 +17769,19 @@ fn gh302_292_fixture_stays_live_on_liquidation_and_trade_routes() {
             market.header.bankruptcy_hlock_active, market.header.negative_pnl_account_count.get(),
             market.header.pnl_pos_tot.get(), long.header.pnl.get(), short.header.pnl.get());
         if route == 0 {
-            let r = market.liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 1 });
-            println!("liq -> {:?} mode={} reason={:?} short legs_empty={} short pnl={} lock={}", r.map(|o| o.insurance_used), market.header.mode, market.header.recovery_reason.try_to_runtime().unwrap(), active_bitmap_is_empty(short.header.active_bitmap.map(V16PodU64::get)), short.header.pnl.get(), short.header.liquidation_lock);
+            let r = market.liquidate_account_s1a_exempt_not_atomic(
+                &mut short,
+                LiquidationRequestV16 { asset_index: 1 },
+            );
+            println!(
+                "liq -> {:?} mode={} reason={:?} short legs_empty={} short pnl={} lock={}",
+                r.map(|o| o.insurance_used),
+                market.header.mode,
+                market.header.recovery_reason.try_to_runtime().unwrap(),
+                active_bitmap_is_empty(short.header.active_bitmap.map(V16PodU64::get)),
+                short.header.pnl.get(),
+                short.header.liquidation_lock
+            );
         } else {
             market.execute_trade_with_fee_loss_stale_scoped_not_atomic(&mut long, &mut short,
                 TradeRequestV16 { asset_index: 1, size_q: -signed_q(SIZE_Q), exec_price: 100, fee_bps: 0 }, true).unwrap();
@@ -17798,7 +17832,10 @@ fn att302_run(route: u8, ins_domain: Option<(usize, u128)>, honest: bool) -> (u8
     }
     let ins0 = market.header.insurance.get();
     if route == 0 {
-        let _ = market.liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 1 });
+        let _ = market.liquidate_account_s1a_exempt_not_atomic(
+            &mut short,
+            LiquidationRequestV16 { asset_index: 1 },
+        );
     } else {
         market.execute_trade_with_fee_loss_stale_scoped_not_atomic(&mut long, &mut short,
             TradeRequestV16 { asset_index: 1, size_q: -signed_q(SIZE_Q), exec_price: 100, fee_bps: 0 }, true).unwrap();
@@ -19435,7 +19472,10 @@ fn v16_legless_asset_after_bankrupt_liquidation_of_last_leg_resets() {
     let mut short = PortfolioV16ViewMut::new(&mut short_header);
     let mut long = PortfolioV16ViewMut::new(&mut long_header);
     let outcome = market
-        .liquidate_account_s1a_exempt_not_atomic(&mut short, LiquidationRequestV16 { asset_index: 0 })
+        .liquidate_account_s1a_exempt_not_atomic(
+            &mut short,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
         .unwrap();
     assert_eq!(
         (

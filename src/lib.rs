@@ -14,7 +14,9 @@ extern crate kani;
 
 // A1-04: the S1(a)-exempt fixture entry points must never be compiled into a program.
 #[cfg(all(feature = "s1a-exempt-test-support", target_os = "solana"))]
-compile_error!("feature `s1a-exempt-test-support` is test support only; never build a program with it");
+compile_error!(
+    "feature `s1a-exempt-test-support` is test support only; never build a program with it"
+);
 
 pub const POS_SCALE: u128 = 1_000_000;
 pub const ADL_ONE: u128 = 1_000_000_000_000_000;

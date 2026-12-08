@@ -62,8 +62,9 @@ fn market_fixture(init_price: u64) -> (Header, Markets) {
 }
 
 fn account(seed: u8) -> Acct {
-    let header =
-        ProvenanceHeaderV16Account::from_runtime(&ProvenanceHeaderV16::new([1; 32], [seed; 32], [3; 32]));
+    let header = ProvenanceHeaderV16Account::from_runtime(&ProvenanceHeaderV16::new(
+        [1; 32], [seed; 32], [3; 32],
+    ));
     let _ = v16_domain_count_for_market_slots(1).unwrap();
     let mut a = PortfolioAccountV16Account::default();
     a.init_empty_in_place(header).unwrap();
@@ -118,7 +119,13 @@ fn tag44(h: &mut Header, m: &mut Markets, a: &mut Acct, reduce_q: u128) -> Resul
     let mut market = MarketGroupV16ViewMut::new(h, m);
     let mut v = PortfolioV16ViewMut::new(a);
     market
-        .rebalance_reduce_position_not_atomic(&mut v, RebalanceRequestV16 { asset_index: 0, reduce_q })
+        .rebalance_reduce_position_not_atomic(
+            &mut v,
+            RebalanceRequestV16 {
+                asset_index: 0,
+                reduce_q,
+            },
+        )
         .map(|o| o.reduced_q)
 }
 
@@ -142,7 +149,9 @@ fn liquidate(
 
 fn accrue(h: &mut Header, m: &mut Markets, slot: u64, price: u64) {
     let mut market = MarketGroupV16ViewMut::new(h, m);
-    market.accrue_asset_to_not_atomic(0, slot, price, 0, true).unwrap();
+    market
+        .accrue_asset_to_not_atomic(0, slot, price, 0, true)
+        .unwrap();
     market.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(price);
 }
 
@@ -245,11 +254,23 @@ impl World {
         }
         trade(&mut h, &mut m, &mut trader, &mut lp, sq(LOT)).unwrap();
         trade(&mut h, &mut m, &mut l2, &mut s2, sq(LOT)).unwrap();
-        World { h, m, trader, lp, l2, s2 }
+        World {
+            h,
+            m,
+            trader,
+            lp,
+            l2,
+            s2,
+        }
     }
 
     fn equities(&self) -> [i128; 4] {
-        [equity(&self.trader), equity(&self.lp), equity(&self.l2), equity(&self.s2)]
+        [
+            equity(&self.trader),
+            equity(&self.lp),
+            equity(&self.l2),
+            equity(&self.s2),
+        ]
     }
 
     fn refresh_others(&mut self) {
@@ -279,8 +300,14 @@ fn solvent_liquidatable(w: &mut World) -> bool {
     match liquidate(&mut w.h, &mut w.m, &mut w.trader, Some(&mut w.lp)) {
         Err(V16Error::NonProgress) => false,
         Ok(o) => {
-            assert_eq!((o.insurance_used, o.residual_booked, o.explicit_loss), (0, 0, 0));
-            assert!(o.closed_q > 0 && o.closed_q < LOT, "a partial clean close: {o:?}");
+            assert_eq!(
+                (o.insurance_used, o.residual_booked, o.explicit_loss),
+                (0, 0, 0)
+            );
+            assert!(
+                o.closed_q > 0 && o.closed_q < LOT,
+                "a partial clean close: {o:?}"
+            );
             true
         }
         Err(e) => panic!("unexpected liquidation result: {e:?}"),
@@ -315,14 +342,35 @@ fn a104_one_unit_tag44_reduce_at_unit_a_does_not_freeze_opens() {
     let r = tag44(&mut w.h, &mut w.m, &mut w.trader, POS_SCALE);
     let (a_long, a_short) = a_sides(&w.m);
     println!("tag44(1 unit) -> {r:?}; A long {a_long} short {a_short}");
-    assert!(unit_a(&w.m), "S1(a): a solvent reduce must not move A (A short {a_short})");
-    assert_eq!(r, Err(V16Error::NonProgress), "the unilateral solvent reduce is refused");
+    assert!(
+        unit_a(&w.m),
+        "S1(a): a solvent reduce must not move A (A short {a_short})"
+    );
+    assert_eq!(
+        r,
+        Err(V16Error::NonProgress),
+        "the unilateral solvent reduce is refused"
+    );
     let asset1 = w.m[0].engine.asset.try_to_runtime().unwrap();
     assert_eq!(
-        (asset1.oi_eff_long_q, asset1.oi_eff_short_q, asset1.raw_basis_sum_long_q, asset1.raw_basis_sum_short_q),
-        (asset0.oi_eff_long_q, asset0.oi_eff_short_q, asset0.raw_basis_sum_long_q, asset0.raw_basis_sum_short_q)
+        (
+            asset1.oi_eff_long_q,
+            asset1.oi_eff_short_q,
+            asset1.raw_basis_sum_long_q,
+            asset1.raw_basis_sum_short_q
+        ),
+        (
+            asset0.oi_eff_long_q,
+            asset0.oi_eff_short_q,
+            asset0.raw_basis_sum_long_q,
+            asset0.raw_basis_sum_short_q
+        )
     );
-    assert_eq!(ledger(&w.h), ledger0, "V == C+I+E+Fa+R unchanged, term by term");
+    assert_eq!(
+        ledger(&w.h),
+        ledger0,
+        "V == C+I+E+Fa+R unchanged, term by term"
+    );
     assert_eq!(w.equities(), eq0, "no account's equity moved");
     open_probe(&mut w.h, &mut w.m, 40).expect("opens are not frozen");
 }
@@ -339,22 +387,41 @@ fn a104_exits_still_work_through_the_bilateral_path_and_opens_stay_open() {
     // the tag-44 attempt first (refused), so the exit below runs from the state the user is in
     let _ = tag44(&mut w.h, &mut w.m, &mut w.trader, POS_SCALE);
     // one unit out, bilaterally: the LP buys back one unit of its short from the trader
-    trade(&mut w.h, &mut w.m, &mut w.lp, &mut w.trader, sq(POS_SCALE)).expect("1-unit bilateral exit");
+    trade(&mut w.h, &mut w.m, &mut w.lp, &mut w.trader, sq(POS_SCALE))
+        .expect("1-unit bilateral exit");
     assert!(unit_a(&w.m));
     assert_eq!(eff_q(&w.m, &w.trader), LOT - POS_SCALE);
     open_probe(&mut w.h, &mut w.m, 50).expect("opens not frozen after the 1-unit exit");
     // the rest of the leg
-    trade(&mut w.h, &mut w.m, &mut w.lp, &mut w.trader, sq(LOT - POS_SCALE)).expect("full exit");
+    trade(
+        &mut w.h,
+        &mut w.m,
+        &mut w.lp,
+        &mut w.trader,
+        sq(LOT - POS_SCALE),
+    )
+    .expect("full exit");
     assert_eq!(eff_q(&w.m, &w.trader), 0);
     assert!(unit_a(&w.m));
-    assert_eq!(w.equities(), eq0, "closing at the mark with no fee moves no equity");
+    assert_eq!(
+        w.equities(),
+        eq0,
+        "closing at the mark with no fee moves no equity"
+    );
     let (v, c, i, e, fa, r) = ledger(&w.h);
     let cap = w.trader.capital.get();
     withdraw(&mut w.h, &mut w.m, &mut w.trader, cap).expect("withdraw all capital");
     assert_eq!(w.trader.capital.get(), 0);
     let l1 = ledger(&w.h);
-    assert_eq!(l1, (v - cap, c - cap, i, e, fa, r), "only V and C move, by the withdrawal");
-    assert_eq!((l1.2, l1.3, l1.4, l1.5), (ledger0.2, ledger0.3, ledger0.4, ledger0.5));
+    assert_eq!(
+        l1,
+        (v - cap, c - cap, i, e, fa, r),
+        "only V and C move, by the withdrawal"
+    );
+    assert_eq!(
+        (l1.2, l1.3, l1.4, l1.5),
+        (ledger0.2, ledger0.3, ledger0.4, ledger0.5)
+    );
     open_probe(&mut w.h, &mut w.m, 52).expect("opens not frozen after the exit");
 }
 
@@ -388,8 +455,14 @@ fn a104_solvent_liquidation_without_a_counterparty_does_not_freeze_opens() {
     let w = World::new().walk_until(solvent_liquidatable);
     let mut tx = w.clone();
     let r = liquidate(&mut tx.h, &mut tx.m, &mut tx.trader, None);
-    println!("solvent unmatched liquidation -> {r:?}; A {:?}", a_sides(&tx.m));
-    assert!(unit_a(&tx.m), "S1(a): a solvent liquidation must not move A");
+    println!(
+        "solvent unmatched liquidation -> {r:?}; A {:?}",
+        a_sides(&tx.m)
+    );
+    assert!(
+        unit_a(&tx.m),
+        "S1(a): a solvent liquidation must not move A"
+    );
     assert_eq!(r, Err(V16Error::NonProgress));
     // On SVM the refused instruction reverts: continue from `w`. The keeper's Refresh crank still
     // certifies the (liquidatable) trader, so the asset is not left loss-stale either.
@@ -420,7 +493,11 @@ fn a104_solvent_liquidation_matched_against_the_counterparty_keeps_the_asset_ope
     let s2_eff0 = eff_q(&m.m, &m.s2);
     let o = liquidate(&mut m.h, &mut m.m, &mut m.trader, Some(&mut m.lp)).expect("matched");
     assert!(unit_a(&m.m));
-    assert_eq!(eff_q(&m.m, &m.lp), lp_eff0 - o.closed_q, "the LP took exactly the close");
+    assert_eq!(
+        eff_q(&m.m, &m.lp),
+        lp_eff0 - o.closed_q,
+        "the LP took exactly the close"
+    );
     assert_eq!(eff_q(&m.m, &m.s2), s2_eff0, "no other short was touched");
     let (v0, ..) = ledger(&w.h);
     let (v1, ..) = ledger(&m.h);
@@ -436,11 +513,17 @@ fn a104_bankrupt_liquidation_still_adls_and_tag44_exits_inside_the_episode() {
     let w = World::new().walk_until(bankrupt_liquidatable);
     let mut w = w;
     let o = liquidate(&mut w.h, &mut w.m, &mut w.trader, None).expect("bankrupt liquidation");
-    assert!(o.insurance_used + o.residual_booked + o.explicit_loss > 0, "{o:?}");
+    assert!(
+        o.insurance_used + o.residual_booked + o.explicit_loss > 0,
+        "{o:?}"
+    );
     let (a_long, a_short) = a_sides(&w.m);
     assert_eq!(a_long, ADL_ONE);
     assert!(a_short < ADL_ONE, "bankruptcy ADL: shorts haircut");
-    assert_eq!(open_probe(&mut w.h, &mut w.m, 80), Err(V16Error::AdlReduceOnly));
+    assert_eq!(
+        open_probe(&mut w.h, &mut w.m, 80),
+        Err(V16Error::AdlReduceOnly)
+    );
     // the other long (l2) exits one unit unilaterally inside the episode
     refresh(&mut w.h, &mut w.m, &mut w.l2).unwrap();
     let r = tag44(&mut w.h, &mut w.m, &mut w.l2, POS_SCALE).expect("tag 44 inside an ADL episode");
@@ -456,10 +539,18 @@ fn a104_refused_solvent_liquidation_leaves_the_market_live() {
     let mut w = World::new().walk_until(solvent_liquidatable);
     {
         let mut tx = w.clone();
-        assert_eq!(liquidate(&mut tx.h, &mut tx.m, &mut tx.trader, None), Err(V16Error::NonProgress));
+        assert_eq!(
+            liquidate(&mut tx.h, &mut tx.m, &mut tx.trader, None),
+            Err(V16Error::NonProgress)
+        );
     }
     let slot = w.h.current_slot.get() + 1;
-    let p = w.m[0].engine.asset.try_to_runtime().unwrap().effective_price;
+    let p = w.m[0]
+        .engine
+        .asset
+        .try_to_runtime()
+        .unwrap()
+        .effective_price;
     accrue(&mut w.h, &mut w.m, slot, p);
     w.refresh_others();
     let r = refresh(&mut w.h, &mut w.m, &mut w.trader);
@@ -571,39 +662,68 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                         let mut market = MarketGroupV16ViewMut::new(&mut h, &mut m);
                         market.finalize_side_reset_not_atomic(0, side)
                     };
-                    if r.is_err() { (h, m) = (s.0, s.1); }
+                    if r.is_err() {
+                        (h, m) = (s.0, s.1);
+                    }
                 }
                 let snap = (h, m.clone(), accts.clone());
                 if a != b {
                     let (x, y) = pair_mut(&mut accts, a, b);
                     let r = trade(&mut h, &mut m, x, y, sq(u128::from(q) * POS_SCALE / 4));
-                    if r.is_ok() { st.opens_ok += 1; }
+                    if r.is_ok() {
+                        st.opens_ok += 1;
+                    }
                     if r == Err(V16Error::AdlReduceOnly) {
                         st.opens_frozen += 1;
                         prop_assert!(bankrupt_seen, "opens frozen without any bankruptcy");
                     }
-                    if r.is_err() { (h, m, accts) = snap.clone(); }
+                    if r.is_err() {
+                        (h, m, accts) = snap.clone();
+                    }
                 }
             }
             Op::Reduce { a, q } => {
                 if let Some(side) = side_of(&accts[a]) {
-                    if let Some(b) = (0..4).find(|&b| b != a && side_of(&accts[b]).is_some_and(|s| s != side)) {
-                        let q = sq(u128::from(q) * POS_SCALE / 8).min(sq(eff_q(&m, &accts[a]))).min(sq(eff_q(&m, &accts[b])));
+                    if let Some(b) =
+                        (0..4).find(|&b| b != a && side_of(&accts[b]).is_some_and(|s| s != side))
+                    {
+                        let q = sq(u128::from(q) * POS_SCALE / 8)
+                            .min(sq(eff_q(&m, &accts[a])))
+                            .min(sq(eff_q(&m, &accts[b])));
                         if q > 0 {
                             let r = match side {
-                                percolator::SideV16::Long => { let (y, x) = pair_mut(&mut accts, b, a); trade(&mut h, &mut m, y, x, q) }
-                                percolator::SideV16::Short => { let (x, y) = pair_mut(&mut accts, a, b); trade(&mut h, &mut m, x, y, q) }
+                                percolator::SideV16::Long => {
+                                    let (y, x) = pair_mut(&mut accts, b, a);
+                                    trade(&mut h, &mut m, y, x, q)
+                                }
+                                percolator::SideV16::Short => {
+                                    let (x, y) = pair_mut(&mut accts, a, b);
+                                    trade(&mut h, &mut m, x, y, q)
+                                }
                             };
-                            if r.is_err() { (h, m, accts) = snap.clone(); }
+                            if r.is_err() {
+                                (h, m, accts) = snap.clone();
+                            }
                         }
                     }
                 }
             }
             Op::Tag44 { a, q } => {
-                let r = tag44(&mut h, &mut m, &mut accts[a], u128::from(q) * POS_SCALE / 100);
-                if r == Err(V16Error::NonProgress) { refused_close = true; }
-                if r.is_ok() { st.tag44_ok += 1; }
-                if r.is_err() { (h, m, accts) = snap.clone(); }
+                let r = tag44(
+                    &mut h,
+                    &mut m,
+                    &mut accts[a],
+                    u128::from(q) * POS_SCALE / 100,
+                );
+                if r == Err(V16Error::NonProgress) {
+                    refused_close = true;
+                }
+                if r.is_ok() {
+                    st.tag44_ok += 1;
+                }
+                if r.is_err() {
+                    (h, m, accts) = snap.clone();
+                }
             }
             Op::Liquidate { a, cp } => {
                 // the keeper scans: the first liquidatable account from `a` on, with the given
@@ -613,7 +733,10 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                 for k in 0..4 {
                     let t = (a + k) % 4;
                     let r = match cp {
-                        Some(c) if c != t => { let (x, y) = pair_mut(&mut accts, t, c); liquidate(&mut h, &mut m, x, Some(y)) }
+                        Some(c) if c != t => {
+                            let (x, y) = pair_mut(&mut accts, t, c);
+                            liquidate(&mut h, &mut m, x, Some(y))
+                        }
                         _ => liquidate(&mut h, &mut m, &mut accts[t], None),
                     };
                     match r {
@@ -628,35 +751,47 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                             break;
                         }
                         Err(e) => {
-                            if e == V16Error::NonProgress { any_nonprogress = true; }
+                            if e == V16Error::NonProgress {
+                                any_nonprogress = true;
+                            }
                             (h, m, accts) = snap.clone();
                         }
                     }
                 }
                 refused_close = any_nonprogress && !any_ok;
             }
-            Op::Move { bps, n } => for _ in 0..n {
-                let p = m[0].engine.asset.try_to_runtime().unwrap().effective_price;
-                let np = ((p as i128) * (10_000 + i128::from(bps)) / 10_000).max(1) as u64;
-                slot += 1;
-                accrue(&mut h, &mut m, slot, np);
-                for i in 0..4 {
-                    // a liquidatable account may refuse a Refresh; the liquidation op refreshes it
-                    let s = (h, m.clone(), accts[i]);
-                    if refresh(&mut h, &mut m, &mut accts[i]).is_err() {
-                        (h, m, accts[i]) = (s.0, s.1, s.2);
+            Op::Move { bps, n } => {
+                for _ in 0..n {
+                    let p = m[0].engine.asset.try_to_runtime().unwrap().effective_price;
+                    let np = ((p as i128) * (10_000 + i128::from(bps)) / 10_000).max(1) as u64;
+                    slot += 1;
+                    accrue(&mut h, &mut m, slot, np);
+                    for i in 0..4 {
+                        // a liquidatable account may refuse a Refresh; the liquidation op refreshes it
+                        let s = (h, m.clone(), accts[i]);
+                        if refresh(&mut h, &mut m, &mut accts[i]).is_err() {
+                            (h, m, accts[i]) = (s.0, s.1, s.2);
+                        }
                     }
                 }
             }
         }
-        if bankrupt_step { bankrupt_seen = true; st.bankrupt += 1; }
-        if refused_close { st.refused += 1; }
+        if bankrupt_step {
+            bankrupt_seen = true;
+            st.bankrupt += 1;
+        }
+        if refused_close {
+            st.refused += 1;
+        }
         if was_unit && !unit_a(&m) {
             // leaving unit A: only a bankruptcy step, or a full drain that starts the reset
             let a = m[0].engine.asset.try_to_runtime().unwrap();
             let drained = a.oi_eff_long_q == 0 && a.oi_eff_short_q == 0;
-            prop_assert!(bankrupt_step || drained,
-                "S1(a) violated: A left unit without a bankruptcy (A {:?})", a_sides(&m));
+            prop_assert!(
+                bankrupt_step || drained,
+                "S1(a) violated: A left unit without a bankruptcy (A {:?})",
+                a_sides(&m)
+            );
         }
         if refused_close {
             // the refused close is reverted (SVM); the reverted state is the snapshot, so
@@ -673,7 +808,10 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
 }
 
 fn prop_config() -> ProptestConfig {
-    ProptestConfig { cases: 256, ..ProptestConfig::default() }
+    ProptestConfig {
+        cases: 256,
+        ..ProptestConfig::default()
+    }
 }
 
 proptest! {
@@ -698,7 +836,10 @@ fn a104_prop_coverage_is_not_vacuous() {
         .unwrap();
     let st = st.into_inner();
     println!("coverage: {st:?}");
-    assert!(st.opens_ok > 0 && st.tag44_ok > 0 && st.liq_ok > 0, "{st:?}");
+    assert!(
+        st.opens_ok > 0 && st.tag44_ok > 0 && st.liq_ok > 0,
+        "{st:?}"
+    );
     assert!(st.bankrupt > 0, "no bankruptcy reached: {st:?}");
     assert!(st.refused > 0, "no S1(a) refusal reached: {st:?}");
 }
