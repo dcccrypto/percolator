@@ -31890,16 +31890,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         let mut kf_net_settled = 0i128;
         if exit == RecoveryLegExitV16::CloseAtMark {
-            // Ordinary K/F (and rent) settlement of THIS leg only, as a crank would do it:
-            // a gain becomes a source-attributed claim, a loss is netted/realized. After this the
-            // leg is K/F-current, so the forfeit step below has nothing left to drop.
-            self.reconcile_account_impaired_counterparty_liens_not_atomic(account)?;
+            // Ordinary K/F (and rent) settlement, as a crank would do it: a gain becomes a
+            // source-attributed claim, a loss is netted/realized. After this the leg is
+            // K/F-current, so the forfeit step below has nothing left to drop.
+            //
+            // R2 (Toly 08abab6 fix #25.2, `handleClearDeadLeg` + `checkAllLegsFreshLoop`): EVERY
+            // open leg of the account is settled here, not only this one. Settling this leg
+            // alone let an unsettled gain on another asset sit out the waterfall below: the dead
+            // leg's shortfall was charged to this asset's insurance / B index and the owner
+            // realized the other gain afterwards ("selective bankruptcy", boring_57; pinned by
+            // tests/r2_cross_margin_dead_leg_clear.rs). Upstream instead REQUIRES the other legs
+            // to be refreshed in the same slot with their markets passed, which percolator-lean
+            // #34 shows can block the clear; all our assets live in this market account, so we
+            // settle them in place and the clear never needs another account, a same-slot
+            // refresh or a fresh oracle. This is the refresh crank's own settlement
+            // (`settle_account_kf_effects_not_atomic`, no oracle / B-current / freshness gate),
+            // so it adds no way for the clear to fail. A loss realized on another asset together
+            // with this one is recorded by the usual provenance rule and is then not this leg's
+            // to charge (`recovery_leg_exit_residual_charge`).
             let leg_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
-            let (entry, prepared) =
+            // THIS leg's K/F net, reported as before (the prepare also runs the exhausted-side
+            // normalization once, so the account-wide prepare below sees the same targets).
+            let (_, prepared) =
                 self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
             kf_net_settled = prepared.net;
-            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8)?;
+            self.settle_account_kf_effects_not_atomic(account, true, &mut 0u8)?;
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
