@@ -196,6 +196,15 @@ impl Book {
             .map(|l| l.try_to_runtime().unwrap())
             .any(|l| l.active && l.asset_index == asset as u32 && l.basis_pos_q != 0)
     }
+    /// (side, basis size) of portfolio `i`'s open leg on `asset`, if any.
+    fn live_leg(&self, i: usize, asset: usize) -> Option<(String, i128)> {
+        self.accounts[i]
+            .legs
+            .iter()
+            .map(|l| l.try_to_runtime().unwrap())
+            .find(|l| l.active && l.asset_index == asset as u32 && l.basis_pos_q != 0)
+            .map(|l| (format!("{:?}", l.side), l.basis_pos_q))
+    }
     /// Everything asset `a`'s long-loss domain can be charged: remaining insurance budget,
     /// global insurance, and the asset's B indices.
     fn charge_state(&self, a: usize) -> (u128, u128, u128, u128) {
@@ -320,47 +329,100 @@ fn r2a_stale_gain_on_other_asset_cannot_dodge_recovery_leg_loss() {
     }
 }
 
+/// Tag 130 on L's dead asset-0 leg as a stranger runs it, robust to whether the engine makes the
+/// clear WAIT while L holds a pending cross-asset gain (percolator#429 r3 rule D18) or not.
+///
+/// Tag 130's own liveness property (#34): the clear never needs L's owner, a refresh of L's other
+/// leg, or a same-slot fresh oracle. The only refusal tolerated is `NonProgress` (no state change)
+/// while `other_leg_has_gain` (L's asset-1 gain is still unpaid by its loser S1). One permissionless
+/// crank of that LOSER (S1, a third party; never L) must then let the clear through in one call.
+/// Without #429 the first call always succeeds and the wait branch never runs.
+/// Returns the outcome and whether the wait happened.
+fn stranger_clears_l_dead_leg(
+    b: &mut Book,
+    label: &str,
+    other_leg_has_gain: bool,
+) -> (percolator::RecoveryLegCloseOutcomeV16, bool) {
+    match b.close_leg(L, 0) {
+        Ok(out) => (out, false),
+        Err(V16Error::NonProgress) => {
+            assert!(
+                other_leg_has_gain,
+                "{label}: tag 130 may only wait on a pending gain of the other leg"
+            );
+            assert!(
+                b.has_leg(L, 0),
+                "{label}: the dead leg is still there while waiting"
+            );
+            // A stranger cranks the gain's LOSER (not L, not L's owner).
+            b.refresh(S1)
+                .unwrap_or_else(|e| panic!("{label}: crank of the loser S1 {e:?}"));
+            let out = b
+                .close_leg(L, 0)
+                .unwrap_or_else(|e| panic!("{label}: tag 130 after the loser's crank {e:?}"));
+            (out, true)
+        }
+        Err(e) => panic!("{label}: tag 130 blocked by the other leg: {e:?}"),
+    }
+}
+
 /// (b) #34 analogue, liveness: a cross-margin account with a dead bankrupt leg plus another open
-/// leg can ALWAYS have the dead leg cleared by a stranger in one call, with no refresh of the
-/// other leg in the same slot and no owner signature, whatever the other leg is doing.
+/// leg can ALWAYS have the dead leg cleared by a stranger, with no refresh of the other leg in the
+/// same slot and no owner signature, whatever the other leg is doing.
+/// - `keeper = true`: the counterparties S0/S1 are kept current (as a keeper does). The clear must
+///   succeed in ONE call on every engine (with or without a pending-gain wait rule).
+/// - `keeper = false`: nobody but the stranger acts. The clear succeeds in one call, or (only with
+///   a gain on the other leg) waits until one permissionless crank of the gain's loser.
 #[test]
 fn r2b_dead_bankrupt_leg_always_clearable_with_other_leg_open() {
     // (other-asset steps up, steps down) for the live leg; L's asset-0 leg is bankrupt.
-    for ins0 in [0u128, 1_000_000] {
-        for (rises, falls1) in [(0usize, 0usize), (3, 0), (0, 1), (0, 3)] {
-            let label = format!("ins0={ins0} rises={rises} falls1={falls1}");
-            let mut b = Book::new(200_000, [ins0, 0]);
-            for _ in 0..rises {
-                b.step(1, true);
+    for keeper in [true, false] {
+        for ins0 in [0u128, 1_000_000] {
+            for (rises, falls1) in [(0usize, 0usize), (3, 0), (0, 1), (0, 3)] {
+                let label = format!("keeper={keeper} ins0={ins0} rises={rises} falls1={falls1}");
+                let mut b = Book::new(200_000, [ins0, 0]);
+                for _ in 0..rises {
+                    b.step(1, true);
+                }
+                for _ in 0..falls1 {
+                    b.step(1, false);
+                }
+                for _ in 0..6 {
+                    b.step(0, false);
+                }
+                if keeper {
+                    b.refresh(S0).unwrap();
+                    b.refresh(S1).unwrap();
+                }
+                b.recover(0);
+                // Many slots pass with no refresh of L's asset-1 leg (owner absent).
+                for _ in 0..20 {
+                    b.slot += 1;
+                    let slot = b.slot;
+                    let p1 = b.p[1];
+                    b.m()
+                        .accrue_asset_to_not_atomic(1, slot, p1, 0, true)
+                        .unwrap();
+                }
+                let l1_before = b.live_leg(L, 1);
+                let (out, waited) = stranger_clears_l_dead_leg(&mut b, &label, rises > 0);
+                assert!(
+                    !(keeper && waited),
+                    "{label}: with counterparties current the clear must take ONE call"
+                );
+                eprintln!("{label}: waited={waited} out={out:?}");
+                assert!(out.position_closed && !b.has_leg(L, 0), "{label}: {out:?}");
+                assert!(b.has_leg(L, 1), "{label}: the live leg stays");
+                // The live asset-1 leg keeps its side and size: the clear only settles its K/F.
+                assert_eq!(b.live_leg(L, 1), l1_before, "{label}: live leg size/side");
+                b.conservation(&label);
+                // S0 (the asset-0 counterparty) can also leave.
+                let s0 = b
+                    .close_leg(S0, 0)
+                    .unwrap_or_else(|e| panic!("{label}: S0 exit {e:?}"));
+                assert!(s0.position_closed, "{label}: {s0:?}");
+                b.conservation(&label);
             }
-            for _ in 0..falls1 {
-                b.step(1, false);
-            }
-            for _ in 0..6 {
-                b.step(0, false);
-            }
-            b.recover(0);
-            // Many slots pass with no refresh of L's asset-1 leg (owner absent).
-            for _ in 0..20 {
-                b.slot += 1;
-                let slot = b.slot;
-                let p1 = b.p[1];
-                b.m()
-                    .accrue_asset_to_not_atomic(1, slot, p1, 0, true)
-                    .unwrap();
-            }
-            let out = b
-                .close_leg(L, 0)
-                .unwrap_or_else(|e| panic!("{label}: tag 130 blocked by the other leg: {e:?}"));
-            assert!(out.position_closed && !b.has_leg(L, 0), "{label}: {out:?}");
-            assert!(b.has_leg(L, 1), "{label}: the live leg stays");
-            b.conservation(&label);
-            // S0 (the asset-0 counterparty) can also leave.
-            let s0 = b
-                .close_leg(S0, 0)
-                .unwrap_or_else(|e| panic!("{label}: S0 exit {e:?}"));
-            assert!(s0.position_closed, "{label}: {s0:?}");
-            b.conservation(&label);
         }
     }
 }
@@ -439,6 +501,90 @@ fn r2a_stale_clear_equals_refresh_then_clear() {
                     out.position_closed && !stale.has_leg(L, 0),
                     "{label}: {out:?}"
                 );
+                let s1 = stale.charge_state(0);
+                assert_eq!(
+                    (s0.0 - s1.0, s1.2 - s0.2, s1.3 - s0.3, s0.1 - s1.1),
+                    (h0.0 - h1.0, h1.2 - h0.2, h1.3 - h0.3, h0.1 - h1.1),
+                    "{label}: asset-0 charge (budget, B short, B long, insurance) differs by order"
+                );
+                let eq = |b: &Book| b.accounts[L].capital.get() as i128 + b.accounts[L].pnl.get();
+                assert_eq!(
+                    eq(&stale),
+                    eq(&honest),
+                    "{label}: L equity differs by order"
+                );
+                assert_eq!(
+                    stale.accounts[L].pnl.get(),
+                    honest.accounts[L].pnl.get(),
+                    "{label}: L pnl differs by order"
+                );
+                stale.conservation(&label);
+                honest.conservation(&label);
+            }
+        }
+    }
+}
+
+/// (c) the other leg's gain is backed by a counterparty bucket whose expiry slot has PASSED and
+/// nobody has run the permissionless expiry yet (wrapper tag 89 `ExpireBackingBucket`, or a crank).
+/// Settling that gain against the dead leg's loss reads the lapsed bucket, which on its own refuses
+/// `Stale` (`validate_source_domain_ledger_current`): the refresh crank first commits the expiry
+/// and an honest refresh of L waits for it. Tag 130 must still clear in ONE call (#34), and it must
+/// charge the Recovery asset exactly what the honest keeper order charges: expire every lapsed
+/// bucket, refresh L, then tag 130.
+#[test]
+fn r2c_lapsed_backing_on_other_leg_does_not_block_the_clear() {
+    for ins0 in [0u128, 1_000_000] {
+        for rises in [1usize, 3] {
+            for idle in [0usize, 20, 200] {
+                let label = format!("ins0={ins0} rises={rises} idle={idle}");
+                let mut base = Book::new(200_000, [ins0, 0]);
+                for _ in 0..rises {
+                    base.step(1, true);
+                }
+                for _ in 0..6 {
+                    base.step(0, false);
+                }
+                // The keeper cranks the counterparties (S1 pays in: L's asset-1 gain gets backed).
+                base.refresh(S0).unwrap();
+                base.refresh(S1).unwrap();
+                base.recover(0);
+                for _ in 0..idle {
+                    base.slot += 1;
+                    let slot = base.slot;
+                    let p1 = base.p[1];
+                    base.m()
+                        .accrue_asset_to_not_atomic(1, slot, p1, 0, true)
+                        .unwrap();
+                }
+                let now = base.header.current_slot.get();
+
+                // Honest keeper order: permissionless expiry of every lapsed bucket (tag 89 refuses
+                // a bucket that has not lapsed, so that refusal is ignored), refresh L, tag 130.
+                let mut honest = base.clone();
+                for d in 0..4 {
+                    let _ = honest.m().expire_source_backing_bucket_not_atomic(d, now);
+                }
+                honest
+                    .refresh(L)
+                    .unwrap_or_else(|e| panic!("{label}: honest refresh {e:?}"));
+                let h0 = honest.charge_state(0);
+                honest
+                    .close_leg(L, 0)
+                    .unwrap_or_else(|e| panic!("{label}: honest tag 130 {e:?}"));
+                let h1 = honest.charge_state(0);
+
+                // Stale order: a stranger's tag 130 straight away, in ONE call.
+                let mut stale = base.clone();
+                let s0 = stale.charge_state(0);
+                let out = stale.close_leg(L, 0).unwrap_or_else(|e| {
+                    panic!("{label}: tag 130 blocked by the other leg's lapsed backing: {e:?}")
+                });
+                assert!(
+                    out.position_closed && !stale.has_leg(L, 0),
+                    "{label}: {out:?}"
+                );
+                assert!(stale.has_leg(L, 1), "{label}: the live leg stays");
                 let s1 = stale.charge_state(0);
                 assert_eq!(
                     (s0.0 - s1.0, s1.2 - s0.2, s1.3 - s0.3, s0.1 - s1.1),
