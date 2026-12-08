@@ -1310,6 +1310,12 @@ fn gw15_insolvent_loser_routed_or_not_ends_identical() {
             300_000,
             "capital + S1's 100,000 to (0,Long)"
         );
+        for d in 0..DOMAINS {
+            assert!(
+                receivables(&b, d).is_empty(),
+                "l_first={l_first}: no receivable outlives its losers (domain {d})"
+            );
+        }
         f
     };
     assert_eq!(run(true), run(false));
@@ -1834,6 +1840,12 @@ fn gw21_same_asset_reversal_never_waits() {
     b.refresh(L).unwrap(); // S1 is stale (in flight) and unbacked: only the same-asset rule lets L settle
     indep(&mut b, "gw21");
     assert!(!l_gain_pending(&b), "a same-asset debt never waits");
+    for d in 0..DOMAINS {
+        assert!(
+            receivables(&b, d).is_empty(),
+            "a same-asset reversal is never routed (domain {d})"
+        );
+    }
     assert!(
         b.accounts[L].pnl.get() > before,
         "the reversal's gain is netted against the debt"
@@ -2373,7 +2385,7 @@ mod prop_r4 {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 160, .. ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig { cases: 1000, .. ProptestConfig::default() })]
 
         /// THE round-4 property (council gainfix429r3 goal (e)): every listed path in random
         /// orders (plain refresh, auto-crank, liquidation of either leg, SettleB incl. no-op,
@@ -2455,5 +2467,53 @@ mod prop_r4 {
                 prop_assert_eq!(got, reference, "mid {:?} log {:?}", mid, log);
             }
         }
+    }
+}
+
+/// r4-7 (site 1 on a partly paid pool; found by prop_r4, mutants N8/N13): L touched between the
+/// moves after S1 paid the first of two rises. The later loss is paid from capital first; the
+/// 64,909 tail nets against L's 102,500 claim, and the 50,000 S1 had already paid stood partly
+/// behind the burned face: what no remaining claim can call on (12,409) is routed to (0,Long) at
+/// once, the other 52,500 when S1 pays. A deeper fall (L insolvent even counting the claim) routes
+/// only the face, never the debt beyond it. Both end exactly as the honest order.
+#[test]
+fn gw30_site1_on_a_partly_paid_pool_routes_the_surplus_and_only_the_face() {
+    let ins = [1_000_000u128, 1_000_000];
+    for (falls, paid) in [(6usize, 1usize), (6, 0), (8, 1), (8, 0)] {
+        let mut h = r3_book(200_000, falls, 2, paid, false, false, ins, None);
+        let reference = r3_honest(&mut h, 3, false);
+        let mut b = r3_book(
+            200_000,
+            falls,
+            2,
+            paid,
+            false,
+            false,
+            ins,
+            Some(Act::Refresh(L)),
+        );
+        b.refresh(S0).unwrap();
+        b.refresh(L).unwrap();
+        indep(&mut b, "gw30 L after the fall");
+        if (falls, paid) == (6, 1) {
+            assert_eq!(receivables(&b, DOM_L_GAIN_SRC), vec![(0, 52_500)]);
+            assert_eq!(
+                dom(&b, 0, false).0,
+                200_000 + 12_409,
+                "surplus routed at once"
+            );
+            assert_eq!(
+                dom(&b, 1, true),
+                (37_591, 37_591, RATE_ONE),
+                "L's claim exactly backed"
+            );
+        }
+        let routed: u128 = receivables(&b, DOM_L_GAIN_SRC).iter().map(|e| e.1).sum();
+        assert!(
+            routed <= 102_500,
+            "falls {falls}: never more than the face is routed"
+        );
+        let got = keeper_pass(&mut b, 3, false, "gw30");
+        assert_eq!(got, reference, "falls {falls} paid {paid}");
     }
 }
