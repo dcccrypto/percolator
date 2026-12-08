@@ -8,11 +8,27 @@ name: CI
 # The job NAMES below are chosen to match those required contexts exactly. Renaming a job
 # here silently re-blocks every PR, so don't.
 
+# 2026-12-08 (v22dev/dev-prog, readiness item 6): the v2.2 engine bases had NO CI -- PRs into
+# them (e.g. #419, #421-#424) went in on local-suite evidence only. The v2.2 bases below now get
+# the same jobs as main. workflow_dispatch lets a base tip be re-checked by hand.
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - sync/v22-engine-sync-514e416d
+      - feat/v22-rebase-08abab6
+      - feat/v22-engine-rc23-2026-10-22
+      - release/v22-engine
   pull_request:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - sync/v22-engine-sync-514e416d
+      - feat/v22-rebase-08abab6
+      - feat/v22-engine-rc23-2026-10-22
+      - release/v22-engine
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -136,7 +152,13 @@ jobs:
       # Checking only changed files still enforces the property that matters right now — no
       # NEW drift — and reports honestly instead of being permanently red. Switch this to a
       # whole-repo `cargo fmt --check` once the reformat has landed.
-      - name: Check formatting of changed files
+      # 2026-12-08 (v22dev/dev-prog): "no NEW formatting debt" instead of "changed files fully
+      # formatted". src/v16.rs is not rustfmt-clean on the v2.2 base (79 hunks at ee9e9192), so the
+      # old rule failed every PR that touched it, whatever the PR did, and a permanently red
+      # check is no signal. Per changed .rs file this counts rustfmt's diff hunks at the PR base
+      # and at HEAD and fails if HEAD has more. A new file must be fully formatted (base = 0). The
+      # base copy is written NEXT TO the file so `mod x;` children resolve identically on both sides.
+      - name: Check formatting of changed files (no new rustfmt debt)
         run: |
           set -euo pipefail
           BASE="${{ github.event.pull_request.base.sha }}"
@@ -149,9 +171,25 @@ jobs:
             echo "no Rust files changed — nothing to check"
             exit 0
           fi
-          echo "checking:"; echo "$FILES" | sed 's/^/  /'
-          # shellcheck disable=SC2086
-          rustfmt --edition 2021 --check $FILES
+          hunks() { { rustfmt --edition 2021 --check "$1" 2>/dev/null || true; } | grep -c '^Diff in' || true; }
+          bad=0
+          for f in $FILES; do
+            head_n=$(hunks "$f")
+            base_n=0
+            if git cat-file -e "$BASE:$f" 2>/dev/null; then
+              tmp="$(dirname "$f")/__fmtbase_$(basename "$f")"
+              git show "$BASE:$f" > "$tmp"
+              base_n=$(hunks "$tmp")
+              rm -f "$tmp"
+            fi
+            echo "$f: rustfmt hunks base=$base_n head=$head_n"
+            if [ "$head_n" -gt "$base_n" ]; then
+              echo "::error file=$f::$((head_n - base_n)) new rustfmt hunk(s); run rustfmt on the lines you changed"
+              rustfmt --edition 2021 --check "$f" | head -200 || true
+              bad=1
+            fi
+          done
+          exit $bad
 
   kani:
     name: Kani Proofs
