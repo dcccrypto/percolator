@@ -2012,7 +2012,9 @@ every leg of the account through the shared resolver (byte-identical to percolat
 nothing (gw12: no insurance in any order). This departs from Lean's firewall result in the
 losers-unpaid order and from owner decision 4 (spec K3'', 6 Dec, Toly's firewall rule) as far as it
 applies to a dead leg beside a pending cross-asset gain. **NEEDS KHUBAIR** (orchestrator call: honest
-order, no insurance drawn).
+order, no insurance drawn). With percolator#421 on the same tree, #421's liveness test r2b
+(`tests/r2_cross_margin_dead_leg_clear.rs`, "a stranger clears a dead leg in one call") needs one more
+permissionless call when the other leg holds a pending gain: crank that gain's loser, then clear.
 
 **D19. Liquidation waits for a pending gain.** Lean counts no other leg's pending `posPnl` toward a
 leg's liquidation equity (:1735 `eq = freeCap + legLock + posPnl` of that leg; portfolio IM :374-377
