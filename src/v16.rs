@@ -2612,12 +2612,21 @@ impl V16Core {
     /// (`support_consumed <= old_loss`, `remaining_loss = old_loss -
     /// support_consumed`). The face burned is `burn_candidate`, or, when
     /// `burn_all` (a Live gain without a source domain) or any loss still
-    /// remains, only the part of the new face above `old_loss` (fork rule: the
-    /// part that nets against the loss is the counterparty's loss realized
-    /// against a debt already owed and needs no source backing; upstream burns
-    /// the whole face here). A burn above the new face is an error. The PnL
-    /// becomes the kept face less the remaining loss. Pure scalar;
-    /// `apply_signed_kf_delta_to_pnl` calls exactly this for the arithmetic.
+    /// remains, the support-matched face plus the part of the REST of the face
+    /// above `remaining_loss` (fork rule: the unsupported part that nets against
+    /// the loss is the counterparty's loss realized against a debt already owed
+    /// and needs no source backing; upstream burns the whole face here). A burn
+    /// above the new face is an error. The PnL becomes the kept face less the
+    /// remaining loss. Pure scalar; `apply_signed_kf_delta_to_pnl` calls exactly
+    /// this for the arithmetic.
+    ///
+    /// A1-38 (gain-wipe fix): before, the remaining-loss branch burned only
+    /// `new_face_support - old_loss`, i.e. it kept the support-matched face as
+    /// well as spending its support on the loss. Unreachable while a first
+    /// claim was always valued at 0 support, that double count credited
+    /// `support_consumed` twice once support is real (0 < support < old_loss).
+    /// With `burn_candidate == 0` (every case the old code could reach with
+    /// zero support) the result is unchanged.
     #[inline(always)]
     pub(crate) fn kernel_gain_against_loss_after_support(
         new_face_support: u128,
@@ -2626,9 +2635,16 @@ impl V16Core {
         old_loss: u128,
         remaining_loss: u128,
     ) -> V16Result<(u128, i128)> {
+        // `old_loss` is kept in the signature (callers and proofs pass it); the burn only
+        // needs `remaining_loss = old_loss - support_consumed`.
+        let _ = old_loss;
         let mut junior_face_burned = burn_candidate;
         if burn_all || remaining_loss != 0 {
-            junior_face_burned = new_face_support.saturating_sub(old_loss);
+            let support_matched_face = burn_candidate.min(new_face_support);
+            let unsupported_face = new_face_support - support_matched_face;
+            junior_face_burned = support_matched_face
+                .checked_add(unsupported_face.saturating_sub(remaining_loss))
+                .ok_or(V16Error::ArithmeticOverflow)?;
         }
         if junior_face_burned > new_face_support {
             return Err(V16Error::ArithmeticOverflow);
@@ -5443,6 +5459,30 @@ impl V16Core {
             .min(Self::available_backing_num_for_source_credit_state(state)? / BOUND_SCALE))
     }
 
+    /// A1-38 gain-wipe fix (Lean 08abab6 `realizeWinnerPnl`, Program.lean:585-590): the support
+    /// a NEW K/F gain of `claim_num` has in its source domain when it arrives at an account that
+    /// still owes a loss. It is valued exactly as a registered claim of the same size would be
+    /// (stored rate, capped by the domain's available backing), including when it is the
+    /// domain's FIRST claim. `source_credit_state_realizable_support_for_claim_num` returns 0
+    /// for a domain with no registered claim, which valued such a gain at zero even when its
+    /// losers had already paid in, so the netting burned it (gain wipe). With
+    /// `positive_claim_bound_num != 0` this is exactly that function. Pure; Kani target.
+    pub(crate) fn source_credit_state_new_gain_support_for_claim_num(
+        state: SourceCreditStateV16,
+        claim_num: u128,
+    ) -> V16Result<u128> {
+        if claim_num == 0 {
+            return Ok(0);
+        }
+        if state.positive_claim_bound_num != 0 {
+            return Self::source_credit_state_realizable_support_for_claim_num(state, claim_num);
+        }
+        let credited_num =
+            Self::mul_div_floor_u128_or_wide(claim_num, state.credit_rate_num, CREDIT_RATE_SCALE)?;
+        Ok((credited_num / BOUND_SCALE)
+            .min(Self::available_backing_num_for_source_credit_state(state)? / BOUND_SCALE))
+    }
+
     /// Haircut-order fix B (docs/fixes/haircut-order-B.md): the support a claim of `claim_num`
     /// reaches once the losers whose K/F loss is still IN FLIGHT have settled and paid.
     /// `pending_num` is the domain's `kf_pending_credit` (claims credited to winners minus loss
@@ -5575,6 +5615,9 @@ impl V16Core {
         ))
     }
 
+    // A1-38: its only production caller (the K/F gain netting) now uses
+    // `source_credit_state_new_gain_support_for_claim_num`; kept for the Kani proofs.
+    #[cfg_attr(not(kani), allow(dead_code))]
     fn source_credit_state_realizable_support_for_face(
         state: SourceCreditStateV16,
         face_claim: u128,
@@ -15322,7 +15365,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.burn_account_source_claim_bound_num(account, fallback_burn_num, None)
     }
 
-    fn source_domain_realizable_support_for_face(
+    /// A1-38: `V16Core::source_credit_state_new_gain_support_for_claim_num` for a domain (the
+    /// support a new gain arriving at an account that owes a loss has, first claim included).
+    fn source_domain_new_gain_support_for_face(
         &self,
         domain: usize,
         face_claim: u128,
@@ -15331,9 +15376,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(0);
         }
         self.validate_source_domain_ledger_current(domain)?;
-        V16Core::source_credit_state_realizable_support_for_face(
+        V16Core::source_credit_state_new_gain_support_for_claim_num(
             self.source_credit_for_domain(domain)?,
-            face_claim,
+            V16Core::bound_num_from_amount(face_claim)?,
         )
     }
 
@@ -18543,11 +18588,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             });
         }
 
-        let old_loss = account.header.pnl.get().unsigned_abs();
+        let old_pnl = account.header.pnl.get();
+        let old_loss = old_pnl.unsigned_abs();
         let new_face_support = delta as u128;
+        // A1-38: read before the PnL write below, which may clear the record.
+        let old_provenance = effective_loss_provenance(
+            decode_loss_provenance(account.header.loss_provenance.get())?,
+            old_pnl,
+        );
+        // A1-38 (gain-wipe fix, Lean 08abab6 `realizeWinnerPnl` Program.lean:585-590): the gain
+        // is valued against its source domain's backing as a registered claim would be, also
+        // when it is the domain's first claim (before: 0, so a gain whose losers had already
+        // paid in was burned against the debt and their payment stranded in the domain).
         let (effective_available, source_support_domain) = if let Some(domain) = source_domain {
             (
-                self.source_domain_realizable_support_for_face(domain, new_face_support)?,
+                self.source_domain_new_gain_support_for_face(domain, new_face_support)?,
                 Some(domain),
             )
         } else if decode_market_mode(self.header.mode)? == MarketModeV16::Live {
@@ -18567,10 +18622,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let remaining_loss = old_loss
             .checked_sub(support_consumed)
             .ok_or(V16Error::ArithmeticOverflow)?;
+        let mut counterparty_support_consumed = 0u128;
         let burn_candidate = if let Some(domain) = source_support_domain {
-            self.consume_source_domain_credit_for_effective_not_atomic(domain, support_consumed)?
-                .face_burn
-                .min(new_face_support)
+            let consumption = self
+                .consume_source_domain_credit_for_effective_not_atomic(domain, support_consumed)?;
+            counterparty_support_consumed = consumption.counterparty_credit_consumed;
+            consumption.face_burn.min(new_face_support)
         } else if support_consumed == 0 {
             0
         } else {
@@ -18603,12 +18660,35 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         } else {
             self.set_account_pnl(account, new_pnl)?;
         }
+        // A1-38: the counterparty backing this gain just paid toward the account's debt is
+        // owed to the domain the debt was realized in (Lean `settleFirewallLoss` ->
+        // `creditMarketFromLoser`, Program.lean:656-677: the loser's market receives the
+        // loss). The #299 loss provenance names that domain when exactly one loss domain
+        // realized the debt; then the atoms are booked there, as the reverse order already
+        // does (`support_paid`, upstream 487b49c0). An unattributable debt, a bucket that
+        // cannot take a booking now (F-5), Recovery, or a captured payout snapshot leave
+        // them in the junior residual, as before this fix.
+        let mut booked = 0u128;
+        if counterparty_support_consumed != 0 {
+            if let LossProvenanceV16::Domain(loss_domain) = old_provenance {
+                if decode_market_mode(self.header.mode)? != MarketModeV16::Recovery
+                    && !decode_bool(self.header.payout_snapshot_captured)?
+                    && self.loss_domain_accepts_realized_backing(loss_domain)?
+                {
+                    self.book_kf_loss_support_for_source_domain_not_atomic(
+                        loss_domain,
+                        counterparty_support_consumed,
+                    )?;
+                    booked = counterparty_support_consumed;
+                }
+            }
+        }
         Ok(SupportLossApplicationV16 {
             support_consumed,
             junior_face_burned,
-            // A gain curing an outstanding negative PnL: which domain that older loss
-            // was owed to is no longer known, so nothing is attributed here.
-            counterparty_support_consumed: 0,
+            // A1-38: what was booked to the debt's loss domain above (already booked; the
+            // caller must not book it again).
+            counterparty_support_consumed: booked,
         })
     }
 
