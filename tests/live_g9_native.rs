@@ -386,7 +386,11 @@ fn crank_t_waits_then_pay_its_losers(
 ) {
     let snapshot = (*h, m.clone(), *t);
     let r = auto_crank(h, m, t);
-    assert_eq!(r.map(|x| x.selected), Err(V16Error::NonProgress), "liquidation waits for T's losers");
+    assert_eq!(
+        r.map(|x| x.selected),
+        Err(V16Error::NonProgress),
+        "liquidation waits for T's losers"
+    );
     (*h, *m, *t) = snapshot; // the SVM rollback of the refused instruction
     refresh(h, m, cp, 0).expect("crank T's loser CP");
     refresh(h, m, t, 0).expect("T's gain is credited");

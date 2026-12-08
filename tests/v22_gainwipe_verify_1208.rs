@@ -1221,7 +1221,10 @@ fn gw13_forced_fee_sync_on_a_half_paid_pool_leaves_the_gain_pending() {
     let pre = indep(&mut b, "gw13 before fee sync");
     let r = fee_sync(&mut b, L);
     let post = indep(&mut b, "gw13 after fee sync");
-    assert!(l_gain_pending(&b), "fee sync leaves the gain pending ({r:?})");
+    assert!(
+        l_gain_pending(&b),
+        "fee sync leaves the gain pending ({r:?})"
+    );
     assert_eq!((post.capital[L], post.pnl[L]), (pre.capital[L], pre.pnl[L]));
     assert_eq!(dom(&b, 1, true).0, 50_000, "S1 has paid half");
     b.refresh(S1).unwrap();
@@ -1424,7 +1427,11 @@ fn auto_crank(b: &mut Book, i: usize) -> Result<String, V16Error> {
     })
 }
 
-fn liquidate(b: &mut Book, i: usize, asset: usize) -> Result<percolator::LiquidationOutcomeV16, V16Error> {
+fn liquidate(
+    b: &mut Book,
+    i: usize,
+    asset: usize,
+) -> Result<percolator::LiquidationOutcomeV16, V16Error> {
     b.tx(i, |m, a| {
         m.liquidate_account_not_atomic(a, percolator::LiquidationRequestV16 { asset_index: asset })
     })
@@ -1449,7 +1456,9 @@ fn settle_b(b: &mut Book, i: usize, asset: usize) -> Result<(), V16Error> {
 
 fn fee_sync(b: &mut Book, i: usize) -> Result<(), V16Error> {
     let now = b.slot;
-    b.tx(i, |m, a| m.sync_account_fee_to_slot_not_atomic(a, now, 0).map(|_| ()))
+    b.tx(i, |m, a| {
+        m.sync_account_fee_to_slot_not_atomic(a, now, 0).map(|_| ())
+    })
 }
 
 /// Run one action (a refused action leaves the book untouched: `Book::tx` restores it).
@@ -1560,8 +1569,16 @@ fn gw16_auto_crank_before_s1_pays_ends_honest() {
     let mut h = r3_book(200_000, 6, 2, 0, false, false, ins, None);
     let reference = r3_honest(&mut h, 3, false);
     assert_eq!(reference.capital[L] as i128 + reference.pnl[L], 37_591);
-    assert_eq!(dom(&h, 0, false).0, 264_909, "honest: (0,Long) fully backed");
-    assert_eq!(unowned(&reference), 1, "honest: 1 atom of rounding dust only");
+    assert_eq!(
+        dom(&h, 0, false).0,
+        264_909,
+        "honest: (0,Long) fully backed"
+    );
+    assert_eq!(
+        unowned(&reference),
+        1,
+        "honest: 1 atom of rounding dust only"
+    );
 
     let mut b = r3_book(200_000, 6, 2, 0, false, false, ins, None);
     b.refresh(S0).unwrap();
@@ -1577,11 +1594,12 @@ fn gw16_auto_crank_before_s1_pays_ends_honest() {
         V16Error::NonProgress,
         "liquidation waits for the losers"
     );
+    assert_eq!(liquidate(&mut b, L, 1).unwrap_err(), V16Error::NonProgress);
     assert_eq!(
-        liquidate(&mut b, L, 1).unwrap_err(),
-        V16Error::NonProgress
+        indep(&mut b, "gw16 refused"),
+        after_first,
+        "refusals change nothing"
     );
-    assert_eq!(indep(&mut b, "gw16 refused"), after_first, "refusals change nothing");
     let got = keeper_pass(&mut b, 3, false, "gw16");
     assert_eq!(got, reference);
 }
@@ -1598,19 +1616,34 @@ fn gw17_pending_gain_does_not_count_and_liquidation_waits() {
     b.refresh(L).unwrap();
     assert!(l_gain_pending(&b));
     let cert = b.accounts[L].health_cert.try_to_runtime().unwrap();
-    assert_eq!(cert.certified_equity, -64_909, "the pending 102,500 is not counted");
-    assert!(cert.certified_liq_deficit > 0, "liquidatable by Lean's test");
+    assert_eq!(
+        cert.certified_equity, -64_909,
+        "the pending 102,500 is not counted"
+    );
+    assert!(
+        cert.certified_liq_deficit > 0,
+        "liquidatable by Lean's test"
+    );
     assert!(b.tx(L, |m, a| m.withdraw_not_atomic(a, 1)).is_err());
     let before = indep(&mut b, "gw17 before");
     for asset in [0, 1] {
-        assert_eq!(liquidate(&mut b, L, asset).unwrap_err(), V16Error::NonProgress);
+        assert_eq!(
+            liquidate(&mut b, L, asset).unwrap_err(),
+            V16Error::NonProgress
+        );
     }
     assert_eq!(indep(&mut b, "gw17 after"), before);
     b.refresh(S1).unwrap();
     b.refresh(L).unwrap();
     assert!(!l_gain_pending(&b));
-    assert_eq!(b.accounts[L].capital.get() as i128 + b.accounts[L].pnl.get(), 37_591);
-    assert!(liquidate(&mut b, L, 1).is_ok(), "liquidation proceeds once the gain is credited");
+    assert_eq!(
+        b.accounts[L].capital.get() as i128 + b.accounts[L].pnl.get(),
+        37_591
+    );
+    assert!(
+        liquidate(&mut b, L, 1).is_ok(),
+        "liquidation proceeds once the gain is credited"
+    );
     indep(&mut b, "gw17 liquidated");
 }
 
@@ -1655,7 +1688,11 @@ fn gw19_mid_move_touch_before_s1_pays_is_the_recorded_departure() {
     let honest_d0 = dom(&h, 0, false).0;
     for mid in [Act::Refresh(L), Act::AutoCrank(L), Act::FeeSync(L)] {
         let mut b = r3_book(200_000, 6, 2, 0, false, true, ins, Some(mid));
-        assert_eq!(b.accounts[L].pnl.get(), 102_500, "{mid:?}: claim registered (fix B)");
+        assert_eq!(
+            b.accounts[L].pnl.get(),
+            102_500,
+            "{mid:?}: claim registered (fix B)"
+        );
         b.refresh(L).unwrap();
         b.refresh(S1).unwrap();
         b.refresh(L).unwrap();
@@ -1671,7 +1708,11 @@ fn gw19_mid_move_touch_before_s1_pays_is_the_recorded_departure() {
             64_909,
             "{mid:?}: the netted face's backing has no owner (D16)"
         );
-        assert_eq!(honest_d0 - dom(&b, 0, false).0, 64_909, "{mid:?}: (0,Long) short");
+        assert_eq!(
+            honest_d0 - dom(&b, 0, false).0,
+            64_909,
+            "{mid:?}: (0,Long) short"
+        );
     }
 }
 
@@ -1684,7 +1725,11 @@ fn gw12_tag130_waits_for_the_pending_gain_and_draws_no_insurance() {
     let ins = [1_000_000u128, 1_000_000];
     let mut h = r3_book(200_000, 6, 2, 0, false, true, ins, None);
     let reference = r3_honest(&mut h, 3, true);
-    assert_eq!(reference.insurance, ins[0] + ins[1], "honest: no insurance drawn");
+    assert_eq!(
+        reference.insurance,
+        ins[0] + ins[1],
+        "honest: no insurance drawn"
+    );
     let mut b = r3_book(200_000, 6, 2, 0, false, true, ins, None);
     b.refresh(L).unwrap();
     assert!(l_gain_pending(&b));
@@ -1718,10 +1763,17 @@ fn gw20_bucket_expiry_before_the_winner_is_touched_is_the_recorded_departure() {
             b.refresh(S1).unwrap();
             b.refresh(L).unwrap();
         }
-        let exp = b.markets[1].engine.backing_short.try_to_runtime().unwrap().expiry_slot;
+        let exp = b.markets[1]
+            .engine
+            .backing_short
+            .try_to_runtime()
+            .unwrap()
+            .expiry_slot;
         idle_to(&mut b, exp);
         let now = b.slot;
-        b.m().expire_source_backing_bucket_not_atomic(DOM_L_GAIN_SRC, now).unwrap();
+        b.m()
+            .expire_source_backing_bucket_not_atomic(DOM_L_GAIN_SRC, now)
+            .unwrap();
         indep(&mut b, "gw20 expired");
         let _ = b.refresh(L);
         (indep(&mut b, "gw20 L"), dom(&b, 0, false).0)
@@ -1745,7 +1797,10 @@ fn gw21_same_asset_reversal_never_waits() {
         b.step(1, false);
     }
     b.refresh(L).unwrap();
-    assert!(b.accounts[L].pnl.get() < 0, "L owes a debt realized on asset 1");
+    assert!(
+        b.accounts[L].pnl.get() < 0,
+        "L owes a debt realized on asset 1"
+    );
     for _ in 0..6 {
         b.step(1, true);
     }
@@ -1753,7 +1808,10 @@ fn gw21_same_asset_reversal_never_waits() {
     b.refresh(L).unwrap(); // S1 is stale (in flight) and unbacked: only the same-asset rule lets L settle
     indep(&mut b, "gw21");
     assert!(!l_gain_pending(&b), "a same-asset debt never waits");
-    assert!(b.accounts[L].pnl.get() > before, "the reversal's gain is netted against the debt");
+    assert!(
+        b.accounts[L].pnl.get() > before,
+        "the reversal's gain is netted against the debt"
+    );
 }
 
 /// r3-7 (council prover: mutant PM1 survived the tests). The wait compares the backing with the part
@@ -1771,7 +1829,11 @@ fn gw22_gain_settles_once_its_backing_pays_the_whole_debt() {
     let f = indep(&mut b, "gw22");
     assert!(!l_gain_pending(&b), "backing >= debt: the gain settles");
     assert_eq!(f.capital[L] as i128 + f.pnl[L], 200_000 - 226_220 + 157_625); // loss rounded up
-    assert_eq!(dom(&b, 0, false).0, 226_220, "200,000 capital + 26,220 of S1's backing booked");
+    assert_eq!(
+        dom(&b, 0, false).0,
+        226_220,
+        "200,000 capital + 26,220 of S1's backing booked"
+    );
 }
 
 mod prop_r3 {

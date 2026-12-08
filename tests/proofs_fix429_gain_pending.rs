@@ -154,11 +154,22 @@ fn proof_fix429_r3_resolver_settles_only_backed_gains() {
         kani_kernel_gain_against_loss_after_support(face, consumed, false, debt, remaining)
             .unwrap();
     let unbacked_netted = (face - burned).min(remaining);
-    assert_eq!(pending, unbacked_netted != 0, "pending exactly when settling would net unbacked face");
+    assert_eq!(
+        pending,
+        unbacked_netted != 0,
+        "pending exactly when settling would net unbacked face"
+    );
     if !pending {
         assert_eq!(unbacked_netted, 0);
-        assert_eq!(new_pnl + debt as i128, face as i128, "value moves, never appears");
-        assert!(remaining == 0 || burned == face, "a remaining debt only once the whole face is spent");
+        assert_eq!(
+            new_pnl + debt as i128,
+            face as i128,
+            "value moves, never appears"
+        );
+        assert!(
+            remaining == 0 || burned == face,
+            "a remaining debt only once the whole face is spent"
+        );
     }
     kani::cover!(pending && support > 0, "partly backed: pending");
     kani::cover!(pending && support == 0, "unbacked: pending");
@@ -180,8 +191,13 @@ fn proof_fix429_r3_resolver_never_freezes_without_inflight_cross_debt() {
     let below_par: bool = kani::any();
     let rate = if below_par { RATE_ONE - 1 } else { RATE_ONE };
     kani::assume(!cross || !in_flight || debt == 0 || face == 0);
-    assert!(!kani_kernel_kf_gain_waits_for_backing(cross, in_flight, face, debt, support, rate, claims));
-    kani::cover!(cross && !in_flight && debt != 0 && face != 0 && support == 0, "losers gone: settles unbacked");
+    assert!(!kani_kernel_kf_gain_waits_for_backing(
+        cross, in_flight, face, debt, support, rate, claims
+    ));
+    kani::cover!(
+        cross && !in_flight && debt != 0 && face != 0 && support == 0,
+        "losers gone: settles unbacked"
+    );
 }
 
 fn one_market() -> (

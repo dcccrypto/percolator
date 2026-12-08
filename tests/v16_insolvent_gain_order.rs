@@ -283,7 +283,10 @@ fn v16_live_provider_exit_after_a_burned_gain_is_capped_at_principal() {
         }
         let d = World::loss_domain(0, false);
         let (claims, held) = w.domain(d);
-        assert_eq!(claims, 852_131, "{backing:?}: the winner keeps its claim on the domain");
+        assert_eq!(
+            claims, 852_131,
+            "{backing:?}: the winner keeps its claim on the domain"
+        );
         assert_eq!(w.engine_equity(1), 852_131, "{backing:?}: winner");
         assert_eq!(
             held,
