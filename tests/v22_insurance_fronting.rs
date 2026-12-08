@@ -60,8 +60,11 @@ fn account_fixture(seed: u8) -> PortfolioAccountV16Account {
 
 fn refresh(m: &mut MarketGroupV16ViewMut<'_, u64>, acct: &mut PortfolioAccountV16Account) {
     let mut budget = percolator::S10_MAX_MOVES_PER_INSTRUCTION;
-    m.full_account_refresh_with_s10_budget_not_atomic(&mut PortfolioV16ViewMut::new(acct), &mut budget)
-        .expect("refresh");
+    m.full_account_refresh_with_s10_budget_not_atomic(
+        &mut PortfolioV16ViewMut::new(acct),
+        &mut budget,
+    )
+    .expect("refresh");
 }
 
 /// A long / B short 10 units at PRICE; insurance deposited into each domain (`ins_w` into the
@@ -76,7 +79,8 @@ fn world_with(ins_w: u128, ins_other: u128) -> World {
     cfg.maintenance_margin_bps = 500;
     cfg.max_accrual_dt_slots = 2;
     cfg.min_funding_lifetime_slots = 10_000_000;
-    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg, 1, 0).unwrap();
+    let mut header =
+        MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg, 1, 0).unwrap();
     let mut markets = vec![Market::new(0u64, EngineAssetSlotV16Account::default())];
     header
         .activate_empty_asset_slot_not_atomic(0, &mut markets[0].engine, PRICE, 1)
@@ -86,36 +90,61 @@ fn world_with(ins_w: u128, ins_other: u128) -> World {
     {
         let mut m = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         for x in [&mut a, &mut b, &mut c] {
-            m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(x), DEP).unwrap();
+            m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(x), DEP)
+                .unwrap();
         }
         if ins_w > 0 {
-            m.deposit_domain_insurance_not_atomic(W_WINNERS, ins_w).unwrap();
+            m.deposit_domain_insurance_not_atomic(W_WINNERS, ins_w)
+                .unwrap();
         }
         if ins_other > 0 {
-            m.deposit_domain_insurance_not_atomic(W_WINNERS ^ 1, ins_other).unwrap();
+            m.deposit_domain_insurance_not_atomic(W_WINNERS ^ 1, ins_other)
+                .unwrap();
         }
         m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut a),
             &mut PortfolioV16ViewMut::new(&mut b),
-            TradeRequestV16 { asset_index: 0, size_q: SIZE, exec_price: PRICE, fee_bps: 0 },
+            TradeRequestV16 {
+                asset_index: 0,
+                size_q: SIZE,
+                exec_price: PRICE,
+                fee_bps: 0,
+            },
             true,
         )
         .expect("A long / B short");
-        m.accrue_asset_to_not_atomic(0, 3, new_price, 0, true).expect("accrue");
+        m.accrue_asset_to_not_atomic(0, 3, new_price, 0, true)
+            .expect("accrue");
         m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(new_price);
         refresh(&mut m, &mut a);
         refresh(&mut m, &mut c);
         m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut c),
             &mut PortfolioV16ViewMut::new(&mut a),
-            TradeRequestV16 { asset_index: 0, size_q: SIZE, exec_price: new_price, fee_bps: 0 },
+            TradeRequestV16 {
+                asset_index: 0,
+                size_q: SIZE,
+                exec_price: new_price,
+                fee_bps: 0,
+            },
             true,
         )
         .expect("A closes against C");
         refresh(&mut m, &mut a);
     }
-    assert_eq!(a.pnl.get(), GAIN as i128, "fixture: A holds the whole gain as an unbacked claim");
-    World { header, markets, a, b, c, new_price }
+    assert_eq!(
+        a.pnl.get(),
+        GAIN as i128,
+        "fixture: A holds the whole gain as an unbacked claim"
+    );
+    World {
+        header,
+        markets,
+        a,
+        b,
+        c,
+        new_price,
+    }
 }
 
 fn world_winner_ahead_of_loser(ins_w: u128) -> World {
@@ -132,7 +161,8 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
     cfg.maintenance_margin_bps = 500;
     cfg.max_accrual_dt_slots = 2;
     cfg.min_funding_lifetime_slots = 10_000_000;
-    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg, 1, 0).unwrap();
+    let mut header =
+        MarketGroupV16HeaderAccount::new_dynamic(market_id_bytes(), cfg, 1, 0).unwrap();
     let mut markets = vec![Market::new(0u64, EngineAssetSlotV16Account::default())];
     header
         .activate_empty_asset_slot_not_atomic(0, &mut markets[0].engine, PRICE, 1)
@@ -141,14 +171,23 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
     let mut price = PRICE;
     {
         let mut m = MarketGroupV16ViewMut::new(&mut header, &mut markets);
-        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut a), DEP).unwrap();
-        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut b), b_dep).unwrap();
-        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut c), DEP * 10).unwrap();
-        m.deposit_domain_insurance_not_atomic(W_WINNERS, ins_w).unwrap();
+        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut a), DEP)
+            .unwrap();
+        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut b), b_dep)
+            .unwrap();
+        m.deposit_not_atomic(&mut PortfolioV16ViewMut::new(&mut c), DEP * 10)
+            .unwrap();
+        m.deposit_domain_insurance_not_atomic(W_WINNERS, ins_w)
+            .unwrap();
         m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut a),
             &mut PortfolioV16ViewMut::new(&mut b),
-            TradeRequestV16 { asset_index: 0, size_q: SIZE, exec_price: PRICE, fee_bps: 0 },
+            TradeRequestV16 {
+                asset_index: 0,
+                size_q: SIZE,
+                exec_price: PRICE,
+                fee_bps: 0,
+            },
             true,
         )
         .expect("A long / B short");
@@ -156,7 +195,8 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
         for _ in 0..steps {
             slot += 2;
             price += price * 150 / 10_000;
-            m.accrue_asset_to_not_atomic(0, slot, price, 0, true).expect("accrue");
+            m.accrue_asset_to_not_atomic(0, slot, price, 0, true)
+                .expect("accrue");
             m.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(price);
         }
         refresh(&mut m, &mut a);
@@ -164,18 +204,36 @@ fn world_bankrupt_loser(ins_w: u128, b_dep: u128, steps: u32) -> (World, u128) {
         m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut c),
             &mut PortfolioV16ViewMut::new(&mut a),
-            TradeRequestV16 { asset_index: 0, size_q: SIZE, exec_price: price, fee_bps: 0 },
+            TradeRequestV16 {
+                asset_index: 0,
+                size_q: SIZE,
+                exec_price: price,
+                fee_bps: 0,
+            },
             true,
         )
         .expect("A closes against C");
         refresh(&mut m, &mut a);
     }
     let gain = a.pnl.get() as u128;
-    (World { header, markets, a, b, c, new_price: price }, gain)
+    (
+        World {
+            header,
+            markets,
+            a,
+            b,
+            c,
+            new_price: price,
+        },
+        gain,
+    )
 }
 
 fn policy(bps: u16) -> FrontPolicyV16 {
-    FrontPolicyV16 { max_front_bps: bps, external_receivable_atoms: 0 }
+    FrontPolicyV16 {
+        max_front_bps: bps,
+        external_receivable_atoms: 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -203,13 +261,19 @@ fn assert_conserved(m: &MarketGroupV16ViewMut<'_, u64>) {
     let s = snap(m);
     let senior = s.c_tot + s.insurance + m.header.backing_provider_earnings_total.get();
     assert!(senior <= s.vault, "senior {senior} > vault {}", s.vault);
-    assert!(senior + s.fresh_backing_atoms <= s.vault, "senior+backing > vault");
+    assert!(
+        senior + s.fresh_backing_atoms <= s.vault,
+        "senior+backing > vault"
+    );
     m.validate_shape().unwrap();
 }
 
 fn convert(w: &mut World, p: FrontPolicyV16) -> Result<u128, V16Error> {
     let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
-    m.convert_released_pnl_to_capital_with_front_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.a), p)
+    m.convert_released_pnl_to_capital_with_front_not_atomic(
+        &mut PortfolioV16ViewMut::new(&mut w.a),
+        p,
+    )
 }
 
 fn view(w: &mut World) -> MarketGroupV16ViewMut<'_, u64> {
@@ -233,16 +297,31 @@ fn front_off_by_default_conversion_unchanged() {
 fn front_pays_winner_then_loser_repays_insurance_senior() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
     let s0 = snap(&view(&mut w));
-    assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN), "the whole unbacked gain at once");
+    assert_eq!(
+        convert(&mut w, policy(10_000)),
+        Ok(GAIN),
+        "the whole unbacked gain at once"
+    );
     let s1 = snap(&view(&mut w));
     assert_eq!(w.a.capital.get(), DEP + GAIN);
     assert_eq!(w.a.pnl.get(), 0);
-    assert_eq!(s1.insurance, s0.insurance - GAIN, "I pays the unbacked part");
+    assert_eq!(
+        s1.insurance,
+        s0.insurance - GAIN,
+        "I pays the unbacked part"
+    );
     assert_eq!(s1.fronted, GAIN, "insFronted analogue");
-    assert_eq!(view(&mut w).fronted_insurance_atoms(D_LOSERS).unwrap(), GAIN);
+    assert_eq!(
+        view(&mut w).fronted_insurance_atoms(D_LOSERS).unwrap(),
+        GAIN
+    );
     assert_eq!(s1.vault, s0.vault, "no external flow");
     assert_eq!(s1.c_tot, s0.c_tot + GAIN);
-    assert_eq!(s1.insurance + s1.fronted, s0.insurance + s0.fronted, "I + F conserved by a front");
+    assert_eq!(
+        s1.insurance + s1.fronted,
+        s0.insurance + s0.fronted,
+        "I + F conserved by a front"
+    );
     assert_conserved(&view(&mut w));
     // The loser settles: its 150_000 loss repays insurance before anything becomes backing.
     {
@@ -252,9 +331,16 @@ fn front_pays_winner_then_loser_repays_insurance_senior() {
     let s2 = snap(&view(&mut w));
     assert_eq!(s2.fronted, 0, "front fully repaid");
     assert_eq!(s2.insurance, s0.insurance, "insurance made whole, senior");
-    assert_eq!(s2.fresh_backing_atoms, s1.fresh_backing_atoms, "no loser cash entered backing while F > 0");
+    assert_eq!(
+        s2.fresh_backing_atoms, s1.fresh_backing_atoms,
+        "no loser cash entered backing while F > 0"
+    );
     assert_eq!(s2.vault, s1.vault);
-    assert_eq!(s2.c_tot, s1.c_tot - GAIN, "the loser's capital paid the loss");
+    assert_eq!(
+        s2.c_tot,
+        s1.c_tot - GAIN,
+        "the loser's capital paid the loss"
+    );
     assert_conserved(&view(&mut w));
 }
 
@@ -287,11 +373,17 @@ fn front_origination_cap_holds_after_front() {
 #[test]
 fn front_shares_cap_with_external_receivable() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
-    let p = FrontPolicyV16 { max_front_bps: 2_500, external_receivable_atoms: 1_000_000 };
+    let p = FrontPolicyV16 {
+        max_front_bps: 2_500,
+        external_receivable_atoms: 1_000_000,
+    };
     // 25% of 6_000_000 = 1_500_000 - 1_000_000 = 500_000 >= 150_000: allowed.
     let mut w2 = world_winner_ahead_of_loser(5_000_000);
     assert_eq!(convert(&mut w2, p), Ok(GAIN));
-    let p_full = FrontPolicyV16 { max_front_bps: 2_500, external_receivable_atoms: 1_500_000 };
+    let p_full = FrontPolicyV16 {
+        max_front_bps: 2_500,
+        external_receivable_atoms: 1_500_000,
+    };
     assert_eq!(convert(&mut w, p_full), Err(V16Error::LockActive));
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
@@ -312,8 +404,13 @@ fn front_refused_while_price_ramping() {
 fn front_never_dips_into_bad_debt_reserve() {
     // W holds 200_000; the unsettled short's hidden loss (~150_000) is reserved → free ~50_000.
     let mut w = world_winner_ahead_of_loser(200_000);
-    let free = view(&mut w).domain_insurance_withdraw_capacity(W_WINNERS).unwrap();
-    assert!(free < GAIN, "fixture: free insurance {free} must be below the gap");
+    let free = view(&mut w)
+        .domain_insurance_withdraw_capacity(W_WINNERS)
+        .unwrap();
+    assert!(
+        free < GAIN,
+        "fixture: free insurance {free} must be below the gap"
+    );
     assert_eq!(convert(&mut w, policy(10_000)), Err(V16Error::LockActive));
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
@@ -324,17 +421,27 @@ fn front_never_dips_into_bad_debt_reserve() {
 fn front_draws_only_the_winners_insurance_domain() {
     // W holds only 160_000 (≈ the reserve for the unsettled loser); the other domain 5_000_000.
     let mut w = world_with(160_000, 5_000_000);
-    assert!(view(&mut w).domain_insurance_withdraw_capacity(W_WINNERS).unwrap() < GAIN);
-    assert!(view(&mut w).domain_insurance_withdraw_capacity(W_WINNERS ^ 1).unwrap() >= GAIN);
+    assert!(
+        view(&mut w)
+            .domain_insurance_withdraw_capacity(W_WINNERS)
+            .unwrap()
+            < GAIN
+    );
+    assert!(
+        view(&mut w)
+            .domain_insurance_withdraw_capacity(W_WINNERS ^ 1)
+            .unwrap()
+            >= GAIN
+    );
     assert_eq!(convert(&mut w, policy(10_000)), Err(V16Error::LockActive));
     assert_eq!(snap(&view(&mut w)).fronted, 0);
 }
 
-/// Write-off (T8, round 3 = Toly #24): a front still outstanding at ResolveMarket is zeroed AT
-/// resolve; insurance cash is not touched; the loser's later resolved close pays the pot, not
-/// insurance. (Round 1/2 kept it until the payout snapshot.)
+/// Write-off (T8): a front still outstanding when the payout snapshot is captured is zeroed;
+/// insurance cash is not touched by the write-off. Resolution alone does not write off (round 2
+/// rule, restored in round 4 / A1-06): the loser's resolved close repays insurance first.
 #[test]
-fn unpaid_front_written_off_at_resolve() {
+fn unpaid_front_written_off_at_snapshot_capture_only() {
     let mut w = world_winner_ahead_of_loser(5_000_000);
     assert_eq!(convert(&mut w, policy(10_000)), Ok(GAIN));
     let s1 = snap(&view(&mut w));
@@ -343,14 +450,16 @@ fn unpaid_front_written_off_at_resolve() {
         let slot = m.header.current_slot.get() + 1;
         m.resolve_market_not_atomic(slot).expect("resolve");
     }
-    assert_eq!(snap(&view(&mut w)).fronted, 0, "written off at resolve");
+    // Resolution alone does not write off (the loser may still pay).
+    assert_eq!(snap(&view(&mut w)).fronted, GAIN);
+    // The loser closes in Resolved: its payment still repays insurance first.
     {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let _ = m.close_resolved_account_not_atomic(&mut PortfolioV16ViewMut::new(&mut w.b), 0);
     }
     let s2 = snap(&view(&mut w));
-    assert_eq!(s2.fronted, 0);
-    assert_eq!(s2.insurance, s1.insurance, "no repay of a written-off front");
+    assert_eq!(s2.fronted, 0, "repaid by the resolved close of the loser");
+    assert_eq!(s2.insurance, s1.insurance + GAIN);
     assert_conserved(&view(&mut w));
 }
 
@@ -380,7 +489,10 @@ fn repay_is_exact_and_conserves_i_plus_f() {
 fn bankrupt_loser_after_front_charges_insurance_once() {
     let b_dep = 1_100_000u128;
     let (mut w, gain) = world_bankrupt_loser(20_000_000, b_dep, 8);
-    assert!(gain > b_dep, "fixture: B's loss {gain} must exceed its capital {b_dep}");
+    assert!(
+        gain > b_dep,
+        "fixture: B's loss {gain} must exceed its capital {b_dep}"
+    );
     let s0 = snap(&view(&mut w));
     assert_eq!(convert(&mut w, policy(10_000)), Ok(gain));
     let s1 = snap(&view(&mut w));
@@ -404,6 +516,9 @@ fn bankrupt_loser_after_front_charges_insurance_once() {
         "insurance charged exactly the bad debt, once"
     );
     assert_eq!(w.b.capital.get(), 0);
-    assert!(w.b.pnl.get() >= 0, "no residual negative PnL to socialise onto the winners' side");
+    assert!(
+        w.b.pnl.get() >= 0,
+        "no residual negative PnL to socialise onto the winners' side"
+    );
     assert_conserved(&view(&mut w));
 }

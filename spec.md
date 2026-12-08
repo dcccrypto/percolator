@@ -1875,6 +1875,13 @@ Insurance fronts a winner's profit on EVERY certifying settle, open positions in
 F-D3 per-asset ramp cooldown is DROPPED (Toly deleted `RAMP_FRONT_COOLDOWN` at 06b4f17). The unrepaid front is
 written off AT RESOLVE (Toly #24).
 
+**Round 4 (2026-12-08, council fronting-es-r2 FAIL + findings A1-05/A1-06/A1-07; later release, NOT the 16 Dec
+RC, which ships `max_front_bps = 0`).** (1) Resolve no longer writes the front off (A1-06): v2.2 resolves with
+legs open, so the write-off moves to the payout snapshot / terminal, where Toly's `activeLegs == 0` holds.
+(2) The `A == ADL_ONE` gate terms are dropped (council finding 1): ordinary solvent events leave `A < ADL_ONE`.
+(3) RebalanceReduce is a certifying settle and fronts (council finding 6). (4) Wrapper: the insurance-unit
+MINT reading counts the outstanding front (A1-05, percolator-prog).
+
 **State.** The outstanding front of source domain `D = 2*asset + loser_side` is
 `InsuranceCreditReservationV16[D].consumed_insurance_num` (BOUND_SCALE units, whole atoms). It is drawn from
 the winners' insurance domain `W = D ^ 1` (the domain bad debt of `D`'s losers is charged to, §4.6). The
@@ -1886,7 +1893,8 @@ settle entry point can miss it and the engine view does not grow (SBF frame).
 
 **Front at settle** (`front_at_settle_not_atomic`, called by `refresh_account_and_certify_not_atomic` after
 K/F, B and principal settlement and BEFORE the certificate: the settle behind Refresh, the permissionless
-crank, every trade / position action, liquidation, ADL wind-down and the recovery refresh). Toly
+crank, every trade / position action, liquidation, ADL wind-down and the recovery refresh; round 4: also
+`rebalance_reduce_position_not_atomic`, before its first certificate). Toly
 `realizeWinnerPnl` mapped per asset (= Toly market): the account's released positive PnL, capped by its
 admitted unliened claim face, is realized into capital at the FULL rate when the asset passes the gate, the
 all-or-nothing test and the cap; otherwise the claim stays pending (Toly branch 4) and the next settle that
@@ -1900,8 +1908,12 @@ target/effective lag on any of its legs.
 kept): only for closed source exposure, no lien, all claimed assets admitted, else the plain rated conversion.
 
 **Gate** (both): market Live, no payout snapshot, no recovery reason, no bankruptcy hlock; asset Active with
-`A_long = A_short = ADL_ONE`, both sides Normal, no pending domain-loss barrier, no explicit unallocated loss,
-`effective_price = raw_oracle_target_price` (not mid-ramp). No cooldown. Unlike the conversion path, the
+both sides Normal (no running ADL episode: a `DrainOnly` / `ResetPending` side is being wound down and its
+losers' payments are not settled), no pending domain-loss barrier, no explicit unallocated loss,
+`effective_price = raw_oracle_target_price` (not mid-ramp). Round 4: `A_long = A_short = ADL_ONE` is NOT
+required: `A < ADL_ONE` records a past quantity scale left by a partial liquidation or a 1-unit reduce with
+both sides Normal and no loss in flight, and requiring it stopped every-settle fronting (and branch-2
+realization) for the asset until the opposite side fully drained (council fronting-es-r2 finding 1). No cooldown. Unlike the conversion path, the
 settle front does NOT require the asset to be loss-fresh: an asset is loss-stale exactly while a loser has
 not settled since the last move, which is the state Toly fronts in; the unsettled losers' hidden K/F loss
 stays reserved first (precedence below).
@@ -1924,29 +1936,38 @@ capital-paid loss — including a fronted winner's own reversal next tick —, e
 `front(D ^ 1)`, each `r = min(rest, front)`: `front -= r`, `I += r`, the lending domain's remaining budget
 rises by exactly `r`; only the rest is booked by §2.2. A principal settlement repays fronts the same way,
 attributed to the open close ledger's asset, then the account's leg assets, then every asset. Provider
-deposits never repay. No repay after resolve (F = 0 there).
+deposits never repay. Repay continues after resolve, until the payout snapshot (round 4, A1-06): a solvent
+loser settling or closing after `resolve_market_not_atomic` repays insurance first, never the resolved pot.
 
 **Bad debt.** When a bankrupt account's loss would be charged to insurance (§4.6), the part up to `front(D)`
 of its loss domain is written off against the front first, then the ordinary charge applies.
 
-**Write-off.** `resolve_market_not_atomic` zeroes every front (Toly #24): Resolved => F = 0. The payout
-snapshot, retire normalisation and terminal claim-free sweeps remain and are idempotent no-ops after it.
-Insurance cash does not move.
+**Write-off.** Round 4 (A1-06): `resolve_market_not_atomic` does NOT zero the front. Toly's
+`handleResolveMarket` zeroes `insFronted` (Program.lean:1935 @08abab6) only after requiring
+`oiLong = oiShort = activeLegs = 0`, i.e. once every loser has repaid through `creditMarketFromLoser`; v2.2
+resolves with legs open. The front is written off where that precondition holds: at payout-snapshot capture
+(`initialize_resolved_payout_ledger_if_needed`, reached only when no negative-PnL account, stale certificate,
+B-stale account or payout blocker is left), at empty-asset normalisation and by the terminal claim-free sweep.
+Payout snapshot captured => F = 0. Insurance cash does not move.
 
 **Invariants.** `bps = 0 => front = 0` and settle state byte-identical; a front keeps `I + F + G` and `vault`
-unchanged and leaves `(F + G) * 1e4 <= (I + F + G) * bps`; a repay keeps `I + F`; Resolved => `F = 0`; a
+unchanged and leaves `(F + G) * 1e4 <= (I + F + G) * bps`; a repay keeps `I + F`; payout snapshot captured => `F = 0` (round 4; was Resolved => `F = 0`); a
 front never lowers a domain's credit rate (the backed part is consumed at the current rate, the haircut part
 burns face without backing, so `available/claims` can only rise) and never lowers the fronted account's
 equity (capital replaces rated credit 1:1 at the full rate; requirements unchanged). Kani:
 `tests/proofs_v22_fronting.rs`, `tests/proofs_v22_fronting_r3.rs` (`front_at_settle_health_monotone`,
-rated support <= face, resolved => F = 0). Tests: `tests/v22_fronting_settle.rs` (every settle path: refresh,
+rated support <= face, resolve keeps F and the payout snapshot writes it off).
+Round 4: `tests/v22_fronting_bounds.rs` (A1-07: seniority, zero-net oscillation, no cross-asset loop,
+absorb -> re-front cycles vs bps 0, random-history fuzz), the A1-06 tests in `tests/v22_fronting_r2.rs`
+(`pr419_resolve_with_solvent_loser_open_does_not_lose_front`) and the ADL / RebalanceReduce tests at the end
+of `tests/v22_fronting_settle.rs`. Tests: `tests/v22_fronting_settle.rs` (every settle path: refresh,
 crank, trade, liquidation; reversal next tick; loser repays; third-party rate; health; all-or-nothing; cap;
 G9; gate; liens; resolved; bps 0 golden hash), `tests/v22_fronting_r3.rs`, `tests/v22_insurance_fronting.rs`,
 `tests/v22_fronting_r2.rs`, `tests/v22_fronting_r2_sites.rs`.
 
 **Departures from Toly (round 3; Toly-faithful alternative in brackets).** F-D2: IMPLEMENTED (was the
-conversion-only departure). F-D3: CLOSED (cooldown dropped, as upstream). F-D7: CLOSED (write-off at resolve,
-as upstream). F-D11: moot (no stamps). Still open, each forced by our claim/credit-rate model or kept
+conversion-only departure). F-D3: CLOSED (cooldown dropped, as upstream). F-D7: round 4 RE-OPENED as F-D17 below (write-off
+at the payout snapshot, not at resolve). F-D11: moot (no stamps). Still open, each forced by our claim/credit-rate model or kept
 conservative:
 - F-D1 one cap value per market group (asset 0's engine word) applied to each asset's own `I_a`/`F_a`
   [per-asset value set at each asset's activation; the long-domain word of every asset is free for it].
@@ -1959,7 +1980,9 @@ conservative:
   (`settle_front_never_lowers_third_party_rate`)].
 - F-D8 `I + F` drops on bad debt [D8].
 - F-D9 fronted bad debt absorbed by its own loss domain's front [D8 + resolve write-off].
-- F-D10 resolved stranded-backing placement is not a repay site [treat as repayment; moot: F = 0 at resolve].
+- F-D10 resolved stranded-backing placement is not a repay site [treat as repayment; round 4: no longer moot,
+  F can be > 0 between resolve and the payout snapshot. OPEN, flagged for council: whether resolved
+  stranded-backing placement should also repay; any F left at the snapshot is written off].
 - F-D12 market = asset; principal settlement attribution order [— account-level PnL has no upstream analogue].
 - F-D13 (new) warmup-reserved PnL (`reserved_pnl`) is fronted only once released [Toly has no warmup].
 - F-D14 (new) liened accounts / liened face are not fronted at settle [Toly has no liens].
@@ -1967,4 +1990,9 @@ conservative:
   crank action, `settle_account_side_effects_not_atomic`, fee sync) leave the claim pending until the next
   certifying settle [front inside every K/F settle; those paths do not re-certify, and a front invalidates
   the certificate].
-- F-D16 (new) ADL == ONE, Normal sides and not-mid-ramp gates kept [06b4f17 gates on ACTIVE only].
+- F-D16 (round 4: NARROWED) Normal sides, no explicit loss / loss barrier and not-mid-ramp gates kept; the
+  `A == ADL_ONE` terms are dropped [06b4f17 gates on ACTIVE only]. The kept terms each name a running hazard
+  (an ADL episode winding a side down, a loss being booked, a non-final price).
+- F-D17 (round 4) write-off at the payout snapshot / terminal, not at ResolveMarket [Toly writes off at resolve,
+  but his resolve requires `activeLegs == 0`; ours resolves with legs open, so at-resolve would make a solvent
+  post-resolve loser pay the resolved pot instead of repaying insurance (A1-06)].
