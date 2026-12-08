@@ -1707,7 +1707,7 @@ Implementations and public wrappers MUST test at least:
 
 These are the places where this engine knowingly differs from Toly's spec. The v2.2 launch line
 tracks percolator-lean `08abab6` (decision 8 Dec 2026); §11.1 at the end re-checks every entry
-against it and adds the new departures D10-D18. The entries themselves were written against
+against it and adds the new departures D10-D20. The entries themselves were written against
 `d5d3ee75` (README.md, INVARIANTS.md, `Percolator/Verify/Spec.lean`, `Percolator/Program.lean`).
 First written against `1ec11db1`, then re-checked against `a29033cb` and `d5d3ee75`. The `d5d3ee75`
 delta deletes the wind-down pair close (`Op 15 ForceClosePair`), lets `Op 13 ClearDeadLeg` close any
@@ -1953,59 +1953,92 @@ carries its remainder (`k_rem_num` / `f_rem_num`). Measured bleed is 0 atoms ove
 after a non-exact haircut (`tests/r5_post_adl_reduced_side_bleed.rs`, percolator#423).
 Spec-compliant alternative: none needed.
 
-**D16. A K/F gain nets against the account's debt (one PnL scalar), and waits only on a plain
-refresh.** Upstream keeps `posPnl` per leg: a leg's loss burns only that leg's `posPnl`, then capital,
-then its own `lockedMm`, and writes the rest off (`settleFirewallLoss` :656-677); a gain the pool
-cannot cover stays pending until the losers settle into `R_m` (`realizeWinnerPnl` :592-608). Here an
-account has one signed PnL, so a gain arriving at an account that owes a loss is netted against the
-debt (percolator#429, council gainfix429 H1, fix429):
+**D16. A gain arriving at a cross-asset debt stays pending until its losers pay (one shared
+resolver on every path); what remains of the old netting.** Upstream keeps `posPnl` per leg: a leg's
+loss burns only that leg's `posPnl`, then capital, then its own `lockedMm`, and writes the rest off
+(`settleFirewallLoss` :656-677); a gain the pool cannot cover stays pending until the losers settle
+into `R_m` (`realizeWinnerPnl` :574, :592-608). Here an account has one signed PnL, so a gain
+credited to an account that owes a loss is netted against it (percolator#429, councils gainfix429
+H1 and gainfix429r2 H1'; the decision under Khubair's 7 Dec 21:30 delegation is recorded in the
+fix429 decision file):
+- *Pending, on every path* (Lean :592-608): ONE resolver, `kf_gain_stays_pending`, is called by the
+  K/F settlement of every path (plain refresh, refresh and auto crank, liquidation, position
+  actions, SettleB, fee sync, tag 130, ADL wind-down, Recovery refresh). A gain arriving at a debt
+  the #299 provenance attributes to one loss domain of ANOTHER asset stays unsettled in its leg (K/F
+  and rent snapshots untouched) while the source domain's loser side still has stale legs and its
+  fresh backing cannot pay `min(face, debt)` at par (`kernel_kf_gain_waits_for_backing`). The first
+  touch after the losers paid credits it at par and books the backing to the debt's loss domain,
+  whichever path that is. Liquidation and tag 130 refuse (`NonProgress`) while the account holds
+  such a pending gain (D19, D18); a position change on the pending leg is refused (`Stale`). The
+  results of every order of these paths are identical
+  (`tests/v22_gainwipe_verify_1208.rs` `prop_every_path_every_order_ends_honest`, gw12-gw18).
 - *Valuation* is upstream Rust `adf5cb64` (#172 site 2), ported verbatim:
   `source_domain_prospective_support_for_face` credits the face at the domain's stored rate,
   capped by fresh, unexpired counterparty backing, first claim included, never insurance.
-- *Booking* (fork rule, Lean `creditMarketFromLoser` :535/:673-677, not in Toly's Rust): the
-  support consumed is booked to the domain the debt was realized in when the #299 provenance names
-  exactly one; otherwise (unattributable debt, a bucket that cannot take an add now, Recovery
-  header, captured payout snapshot) it stays in the junior residual.
-- *Pending* (Lean :604-608): on a plain refresh (`full_account_refresh_*`, the refresh crank) a gain
-  that cannot pay a cross-asset debt in full at par from fresh backing (support below
-  `min(face, debt)`, or a stored rate below 1 on a domain with claims) is left UNSETTLED in its leg
-  while the source domain's loser side still has stale legs (`kernel_kf_gain_waits_for_backing`).
-  The next refresh after the losers paid credits it, so refresh order does not change any account,
-  domain, insurance or R (`tests/v22_gainwipe_verify_1208.rs` gw6-gw12 and
-  `prop_every_refresh_order_ends_identical`). A same-asset debt (the price path reversing) and an
-  unattributable debt never wait (9a681a69 / #127: the twin's losers never pay in), and nothing
-  waits once no loser of the source domain is stale (two insolvent accounts owing each other would
-  otherwise deadlock).
-- *Forced settlements* (liquidation, position actions, tag 130, Recovery, ADL wind-down, SettleB,
-  fee sync, Resolved close) settle at once with the support that exists. The unsupported face is
-  KEPT: it nets 1:1 against the rest of the debt (fork rule 9a681a69) and anything above that stays
-  the account's claim (before fix429 it was burned). The account's own value then equals the
-  honest order's, but the losers' later payment for the netted face meets no claim in the source
-  domain and lapses into R, and the debt's loss domain stays short by it (gw13: 14,909 of 52,500).
-  An underwater account is liquidatable, and the auto-crank liquidates it, so on a busy market this
-  forced branch is the common one for such an account (`v16_insolvent_gain_order`).
+- *Booking* (fork rule, Lean `creditMarketFromLoser` :535/:673-677, not in Toly's Rust, whose
+  kernel burns the WHOLE face while a loss remains): the support consumed is booked to the domain
+  the debt was realized in when the #299 provenance names exactly one; otherwise (unattributable
+  debt, a bucket that cannot take an add now, Recovery header, captured payout snapshot) it stays
+  in the junior residual. The kernel keeps the unsupported face (it is never burned).
+- *What still nets 1:1 (remaining departures)*: (a) a same-asset debt (the price path reversing:
+  the twin's losers never pay in; 9a681a69, #127; gw21) and an unattributable debt (no domain to
+  route to); (b) once no loser of the source domain is stale, the unsupported face nets against
+  the debt, since no payment can arrive any more (two insolvent accounts owing each other would
+  otherwise deadlock; gw15); (c) **site 1**: an account touched BETWEEN two moves, before the
+  gain's losers paid, has no debt then, so its gain registers as a claim whose losers are in flight
+  (haircut-order fix B, Khubair 2026-11-14, counts exactly such claims for the liquidation
+  trigger); a later loss of another asset beyond capital nets 1:1 against that face. The account's
+  own value is the honest one, but the losers' payment for the netted face meets no claim and the
+  loss domain stays short by it (gw19: 64,909). Holding such a gain pending would revoke fix B (9
+  of its tests fail); closing it otherwise needs per-leg pending PnL. **NEEDS KHUBAIR.**
 Spec-compliant alternative: per-leg pending PnL (a `posPnl` per leg, account layout change and
-migration), with the dead leg's shortfall written off as upstream does (see D18).
+migration, wrapper ABI), which removes (c) and D19.
 
 **D17. A partly backed gain is credited pro rata.** Upstream realizes `posPnl` 1:1 only when the
 pool covers ALL pending gains (`R_m >= totPnl`), else fronts it from insurance within `maxFrontBps`
 or leaves it pending. Here a claim is registered at face and paid at the domain's credit rate
-(`available / claims`, at most 1) when converted, and a forced settlement of a gain against a debt
-spends support at the stored rate (adf5cb64): at a rate below 1 it burns `support / rate` of face for
-`support` of backing, so face worth more once the losers have paid is gone (the plain refresh waits
-instead, D16). Spec-compliant alternative: refuse conversion and netting below rate 1 (pending), with
-D1's insurance front.
+(`available / claims`, at most 1) when converted. A gain against a cross-asset debt is no longer
+spent below par while losers can still pay (D16: it stays pending); once none can, the support that
+exists is spent at the stored rate (adf5cb64). Spec-compliant alternative: refuse conversion below
+rate 1 (pending), with D1's insurance front. Unchanged by fix429 r3; **NEEDS KHUBAIR** (keep).
 
-**D18. A dead leg closed before the account's gain leg settles writes the shortfall off.** Tag 130 on
-a Recovery leg settles that leg only (until percolator#421, D14) and charges the account's deficit to
-the domain's insurance, then B. A K/F gain on another leg that has not settled yet stays whole and is
-credited later in full: the upstream firewall result (`settleFirewallLoss` writes the leg's
-shortfall off; the other leg's `posPnl` is untouched). A refresh that settles the gain first nets it
-against the debt instead (D16), so the two orders differ: in gw12, 102,500 to the trader with 64,909
-of insurance, against 37,591 and no insurance. fix429 adds no path to the first outcome: a refresh
-that leaves the gain pending and then tag 130 ends exactly where tag 130 with no refresh does (gw12).
-Owner call (fix429 decision file): which of the two is the product rule. percolator#421 makes tag 130
-settle every leg first; whoever lands second must choose what a waiting gain does there.
+**D18. Tag 130 settles every leg first and waits for a pending gain.** Lean `handleClearDeadLeg`
+(:1847-1887) clears a dead leg once every other leg is fresh; a gain leg the pool cannot cover is
+"fresh" with its `posPnl` pending, so Lean writes the dead leg's shortfall off to the buffer and the
+owner realizes the gain later (102,500 to the trader, 64,909 from the buffer in the gw12 market),
+while the order that pays the losers first gives 37,591 and draws nothing. Here tag 130 settles
+every leg of the account through the shared resolver (byte-identical to percolator#421) and refuses
+(`NonProgress`) while a gain is still pending; once the losers paid it settles the gain and charges
+nothing (gw12: no insurance in any order). This departs from Lean's firewall result in the
+losers-unpaid order and from owner decision 4 (spec K3'', 6 Dec, Toly's firewall rule) as far as it
+applies to a dead leg beside a pending cross-asset gain. **NEEDS KHUBAIR** (orchestrator call: honest
+order, no insurance drawn).
+
+**D19. Liquidation waits for a pending gain.** Lean counts no other leg's pending `posPnl` toward a
+leg's liquidation equity (:1735 `eq = freeCap + legLock + posPnl` of that leg; portfolio IM :374-377
+reads capital + `lockedMm` only), so an account whose loss exceeds its capital is liquidatable while
+its other leg's gain is pending, and Lean writes the shortfall off to the buffer (:705-711,
+:1733-1737) - a result that depends on whether the gain's losers were cranked first. Here the pending
+gain is likewise not counted (the certificate shows the deficit; gw17), but the liquidation (and its
+use as a matched-close counterparty) is refused with `NonProgress` until the losers pay: this engine
+cannot close one leg against a per-leg firewall (one account-wide PnL; an uncovered loss beside open
+risk declares Recovery), and netting the pending gain would strand its losers' payment. After the
+losers pay, the same liquidation runs on exactly the honest-order state (gw16, the fuzz). Cost: a
+below-maintenance account is liquidated one keeper crank later (its losers' crank first;
+`tests/live_g9_native.rs` R1/R4/F-LIVE-1 now crank the counterparty first, every original assertion
+kept). The wait ends when the losers' backing covers `min(face, debt)` or no loser is stale.
+**NEEDS KHUBAIR** (alternative: liquidate at once with Lean's write-off, insurance drawn and
+order-dependent; or bound the wait to accounts solvent with the gain at face).
+
+**D20. Bucket expiry before the winner is touched.** v2.2 counterparty backing buckets lapse (no Lean
+counterpart: `R_m` never lapses). If the gain's losers paid and the bucket lapses before the winner
+is touched again, the backing returns to R and the winner's gain then meets no backing: with a debt,
+the whole 102,500 lapses and the loss domain stays 64,909 short, against 37,591 lapsing (the
+pre-existing rule for an unconverted claim) when the winner was refreshed in between (gw20). A
+refresh must expire a lapsed latent bucket first (#243, upstream c09d4575), so refusing the expiry
+while a winner is stale would deadlock. The keeper's crank of the stale winner inside the bucket's
+lifetime avoids it. **NEEDS KHUBAIR** (alternative: keep a bucket live while its winner side is
+stale, which changes upstream's expiry and `adf5cb64`'s lapse check).
 
 **Upstream changes with no counterpart here.**
 - The bad-debt buffer's orphan sweep at resolve (U8) and Ops 24/25: only with D8's alternative.

@@ -1734,6 +1734,46 @@ fn gw20_bucket_expiry_before_the_winner_is_touched_is_the_recorded_departure() {
     assert_eq!((late.r, late_d0), (102_500, 200_000));
 }
 
+/// r3-6 (council prover/skeptic: mutant W2 survived this file). A SAME-asset debt never holds a
+/// gain pending: L's asset-1 long falls (debt realized in (1,Long)), then asset 1 rises back. The
+/// gain is sourced from (1,Short), whose loser S1 netted its own round trip and never pays in, so
+/// waiting would only freeze L (9a681a69, issue #127). L's refresh settles the gain at once.
+#[test]
+fn gw21_same_asset_reversal_never_waits() {
+    let mut b = Book::new(200_000, [1_000_000, 1_000_000]);
+    for _ in 0..6 {
+        b.step(1, false);
+    }
+    b.refresh(L).unwrap();
+    assert!(b.accounts[L].pnl.get() < 0, "L owes a debt realized on asset 1");
+    for _ in 0..6 {
+        b.step(1, true);
+    }
+    let before = b.accounts[L].pnl.get();
+    b.refresh(L).unwrap(); // S1 is stale (in flight) and unbacked: only the same-asset rule lets L settle
+    indep(&mut b, "gw21");
+    assert!(!l_gain_pending(&b), "a same-asset debt never waits");
+    assert!(b.accounts[L].pnl.get() > before, "the reversal's gain is netted against the debt");
+}
+
+/// r3-7 (council prover: mutant PM1 survived the tests). The wait compares the backing with the part
+/// of the face that must pay the debt, `min(face, debt)`, not with the whole face. Here S1 has paid
+/// 2 of 3 rises (102,500 of backing for a 157,625 gain) and L's debt is 26,220 (5 falls on 200,000):
+/// the backing already pays the whole debt at par, so the gain settles at once (the debt is paid
+/// from real backing, booked to (0,Long), and the rest of the face is L's claim). Waiting for the
+/// whole face would only delay L.
+#[test]
+fn gw22_gain_settles_once_its_backing_pays_the_whole_debt() {
+    let mut b = r3_book(200_000, 5, 3, 2, false, false, [1_000_000, 1_000_000], None);
+    b.refresh(S0).unwrap();
+    assert_eq!(dom(&b, 1, true).0, 102_500, "S1 paid 2 of 3 rises");
+    b.refresh(L).unwrap();
+    let f = indep(&mut b, "gw22");
+    assert!(!l_gain_pending(&b), "backing >= debt: the gain settles");
+    assert_eq!(f.capital[L] as i128 + f.pnl[L], 200_000 - 226_220 + 157_625); // loss rounded up
+    assert_eq!(dom(&b, 0, false).0, 226_220, "200,000 capital + 26,220 of S1's backing booked");
+}
+
 mod prop_r3 {
     use super::*;
     use proptest::prelude::*;
