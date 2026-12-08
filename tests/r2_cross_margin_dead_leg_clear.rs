@@ -146,7 +146,8 @@ impl Book {
         for i in 0..2 {
             if !rec[i] {
                 m.set_asset_raw_oracle_target_not_atomic(i, ps[i]).unwrap();
-                m.accrue_asset_to_not_atomic(i, slot, ps[i], 0, true).unwrap();
+                m.accrue_asset_to_not_atomic(i, slot, ps[i], 0, true)
+                    .unwrap();
             }
         }
     }
@@ -173,7 +174,9 @@ impl Book {
     }
     fn recover(&mut self, asset: usize) {
         let slot = self.slot;
-        self.m().force_asset_recovery_not_atomic(asset, slot).unwrap();
+        self.m()
+            .force_asset_recovery_not_atomic(asset, slot)
+            .unwrap();
         assert_eq!(self.asset(asset).lifecycle, AssetLifecycleV16::Recovery);
     }
     /// Tag 130 on portfolio `who`'s leg (permissionless: the caller is not an engine input).
@@ -182,7 +185,9 @@ impl Book {
         who: usize,
         asset: usize,
     ) -> Result<percolator::RecoveryLegCloseOutcomeV16, V16Error> {
-        self.tx(who, |m, a| m.close_recovery_leg_at_mark_not_atomic(a, asset))
+        self.tx(who, |m, a| {
+            m.close_recovery_leg_at_mark_not_atomic(a, asset)
+        })
     }
     fn has_leg(&self, i: usize, asset: usize) -> bool {
         self.accounts[i]
@@ -200,10 +205,19 @@ impl Book {
             .domain_insurance_budget_remaining(long_draw_domain(a))
             .unwrap();
         let s = self.asset(a);
-        (budget, self.header.insurance.get(), s.b_short_num, s.b_long_num)
+        (
+            budget,
+            self.header.insurance.get(),
+            s.b_short_num,
+            s.b_long_num,
+        )
     }
     fn conservation(&mut self, label: &str) {
-        assert_eq!(self.header.vault.get(), self.deposited, "{label}: vault == deposits");
+        assert_eq!(
+            self.header.vault.get(),
+            self.deposited,
+            "{label}: vault == deposits"
+        );
         let caps: u128 = self.accounts.iter().map(|a| a.capital.get()).sum();
         assert_eq!(self.header.c_tot.get(), caps, "{label}: c_tot");
         let market = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
@@ -254,7 +268,9 @@ fn r2a_stale_gain_on_other_asset_cannot_dodge_recovery_leg_loss() {
 
             // Honest order: L refreshed first (keeper), then the clear.
             let mut honest = base.clone();
-            honest.refresh(L).unwrap_or_else(|e| panic!("{label}: honest refresh {e:?}"));
+            honest
+                .refresh(L)
+                .unwrap_or_else(|e| panic!("{label}: honest refresh {e:?}"));
             let a0h = honest.charge_state(0);
             let out_h = honest
                 .close_leg(L, 0)
@@ -268,9 +284,14 @@ fn r2a_stale_gain_on_other_asset_cannot_dodge_recovery_leg_loss() {
             let out_s = stale
                 .close_leg(L, 0)
                 .unwrap_or_else(|e| panic!("{label}: stale tag 130 must succeed (#34): {e:?}"));
-            assert!(out_s.position_closed && !stale.has_leg(L, 0), "{label}: {out_s:?}");
+            assert!(
+                out_s.position_closed && !stale.has_leg(L, 0),
+                "{label}: {out_s:?}"
+            );
             // Then L's owner realizes the asset-1 gain.
-            stale.refresh(L).unwrap_or_else(|e| panic!("{label}: post refresh {e:?}"));
+            stale
+                .refresh(L)
+                .unwrap_or_else(|e| panic!("{label}: post refresh {e:?}"));
             let after = stale.charge_state(0);
             let charged_s_ins = a0s.0 - after.0;
             let booked_s = (after.2 - a0s.2) + (after.3 - a0s.3);
@@ -324,7 +345,9 @@ fn r2b_dead_bankrupt_leg_always_clearable_with_other_leg_open() {
                 b.slot += 1;
                 let slot = b.slot;
                 let p1 = b.p[1];
-                b.m().accrue_asset_to_not_atomic(1, slot, p1, 0, true).unwrap();
+                b.m()
+                    .accrue_asset_to_not_atomic(1, slot, p1, 0, true)
+                    .unwrap();
             }
             let out = b
                 .close_leg(L, 0)
@@ -333,7 +356,9 @@ fn r2b_dead_bankrupt_leg_always_clearable_with_other_leg_open() {
             assert!(b.has_leg(L, 1), "{label}: the live leg stays");
             b.conservation(&label);
             // S0 (the asset-0 counterparty) can also leave.
-            let s0 = b.close_leg(S0, 0).unwrap_or_else(|e| panic!("{label}: S0 exit {e:?}"));
+            let s0 = b
+                .close_leg(S0, 0)
+                .unwrap_or_else(|e| panic!("{label}: S0 exit {e:?}"));
             assert!(s0.position_closed, "{label}: {s0:?}");
             b.conservation(&label);
         }
@@ -358,16 +383,21 @@ fn r2b_two_dead_bankrupt_legs_clear_in_either_order() {
             let o1 = b
                 .close_leg(L, first)
                 .unwrap_or_else(|e| panic!("{label}: first clear {e:?}"));
-            assert!(o1.position_closed && !b.has_leg(L, first), "{label}: {o1:?}");
+            assert!(
+                o1.position_closed && !b.has_leg(L, first),
+                "{label}: {o1:?}"
+            );
             let o2 = b
                 .close_leg(L, second)
                 .unwrap_or_else(|e| panic!("{label}: second clear {e:?}"));
-            assert!(o2.position_closed && !b.has_leg(L, second), "{label}: {o2:?}");
+            assert!(
+                o2.position_closed && !b.has_leg(L, second),
+                "{label}: {o2:?}"
+            );
             b.conservation(&label);
         }
     }
 }
-
 
 /// (a) generalized: for the other leg winning, flat or losing (stale, owner absent), tag 130 on
 /// the dead leg charges the Recovery asset's domain exactly what an honest keeper order (refresh
@@ -391,9 +421,13 @@ fn r2a_stale_clear_equals_refresh_then_clear() {
                 base.recover(0);
 
                 let mut honest = base.clone();
-                honest.refresh(L).unwrap_or_else(|e| panic!("{label}: refresh {e:?}"));
+                honest
+                    .refresh(L)
+                    .unwrap_or_else(|e| panic!("{label}: refresh {e:?}"));
                 let h0 = honest.charge_state(0);
-                honest.close_leg(L, 0).unwrap_or_else(|e| panic!("{label}: honest 130 {e:?}"));
+                honest
+                    .close_leg(L, 0)
+                    .unwrap_or_else(|e| panic!("{label}: honest 130 {e:?}"));
                 let h1 = honest.charge_state(0);
 
                 let mut stale = base.clone();
@@ -401,7 +435,10 @@ fn r2a_stale_clear_equals_refresh_then_clear() {
                 let out = stale
                     .close_leg(L, 0)
                     .unwrap_or_else(|e| panic!("{label}: stale 130 must succeed {e:?}"));
-                assert!(out.position_closed && !stale.has_leg(L, 0), "{label}: {out:?}");
+                assert!(
+                    out.position_closed && !stale.has_leg(L, 0),
+                    "{label}: {out:?}"
+                );
                 let s1 = stale.charge_state(0);
                 assert_eq!(
                     (s0.0 - s1.0, s1.2 - s0.2, s1.3 - s0.3, s0.1 - s1.1),
@@ -409,7 +446,11 @@ fn r2a_stale_clear_equals_refresh_then_clear() {
                     "{label}: asset-0 charge (budget, B short, B long, insurance) differs by order"
                 );
                 let eq = |b: &Book| b.accounts[L].capital.get() as i128 + b.accounts[L].pnl.get();
-                assert_eq!(eq(&stale), eq(&honest), "{label}: L equity differs by order");
+                assert_eq!(
+                    eq(&stale),
+                    eq(&honest),
+                    "{label}: L equity differs by order"
+                );
                 assert_eq!(
                     stale.accounts[L].pnl.get(),
                     honest.accounts[L].pnl.get(),
