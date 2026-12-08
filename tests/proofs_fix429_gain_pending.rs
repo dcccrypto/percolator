@@ -87,6 +87,10 @@ fn proof_fix429_gain_kernel_rejects_remaining_above_old_loss() {
         kani_kernel_gain_against_loss_after_support(face, 0, burn_all, old_loss, remaining)
             .is_err()
     );
+    kani::cover!(
+        face > 0 && old_loss > 0 && !burn_all,
+        "a real gain against a real loss is refused"
+    );
 }
 
 /// fix429 r4: the routed-receivable gate, EXACTLY, on full-width inputs (any asset indices, any
