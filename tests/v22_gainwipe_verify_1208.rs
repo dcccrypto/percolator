@@ -1960,7 +1960,7 @@ mod prop_r3 {
 /// Routed receivable entries `(dest domain, atoms)` of source domain `d`.
 fn receivables(b: &Book, d: usize) -> Vec<(usize, u128)> {
     let slot = &b.markets[d / 2].engine;
-    let entries = if d % 2 == 0 {
+    let entries = if d.is_multiple_of(2) {
         slot.kf_receivable_long
     } else {
         slot.kf_receivable_short
@@ -2088,7 +2088,7 @@ fn gw23_mid_move_touch_every_path_ends_honest() {
             1 => Act::AutoCrank(i),
             2 => Act::FeeSync(i),
             3 => Act::SettleB(i, (lcg(s) % 2) as usize),
-            4 => Act::Tag130(if lcg(s) % 2 == 0 { L } else { S0 }),
+            4 => Act::Tag130(if lcg(s).is_multiple_of(2) { L } else { S0 }),
             _ => Act::LiquidateL((lcg(s) % 2) as usize),
         }
     }

@@ -2686,6 +2686,7 @@ impl V16Core {
     ///   unattributable loss names no domain (spec §11.1 D16(a));
     /// * the source domain's loser side still has a stale leg (`losers_stale != 0`): a payment
     ///   can still arrive. With none left nothing will ever pay the receivable (D16(b)).
+    ///
     /// Pure scalar; Kani target. `kf_receivable_dest` reads exactly these inputs.
     #[inline(always)]
     pub(crate) fn kernel_kf_receivable_gate(
