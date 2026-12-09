@@ -189,6 +189,16 @@ impl Book {
             m.close_recovery_leg_at_mark_not_atomic(a, asset)
         })
     }
+    /// Tag 43 (owner forfeit) on portfolio `who`'s leg, with the wrapper's chunk budget.
+    fn forfeit_leg(
+        &mut self,
+        who: usize,
+        asset: usize,
+    ) -> Result<percolator::DeadLegForfeitOutcomeV16, V16Error> {
+        self.tx(who, |m, a| {
+            m.forfeit_recovery_leg_not_atomic(a, asset, percolator::PUBLIC_B_CHUNK_ATOMS)
+        })
+    }
     fn has_leg(&self, i: usize, asset: usize) -> bool {
         self.accounts[i]
             .legs
@@ -605,6 +615,77 @@ fn r2c_lapsed_backing_on_other_leg_does_not_block_the_clear() {
                 stale.conservation(&label);
                 honest.conservation(&label);
             }
+        }
+    }
+}
+
+/// What the Recovery asset 0's loss domain paid in one tag-43 outcome.
+fn charged_forfeit(out: &percolator::DeadLegForfeitOutcomeV16) -> u128 {
+    out.insurance_used + out.residual_booked + out.explicit_loss
+}
+
+/// (d) council percolator421 HIGH (tag 43 Forfeit arm). Alice (L) is thin and long on both assets
+/// (Bob = S0 short asset 0, Carol = S1 short asset 1). Asset 1 rises, asset 0 falls hard: Alice is
+/// bankrupt on asset 0 and holds an UNSETTLED gain on asset 1. Asset 0 goes to Recovery. Alice, the
+/// owner, forfeits her dead asset-0 leg (tag 43) before anyone refreshes her: the dead leg's
+/// shortfall must not be written to asset 0's insurance / B index while the asset-1 gain stays
+/// with her. Same rule as tag 130 (`r2a_*`): the forfeit charges asset 0 no more than the honest
+/// order (refresh Alice, then forfeit), and Alice ends no better off.
+#[test]
+fn r2d_tag43_forfeit_stale_gain_on_other_asset_cannot_dodge_dead_leg_loss() {
+    for ins0 in [0u128, 1_000_000] {
+        for (falls, rises) in [(6usize, 2usize), (6, 4), (8, 3)] {
+            let label = format!("ins0={ins0} falls={falls} rises={rises}");
+            let base = selective_bankruptcy_book(ins0, falls, rises);
+
+            let mut honest = base.clone();
+            honest
+                .refresh(L)
+                .unwrap_or_else(|e| panic!("{label}: honest refresh {e:?}"));
+            let h0 = honest.charge_state(0);
+            let out_h = honest
+                .forfeit_leg(L, 0)
+                .unwrap_or_else(|e| panic!("{label}: honest tag 43 {e:?}"));
+            let h1 = honest.charge_state(0);
+
+            let mut stale = base.clone();
+            let s0 = stale.charge_state(0);
+            let out_s = stale
+                .forfeit_leg(L, 0)
+                .unwrap_or_else(|e| panic!("{label}: stale tag 43 must succeed (exits never refused): {e:?}"));
+            assert!(!stale.has_leg(L, 0), "{label}: dead leg left: {out_s:?}");
+            let s1 = stale.charge_state(0);
+            eprintln!(
+                "{label}: honest {out_h:?} | stale {out_s:?} | asset-0 charge honest (budget {}, B {}) stale (budget {}, B {})",
+                h0.0 - h1.0,
+                (h1.2 - h0.2) + (h1.3 - h0.3),
+                s0.0 - s1.0,
+                (s1.2 - s0.2) + (s1.3 - s0.3),
+            );
+            assert_eq!(
+                (s0.0 - s1.0, s1.2 - s0.2, s1.3 - s0.3, s0.1 - s1.1),
+                (h0.0 - h1.0, h1.2 - h0.2, h1.3 - h0.3, h0.1 - h1.1),
+                "{label}: asset-0 charge (budget, B short, B long, insurance) differs by order: stale forfeit charged {} vs honest {}",
+                charged_forfeit(&out_s),
+                charged_forfeit(&out_h),
+            );
+            // The owner realizes the rest afterwards. Alice keeps her true net worth (capital plus
+            // the asset-1 gain Carol paid minus the whole asset-0 loss) and not a unit more: the
+            // honest order parks that same surplus as fresh backing, so the equities are not
+            // compared, the true net is the bound.
+            stale
+                .refresh(L)
+                .unwrap_or_else(|e| panic!("{label}: post refresh {e:?}"));
+            let eq = |b: &Book| b.accounts[L].capital.get() as i128 + b.accounts[L].pnl.get();
+            let gain = (RICH - base.accounts[S1].capital.get()) as i128;
+            let true_net = (200_000 + gain - out_s.loss_settled as i128).max(0);
+            assert!(
+                eq(&stale) <= true_net,
+                "{label}: L equity {} > true net worth {true_net} (gain kept while asset 0 pays)",
+                eq(&stale),
+            );
+            stale.conservation(&label);
+            honest.conservation(&label);
         }
     }
 }

@@ -19749,10 +19749,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         normalize_exhausted_sides: bool,
         s10_budget: &mut u8,
     ) -> V16Result<()> {
+        self.settle_account_kf_effects_except_slot_not_atomic(
+            account,
+            normalize_exhausted_sides,
+            s10_budget,
+            None,
+        )
+    }
+
+    /// `settle_account_kf_effects_not_atomic` over every active leg except `skip_slot` (the owner
+    /// forfeit of a dead leg settles all OTHER legs here and handles the dead leg itself, whose
+    /// gain it forfeits instead of crediting). `None` is the plain settlement of every leg.
+    fn settle_account_kf_effects_except_slot_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        normalize_exhausted_sides: bool,
+        s10_budget: &mut u8,
+        skip_slot: Option<usize>,
+    ) -> V16Result<()> {
         // The composing refresh/crank paths validate bitmap-to-leg consistency. Flat
         // accounts have no K/F work, and skipping a second full leg scan preserves
         // headroom for their bounded source-domain admission checks.
-        let active_bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        let mut active_bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        if let Some(skip) = skip_slot {
+            active_bitmap = active_bitmap_with_cleared(active_bitmap, skip)?;
+        }
         let active_leg_count = active_bitmap_count_ones(active_bitmap);
         if active_leg_count == 0 {
             return Ok(());
@@ -19778,7 +19799,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
-            if !leg.active {
+            if !leg.active || skip_slot == Some(slot) {
                 slot += 1;
                 continue;
             }
@@ -31864,6 +31885,27 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok((outcome, kf_net_settled))
     }
 
+    /// Commit every lapsed source-backing expiry the account's settlement would read (its source
+    /// roster and each leg's latent favorable domain), as the refresh crank does before it settles
+    /// (permissionless; wrapper tag 89 `ExpireBackingBucket`). Each expiry moves one Fresh bucket
+    /// out of Fresh, so the loop ends; the cap is the scan's own domain bound.
+    fn commit_lapsed_source_backing_for_account_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+    ) -> V16Result<()> {
+        let mut expiries = 0usize;
+        while self
+            .expire_first_lapsed_source_backing_for_account_not_atomic(&account.as_view())?
+            .is_some()
+        {
+            expiries += 1;
+            if expiries > PORTFOLIO_SOURCE_DOMAIN_CAP + V16_MAX_PORTFOLIO_ASSETS_N {
+                return Err(V16Error::NonProgress);
+            }
+        }
+        Ok(())
+    }
+
     /// Shared body of the owner forfeit (tag 43) and the permissionless close at mark (tag 130).
     /// Returns the forfeit outcome and, for `CloseAtMark`, the K/F net the ordinary settlement
     /// applied (0 for `Forfeit`).
@@ -31889,6 +31931,35 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::LockActive);
         }
         let mut kf_net_settled = 0i128;
+        if exit == RecoveryLegExitV16::Forfeit
+            && decode_market_mode(self.header.mode)? == MarketModeV16::Live
+        {
+            // Council percolator421 HIGH (tag 43): the owner forfeit settled nothing but this leg,
+            // so an unsettled gain on ANOTHER asset still sat outside the waterfall below: the
+            // dead leg's shortfall was charged to this asset's insurance / B index and the owner
+            // kept the gain (the same selective bankruptcy tag 130 closes above; Toly's engine
+            // has the same gap). Settle every OTHER open leg first, through the same settlement
+            // the refresh crank and tag 130 use (the lapsed-backing commit first, the dead leg
+            // skipped: its gain is forfeited, its loss is the waterfall's). Only when there is
+            // another open leg, so a single-leg forfeit, and a forfeit in market Recovery
+            // (every asset dead, nothing to dodge; tag 130 is Live-only too), are unchanged.
+            let dead_slot =
+                Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+            let other_legs = active_bitmap_count_ones(active_bitmap_with_cleared(
+                account.header.active_bitmap.map(V16PodU64::get),
+                dead_slot,
+            )?);
+            if other_legs != 0 {
+                self.commit_lapsed_source_backing_for_account_not_atomic(account)?;
+                self.settle_account_kf_effects_except_slot_not_atomic(
+                    account,
+                    true,
+                    &mut 0u8,
+                    Some(dead_slot),
+                )?;
+                leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
+            }
+        }
         if exit == RecoveryLegExitV16::CloseAtMark {
             // Ordinary K/F (and rent) settlement, as a crank would do it: a gain becomes a
             // source-attributed claim, a loss is netted/realized. After this the leg is
@@ -31919,16 +31990,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // honest keeper order (expire, refresh, tag 130), pinned by
             // `r2c_lapsed_backing_on_other_leg_does_not_block_the_clear`. Each expiry moves one
             // Fresh bucket out of Fresh, so the loop ends; the cap is the scan's own domain bound.
-            let mut expiries = 0usize;
-            while self
-                .expire_first_lapsed_source_backing_for_account_not_atomic(&account.as_view())?
-                .is_some()
-            {
-                expiries += 1;
-                if expiries > PORTFOLIO_SOURCE_DOMAIN_CAP + V16_MAX_PORTFOLIO_ASSETS_N {
-                    return Err(V16Error::NonProgress);
-                }
-            }
+            self.commit_lapsed_source_backing_for_account_not_atomic(account)?;
             let leg_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
             // THIS leg's K/F net, reported as before (the prepare also runs the exhausted-side
