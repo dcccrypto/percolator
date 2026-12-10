@@ -1,0 +1,733 @@
+//! RC1 (council 2026-12-08-port74d r1 FAIL): the two seat PoCs as repo tests.
+//!
+//! HIGH 1 (Skeptic, `seats/skeptic/skeptic_fee_on_refusal.rs`): a solvent liquidation that S1(a)
+//! refuses charged the liquidation fee before the refusal (capital 90000 -> 89499, insurance
+//! 0 -> 501), and the wrapper's tag-5 crank commits an engine `NonProgress` when the crank already
+//! accrued the market. Lean: a refused `require` moves nothing. Fixed by deciding S1(a) admission
+//! in a read-only preflight before the first value mutation. These tests use a NONZERO
+//! liquidation fee and compare the whole state (group header, every market, every account,
+//! byte for byte) against a copy taken BEFORE the call; nothing is restored.
+//!
+//! HIGH 2 (Upstream, `seats/upstream/zz_upstream_seat_cross_market.rs`): a locked multi-asset
+//! account liquidated on a market with no own-market loss took that market's `A` off unit
+//! (A_short 1e15 -> 5e14, fresh opens `AdlReduceOnly`). Lean's `shortfall` is per leg. Fixed:
+//! S1(a)'s `bankrupt` is "the closed leg's own loss domain is short"
+//! (`kernel_s1a_closed_leg_own_shortfall`), the bound counterparty may take such a close
+//! (Lean mode 1), and the crank prefers the leg S1(a) admits.
+//!
+//! RED on 3c6a5a2c and on the merge with 56ba9256 before the fix; log paths in the PR body.
+
+use percolator::{
+    AssetStateV16Account, AutoCrankObservationV16, AutoCrankPlanV16, AutoCrankWorkV16,
+    EngineAssetSlotV16Account, LiquidationOutcomeV16, LiquidationRequestV16, Market,
+    MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, PermissionlessCrankActionV16,
+    PermissionlessCrankRequestV16, PortfolioAccountV16Account, PortfolioV16ViewMut,
+    ProvenanceHeaderV16, ProvenanceHeaderV16Account, TradeRequestV16, V16Config, V16Error,
+    V16PodU64, ADL_ONE, POS_SCALE, S10_MAX_MOVES_PER_INSTRUCTION,
+};
+
+type Header = MarketGroupV16HeaderAccount;
+type Markets = Vec<Market<u64>>;
+type Acct = PortfolioAccountV16Account;
+
+/// The full engine state, as bytes: group header, every market slot, every account.
+fn state_bytes(h: &Header, m: &Markets, accts: &[&Acct]) -> Vec<u8> {
+    let mut out = bytemuck::bytes_of(h).to_vec();
+    for mk in m {
+        out.extend_from_slice(bytemuck::bytes_of(&mk.engine));
+        out.extend_from_slice(&mk.wrapper.to_le_bytes());
+    }
+    for a in accts {
+        out.extend_from_slice(bytemuck::bytes_of(*a));
+    }
+    out
+}
+
+// =============================================================================================
+// HIGH 1: a refused solvent liquidation moves nothing (single asset, nonzero fee)
+// =============================================================================================
+
+const PRICE: u64 = 1_000_000;
+const LOT: u128 = 3 * POS_SCALE;
+
+/// The a104 fixture with a NONZERO liquidation fee (50 bps, no floor, high cap).
+fn fee_market() -> (Header, Markets) {
+    let mut cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 100_000);
+    cfg.max_abs_funding_e9_per_slot = 111;
+    cfg.max_price_move_bps_per_slot = 200;
+    cfg.initial_margin_bps = 1_000;
+    cfg.maintenance_margin_bps = 500;
+    cfg.max_accrual_dt_slots = 2;
+    cfg.min_funding_lifetime_slots = 2;
+    cfg.liquidation_fee_bps = 50;
+    cfg.min_nonzero_mm_req = 10_000;
+    cfg.min_nonzero_im_req = 20_000;
+    cfg.liquidation_fee_cap = 1_000_000_000;
+    cfg.min_liquidation_abs = 0;
+    let mut header = MarketGroupV16HeaderAccount::new_dynamic([1; 32], cfg, 1, 0).unwrap();
+    let mut markets = vec![Market::new(0, EngineAssetSlotV16Account::default())];
+    header
+        .activate_empty_asset_slot_not_atomic(0, &mut markets[0].engine, PRICE, 1)
+        .unwrap();
+    (header, markets)
+}
+
+fn account(seed: u8) -> Acct {
+    let header = ProvenanceHeaderV16Account::from_runtime(&ProvenanceHeaderV16::new(
+        [1; 32], [seed; 32], [3; 32],
+    ));
+    let mut a = PortfolioAccountV16Account::default();
+    a.init_empty_in_place(header).unwrap();
+    a
+}
+
+fn deposit(h: &mut Header, m: &mut Markets, a: &mut Acct, amt: u128) {
+    let mut market = MarketGroupV16ViewMut::new(h, m);
+    let mut v = PortfolioV16ViewMut::new(a);
+    market.deposit_not_atomic(&mut v, amt).unwrap();
+}
+
+fn trade1(
+    h: &mut Header,
+    m: &mut Markets,
+    long: &mut Acct,
+    short: &mut Acct,
+    q: u128,
+) -> Result<(), V16Error> {
+    let price = m[0].engine.asset.try_to_runtime().unwrap().effective_price;
+    let mut market = MarketGroupV16ViewMut::new(h, m);
+    let mut lv = PortfolioV16ViewMut::new(long);
+    let mut sv = PortfolioV16ViewMut::new(short);
+    market
+        .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+            &mut lv,
+            &mut sv,
+            TradeRequestV16 {
+                asset_index: 0,
+                size_q: q as i128,
+                exec_price: price,
+                fee_bps: 0,
+            },
+            true,
+        )
+        .map(|_| ())
+}
+
+fn liquidate1(
+    h: &mut Header,
+    m: &mut Markets,
+    a: &mut Acct,
+    cp: Option<&mut Acct>,
+) -> Result<LiquidationOutcomeV16, V16Error> {
+    let mut market = MarketGroupV16ViewMut::new(h, m);
+    let mut v = PortfolioV16ViewMut::new(a);
+    let req = LiquidationRequestV16 { asset_index: 0 };
+    match cp {
+        Some(c) => {
+            let mut cv = PortfolioV16ViewMut::new(c);
+            market.liquidate_account_against_counterparty_not_atomic(&mut v, &mut cv, req)
+        }
+        None => market.liquidate_account_not_atomic(&mut v, req),
+    }
+}
+
+fn accrue1(h: &mut Header, m: &mut Markets, slot: u64, price: u64) {
+    let mut market = MarketGroupV16ViewMut::new(h, m);
+    market
+        .accrue_asset_to_not_atomic(0, slot, price, 0, true)
+        .unwrap();
+    market.markets[0].engine.asset.raw_oracle_target_price = V16PodU64::new(price);
+}
+
+fn refresh1(h: &mut Header, m: &mut Markets, a: &mut Acct) -> Result<(), V16Error> {
+    let now_slot = h.current_slot.get();
+    let price = m[0].engine.asset.try_to_runtime().unwrap().effective_price;
+    for _ in 0..64 {
+        let mut market = MarketGroupV16ViewMut::new(h, m);
+        let mut v = PortfolioV16ViewMut::new(a);
+        market.permissionless_crank_not_atomic(
+            &mut v,
+            PermissionlessCrankRequestV16 {
+                now_slot,
+                asset_index: 0,
+                effective_price: price,
+                funding_rate_e9: 0,
+                action: PermissionlessCrankActionV16::Refresh,
+            },
+        )?;
+        if a.b_stale_state == 0 && a.stale_state == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The wrapper's tag-5 engine call without a bound vault LP (`permissionless_auto_crank_s10`).
+fn auto_crank1(
+    h: &mut Header,
+    m: &mut Markets,
+    a: &mut Acct,
+) -> Result<percolator::AutoCrankResultV16, V16Error> {
+    let now_slot = h.current_slot.get();
+    let price = m[0].engine.asset.try_to_runtime().unwrap().effective_price;
+    let obs = [AutoCrankObservationV16 {
+        asset_index: 0,
+        effective_price: price,
+        funding_rate_e9: 0,
+    }];
+    let mut g = MarketGroupV16ViewMut::new(h, m);
+    let mut v = PortfolioV16ViewMut::new(a);
+    g.permissionless_auto_crank_s10_not_atomic(
+        &mut v,
+        AutoCrankWorkV16 {
+            now_slot,
+            observations: &obs,
+            resolved_close_fee_rate_per_slot: 0,
+        },
+        S10_MAX_MOVES_PER_INSTRUCTION,
+    )
+}
+
+fn unit_a1(m: &Markets) -> bool {
+    let a = m[0].engine.asset.try_to_runtime().unwrap();
+    (a.a_long, a.a_short) == (ADL_ONE, ADL_ONE)
+}
+
+#[derive(Clone)]
+struct World {
+    h: Header,
+    m: Markets,
+    trader: Acct,
+    lp: Acct,
+    l2: Acct,
+    s2: Acct,
+}
+
+impl World {
+    fn new() -> Self {
+        let (mut h, mut m) = fee_market();
+        let (mut trader, mut lp, mut l2, mut s2) =
+            (account(10), account(11), account(12), account(13));
+        deposit(&mut h, &mut m, &mut trader, 1_200_000);
+        for a in [&mut lp, &mut l2, &mut s2] {
+            deposit(&mut h, &mut m, a, 400_000_000);
+        }
+        trade1(&mut h, &mut m, &mut trader, &mut lp, LOT).unwrap();
+        trade1(&mut h, &mut m, &mut l2, &mut s2, LOT).unwrap();
+        World {
+            h,
+            m,
+            trader,
+            lp,
+            l2,
+            s2,
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        state_bytes(
+            &self.h,
+            &self.m,
+            &[&self.trader, &self.lp, &self.l2, &self.s2],
+        )
+    }
+
+    /// Walk the mark down 1% per slot (everyone but the trader refreshed) until the trader is
+    /// liquidatable and the matched close against the LP would be a clean partial close with a
+    /// nonzero fee: the solvent case S1(a) refuses without a counterparty.
+    fn to_solvent_liquidatable(mut self) -> World {
+        for step in 1..95u64 {
+            let p = PRICE * (100 - step) / 100;
+            accrue1(&mut self.h, &mut self.m, step + 1, p);
+            for a in [&mut self.lp, &mut self.l2, &mut self.s2] {
+                refresh1(&mut self.h, &mut self.m, a).unwrap();
+            }
+            let mut probe = self.clone();
+            match liquidate1(
+                &mut probe.h,
+                &mut probe.m,
+                &mut probe.trader,
+                Some(&mut probe.lp),
+            ) {
+                Err(V16Error::NonProgress) => continue,
+                Ok(o) => {
+                    assert_eq!(
+                        (o.insurance_used, o.residual_booked, o.explicit_loss),
+                        (0, 0, 0)
+                    );
+                    assert!(
+                        o.closed_q > 0 && o.closed_q < LOT,
+                        "clean partial close: {o:?}"
+                    );
+                    assert!(
+                        o.fee_charged > 0,
+                        "the fixture charges a liquidation fee: {o:?}"
+                    );
+                    return self;
+                }
+                Err(e) => panic!("unexpected: {e:?}"),
+            }
+        }
+        panic!("never solvent-liquidatable");
+    }
+}
+
+/// RED on 3c6a5a2c (fee charged, insurance credited, then `NonProgress`). Direct production
+/// liquidation of a solvent account with no counterparty: refused, and NOTHING moved, measured
+/// against the state captured before the call (no restore). The keeper's Refresh crank brought
+/// the account current first, as the crank's Liquidate plan requires a current certificate.
+#[test]
+fn rc1_refused_solvent_liquidation_with_a_fee_moves_nothing_direct() {
+    let mut w = World::new().to_solvent_liquidatable();
+    let _ = refresh1(&mut w.h, &mut w.m, &mut w.trader);
+    let before = w.bytes();
+    let cap0 = w.trader.capital.get();
+    let ins0 = w.h.insurance.get();
+    let r = liquidate1(&mut w.h, &mut w.m, &mut w.trader, None);
+    println!(
+        "direct: {r:?}; capital {cap0}->{} insurance {ins0}->{}",
+        w.trader.capital.get(),
+        w.h.insurance.get()
+    );
+    assert_eq!(r.map(|_| ()), Err(V16Error::NonProgress));
+    assert_eq!(
+        w.trader.capital.get(),
+        cap0,
+        "no fee on a refused liquidation"
+    );
+    assert_eq!(
+        w.h.insurance.get(),
+        ins0,
+        "no insurance credit on a refused liquidation"
+    );
+    assert!(unit_a1(&w.m));
+    assert!(
+        w.bytes() == before,
+        "a refused liquidation changed engine state"
+    );
+}
+
+/// RED on 3c6a5a2c. The wrapper's tag-5 form (`permissionless_auto_crank_s10`, no bound vault
+/// LP): the first crank certifies the stale account (Refresh, real progress), the next selects
+/// Liquidate and is refused by S1(a). The wrapper commits a `NonProgress` when the crank accrued
+/// the market (`v16_program.rs` tag-5 `Err(NonProgress) if market_accrual_performed => None`),
+/// so the engine itself must leave everything as it was before that call.
+#[test]
+fn rc1_refused_solvent_liquidation_with_a_fee_moves_nothing_auto_crank() {
+    let mut w = World::new().to_solvent_liquidatable();
+    let mut selected_liquidate = false;
+    for _ in 0..8 {
+        let before = w.bytes();
+        let cap0 = w.trader.capital.get();
+        let ins0 = w.h.insurance.get();
+        match auto_crank1(&mut w.h, &mut w.m, &mut w.trader) {
+            Ok(r) => {
+                assert!(
+                    !matches!(r.selected, AutoCrankPlanV16::Liquidate { .. }),
+                    "a solvent unilateral liquidation ran: {r:?}"
+                );
+                continue;
+            }
+            Err(e) => {
+                println!(
+                    "crank: {e:?}; capital {cap0}->{} insurance {ins0}->{}",
+                    w.trader.capital.get(),
+                    w.h.insurance.get()
+                );
+                assert_eq!(e, V16Error::NonProgress);
+                assert_eq!(w.trader.capital.get(), cap0, "no fee on a refused crank");
+                assert_eq!(w.h.insurance.get(), ins0);
+                assert!(unit_a1(&w.m));
+                assert!(
+                    w.bytes() == before,
+                    "a refused crank liquidation changed engine state"
+                );
+                selected_liquidate = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        selected_liquidate,
+        "the crank never reached the refused Liquidate plan"
+    );
+}
+
+/// GREEN on both: the same account matched against the bound counterparty (Lean mode 1) is
+/// liquidated, the fee is charged to insurance, and `A` stays at unit.
+#[test]
+fn rc1_matched_solvent_liquidation_charges_the_fee_and_keeps_unit_a() {
+    let mut w = World::new().to_solvent_liquidatable();
+    let ins0 = w.h.insurance.get();
+    let o = liquidate1(&mut w.h, &mut w.m, &mut w.trader, Some(&mut w.lp)).expect("matched");
+    assert!(o.fee_charged > 0);
+    assert_eq!(w.h.insurance.get(), ins0 + o.fee_charged);
+    assert!(unit_a1(&w.m));
+}
+
+// =============================================================================================
+// HIGH 2: per-leg shortfall on a locked multi-asset account
+// =============================================================================================
+
+const P0: u64 = 1_000_000;
+const MARKET_ID: [u8; 32] = [7; 32];
+const OWNER: [u8; 32] = [9; 32];
+
+fn band_cfg(slots: u16) -> V16Config {
+    let mut c = V16Config::public_user_fund_with_market_slots(slots, slots as u32, 0, 10);
+    c.maintenance_margin_bps = 500;
+    c.initial_margin_bps = 1_000;
+    c.min_nonzero_mm_req = 10_000;
+    c.min_nonzero_im_req = 20_000;
+    c.liquidation_fee_bps = 50;
+    c.liquidation_fee_cap = 1_000_000_000_000;
+    c.min_liquidation_abs = 0;
+    c.max_abs_funding_e9_per_slot = 111;
+    c.max_price_move_bps_per_slot = 100;
+    c.max_accrual_dt_slots = 3;
+    c.min_funding_lifetime_slots = 3;
+    c.max_trading_fee_bps = 100;
+    c.rent_max_e9_per_slot = 23;
+    c.max_bankrupt_close_lifetime_slots = 1_000_000;
+    c
+}
+
+#[derive(Clone)]
+struct W2 {
+    header: Header,
+    markets: Markets,
+    accounts: Vec<Acct>,
+    now: u64,
+}
+
+impl W2 {
+    fn new(cfg: V16Config, deposits: &[u128], n: usize) -> Self {
+        cfg.validate_public_user_fund().expect("cfg validates");
+        let mut header =
+            MarketGroupV16HeaderAccount::new_dynamic(MARKET_ID, cfg, n as u32, 0).unwrap();
+        let mut markets: Markets = (0..n)
+            .map(|i| Market::new(i as u64, EngineAssetSlotV16Account::default()))
+            .collect();
+        for i in 0..n {
+            header
+                .activate_empty_asset_slot_not_atomic(
+                    i as u32,
+                    &mut markets[i].engine,
+                    P0,
+                    (i + 1) as u64,
+                )
+                .unwrap();
+        }
+        let mut accounts = Vec::new();
+        for i in 0..deposits.len() {
+            let mut k = [1u8; 32];
+            k[0] = i as u8;
+            k[1] = 1;
+            let prov = ProvenanceHeaderV16Account::from_runtime(&ProvenanceHeaderV16::new(
+                MARKET_ID, k, OWNER,
+            ));
+            let mut a = PortfolioAccountV16Account::default();
+            a.init_empty_in_place(prov).unwrap();
+            accounts.push(a);
+        }
+        let mut w = Self {
+            header,
+            markets,
+            accounts,
+            now: 1,
+        };
+        for (i, d) in deposits.iter().enumerate() {
+            w.with(i, |m, a| m.deposit_not_atomic(a, *d)).unwrap();
+        }
+        w
+    }
+
+    fn with<R>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut MarketGroupV16ViewMut<'_, u64>, &mut PortfolioV16ViewMut<'_>) -> R,
+    ) -> R {
+        let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+        let mut a = PortfolioV16ViewMut::new(&mut self.accounts[i]);
+        f(&mut m, &mut a)
+    }
+
+    fn with2<R>(
+        &mut self,
+        i: usize,
+        j: usize,
+        f: impl FnOnce(
+            &mut MarketGroupV16ViewMut<'_, u64>,
+            &mut PortfolioV16ViewMut<'_>,
+            &mut PortfolioV16ViewMut<'_>,
+        ) -> R,
+    ) -> R {
+        assert_ne!(i, j);
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        let (left, right) = self.accounts.split_at_mut(hi);
+        let (a_lo, a_hi) = (&mut left[lo], &mut right[0]);
+        let (x, y) = if i < j { (a_lo, a_hi) } else { (a_hi, a_lo) };
+        let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+        let mut xv = PortfolioV16ViewMut::new(x);
+        let mut yv = PortfolioV16ViewMut::new(y);
+        f(&mut m, &mut xv, &mut yv)
+    }
+
+    fn asset(&self, i: usize) -> percolator::AssetStateV16 {
+        self.markets[i].engine.asset.try_to_runtime().unwrap()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let refs: Vec<&Acct> = self.accounts.iter().collect();
+        state_bytes(&self.header, &self.markets, &refs)
+    }
+
+    fn trade(&mut self, ai: usize, long: usize, short: usize, q: u128) -> Result<(), V16Error> {
+        let price = self.asset(ai).effective_price;
+        self.with2(long, short, |m, l, s| {
+            m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                l,
+                s,
+                TradeRequestV16 {
+                    asset_index: ai,
+                    size_q: q as i128,
+                    exec_price: price,
+                    fee_bps: 0,
+                },
+                true,
+            )
+            .map(|_| ())
+        })
+    }
+
+    fn step_price(&mut self, ai: usize, target: u64) {
+        {
+            let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+            m.set_asset_raw_oracle_target_not_atomic(ai, target)
+                .unwrap();
+        }
+        let a = self.asset(ai);
+        let cfg = self.header.config.try_to_runtime_shape().unwrap();
+        let dt = (self.now - a.slot_last)
+            .min(cfg.max_accrual_dt_slots)
+            .max(1);
+        let p = a.effective_price;
+        let exposed = a.oi_eff_long_q != 0 || a.oi_eff_short_q != 0;
+        let capped = if !exposed {
+            target
+        } else {
+            let md =
+                (p as u128 * cfg.max_price_move_bps_per_slot as u128 * dt as u128 / 10_000) as u64;
+            if target > p {
+                p + md.min(target - p)
+            } else {
+                p - md.min(p - target)
+            }
+        };
+        let now = self.now;
+        {
+            let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
+            let _ = m.accrue_asset_to_not_atomic(ai, now, capped, 0, true);
+        }
+        let mut a = self.asset(ai);
+        a.raw_oracle_target_price = capped;
+        self.markets[ai].engine.asset = AssetStateV16Account::from_runtime(&a);
+    }
+
+    fn refresh(&mut self, i: usize) -> Result<percolator::HealthCertV16, V16Error> {
+        let mut last = Err(V16Error::Stale);
+        for _ in 0..16 {
+            last = self.with(i, |m, a| m.full_account_refresh_not_atomic(a));
+            if last != Err(V16Error::Stale) && last != Err(V16Error::BStale) {
+                break;
+            }
+        }
+        last
+    }
+
+    fn auto_crank(&mut self, i: usize) -> Result<percolator::AutoCrankResultV16, V16Error> {
+        let now_slot = self.header.current_slot.get();
+        let obs: Vec<AutoCrankObservationV16> = (0..self.markets.len())
+            .map(|ai| AutoCrankObservationV16 {
+                asset_index: ai,
+                effective_price: self.asset(ai).effective_price,
+                funding_rate_e9: 0,
+            })
+            .collect();
+        self.with(i, |m, a| {
+            m.permissionless_auto_crank_s10_not_atomic(
+                a,
+                AutoCrankWorkV16 {
+                    now_slot,
+                    observations: &obs,
+                    resolved_close_fee_rate_per_slot: 0,
+                },
+                S10_MAX_MOVES_PER_INSTRUCTION,
+            )
+        })
+    }
+}
+
+/// The Upstream seat's fixture: account 0 long asset 0 (vs 1) and long asset 1 (vs 2); account 3
+/// also long asset 1 (vs 2), so closing account 0's asset-1 leg is not a full drain. Asset 0's
+/// mark falls (the loss is asset 0's); asset 1 never moves. Returns the world once account 0 is
+/// locked (multi-leg deficit) with the loss on record.
+fn latched(deposit: u128) -> Option<W2> {
+    let q = POS_SCALE;
+    let mut w = W2::new(
+        band_cfg(2),
+        &[
+            deposit,
+            50_000_000,
+            100_000_000,
+            50_000_000,
+            50_000_000,
+            50_000_000,
+        ],
+        2,
+    );
+    w.trade(0, 0, 1, q).ok()?;
+    w.trade(1, 0, 2, q).ok()?;
+    w.trade(1, 3, 2, q).ok()?;
+    w.refresh(0).ok()?;
+    for _ in 0..60 {
+        w.now += 1;
+        w.step_price(0, 1);
+        w.step_price(1, P0);
+        let _ = w.refresh(0);
+        if w.accounts[0].pnl.get() < 0 && w.accounts[0].liquidation_lock != 0 {
+            return Some(w);
+        }
+    }
+    None
+}
+
+fn latched_world() -> W2 {
+    for dep in [260_000u128, 200_000, 300_000, 150_000, 400_000, 500_000] {
+        if let Some(w) = latched(dep) {
+            return w;
+        }
+    }
+    panic!("fixture never latched");
+}
+
+/// RED on 3c6a5a2c (Upstream PoC: booked 0, A_short 1e15 -> 5e14, fresh opens AdlReduceOnly).
+/// Liquidating the locked account's asset-1 leg (asset 1 had no loss of its own) through the
+/// production entry with no counterparty: refused, nothing moved (vs the pre-call bytes), asset 1
+/// stays at unit `A`, and a fresh pair can open on asset 1.
+#[test]
+fn rc1_locked_close_of_a_leg_without_own_loss_is_refused_not_adled() {
+    let mut w = latched_world();
+    let a1 = w.asset(1);
+    assert_eq!((a1.a_long, a1.a_short), (ADL_ONE, ADL_ONE));
+    let before = w.bytes();
+    let out = w.with(0, |m, a| {
+        m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 1 })
+    });
+    let a1 = w.asset(1);
+    println!(
+        "liq asset 1 -> {:?}; A_short {} oiL {} oiS {}",
+        out.as_ref()
+            .map(|o| (o.closed_q, o.insurance_used, o.residual_booked)),
+        a1.a_short,
+        a1.oi_eff_long_q,
+        a1.oi_eff_short_q
+    );
+    assert_eq!(out.map(|_| ()), Err(V16Error::NonProgress));
+    assert_eq!(
+        (a1.a_long, a1.a_short),
+        (ADL_ONE, ADL_ONE),
+        "asset 1 must stay at unit A"
+    );
+    assert!(
+        w.bytes() == before,
+        "the refused close changed engine state"
+    );
+    w.trade(1, 4, 5, POS_SCALE / 10)
+        .expect("a fresh pair can open on asset 1");
+}
+
+/// GREEN after the fix (new): the same asset-1 leg taken by a counterparty holding the opposite
+/// leg (Lean mode 1, the takeover) closes with no `A` move on asset 1.
+#[test]
+fn rc1_locked_close_of_a_leg_without_own_loss_may_be_matched() {
+    let mut w = latched_world();
+    let cp_q0 = w.accounts[2]
+        .legs
+        .iter()
+        .map(|l| l.try_to_runtime().unwrap())
+        .find(|l| l.active && l.asset_index == 1)
+        .unwrap()
+        .basis_pos_q;
+    let out = w.with2(0, 2, |m, a, cp| {
+        m.liquidate_account_against_counterparty_not_atomic(
+            a,
+            cp,
+            LiquidationRequestV16 { asset_index: 1 },
+        )
+    });
+    let a1 = w.asset(1);
+    println!("matched liq asset 1 -> {out:?}; A_short {}", a1.a_short);
+    let o = out.expect("matched close of the non-short leg");
+    assert!(o.closed_q > 0);
+    assert_eq!(
+        (o.insurance_used, o.residual_booked, o.explicit_loss),
+        (0, 0, 0)
+    );
+    assert_eq!((a1.a_long, a1.a_short), (ADL_ONE, ADL_ONE));
+    let cp_q1 = w.accounts[2]
+        .legs
+        .iter()
+        .map(|l| l.try_to_runtime().unwrap())
+        .find(|l| l.active && l.asset_index == 1)
+        .map_or(0, |l| l.basis_pos_q);
+    assert!(
+        cp_q1.unsigned_abs() < cp_q0.unsigned_abs(),
+        "the counterparty took the close"
+    );
+    w.trade(1, 4, 5, POS_SCALE / 10)
+        .expect("opens on asset 1 stay open");
+}
+
+/// RED on 3c6a5a2c (the crank picks the riskier asset-1 leg and ADLs asset 1). The public crank on
+/// the locked account liquidates the leg whose own domain is short (asset 0, where the loss was
+/// realized) and never moves asset 1's `A`.
+#[test]
+fn rc1_crank_liquidates_the_short_leg_first_and_never_adls_the_other_market() {
+    let mut w = latched_world();
+    let mut liquidated_assets = Vec::new();
+    for _ in 0..12 {
+        let before = w.bytes();
+        match w.auto_crank(0) {
+            Ok(r) => {
+                if let AutoCrankPlanV16::Liquidate { asset_index } = r.selected {
+                    liquidated_assets.push(asset_index);
+                }
+            }
+            Err(e) => {
+                // a refusal moves nothing
+                assert!(w.bytes() == before, "refused crank changed state ({e:?})");
+                break;
+            }
+        }
+        let a1 = w.asset(1);
+        assert_eq!(
+            (a1.a_long, a1.a_short),
+            (ADL_ONE, ADL_ONE),
+            "asset 1 left unit A"
+        );
+        if w.accounts[0].legs.iter().all(|l| {
+            !l.try_to_runtime().unwrap().active || l.try_to_runtime().unwrap().asset_index != 0
+        }) {
+            break;
+        }
+    }
+    println!("liquidated assets in order: {liquidated_assets:?}");
+    assert_eq!(
+        liquidated_assets.first(),
+        Some(&0),
+        "the short leg (asset 0) goes first"
+    );
+    w.trade(1, 4, 5, POS_SCALE / 10)
+        .expect("opens on asset 1 stay open");
+}

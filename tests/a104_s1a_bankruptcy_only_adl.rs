@@ -31,6 +31,20 @@ use percolator::{
 };
 use proptest::prelude::*;
 
+/// The whole engine state as bytes (group header, market, every account): RC1 compares a refused
+/// call's post-state with the state captured BEFORE the call, with no restore in between.
+fn world_bytes(h: &Header, m: &Markets, accts: &[Acct]) -> Vec<u8> {
+    let mut out = bytemuck::bytes_of(h).to_vec();
+    for mk in m {
+        out.extend_from_slice(bytemuck::bytes_of(&mk.engine));
+        out.extend_from_slice(&mk.wrapper.to_le_bytes());
+    }
+    for a in accts {
+        out.extend_from_slice(bytemuck::bytes_of(a));
+    }
+    out
+}
+
 const PRICE: u64 = 1_000_000;
 const LOT: u128 = 3 * POS_SCALE;
 const BOUND_SCALE: u128 = 1_000_000_000_000;
@@ -40,7 +54,9 @@ type Markets = Vec<Market<u64>>;
 type Acct = PortfolioAccountV16Account;
 
 /// The bigtest finding-2 fixture (`tests/bigtest_f2_liquidation_adl_latch.rs`): IMR 10% / MMR 5%,
-/// a 2% per-slot move cap under a 2-slot accrual window, no liquidation or trading fee.
+/// a 2% per-slot move cap under a 2-slot accrual window, no trading fee. RC1 (council port74d r1
+/// MED 5): a NONZERO liquidation fee (50 bps, no floor), so a refusal that charged the fee before
+/// refusing would show in every check below.
 fn market_fixture(init_price: u64) -> (Header, Markets) {
     let mut cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 100_000);
     cfg.max_abs_funding_e9_per_slot = 10_000;
@@ -49,6 +65,12 @@ fn market_fixture(init_price: u64) -> (Header, Markets) {
     cfg.maintenance_margin_bps = 500;
     cfg.max_accrual_dt_slots = 2;
     cfg.min_funding_lifetime_slots = 2;
+    cfg.liquidation_fee_bps = 50;
+    // The solvency envelope check bounds the fee tail by the MM floor (as in the RC1 fixture).
+    cfg.min_nonzero_mm_req = 10_000;
+    cfg.min_nonzero_im_req = 20_000;
+    cfg.liquidation_fee_cap = 1_000_000_000;
+    cfg.min_liquidation_abs = 0;
     let mut header = MarketGroupV16HeaderAccount::new_dynamic([1; 32], cfg, 1, 0).unwrap();
     let mut markets = vec![Market::new(0, EngineAssetSlotV16Account::default())];
     header
@@ -555,6 +577,22 @@ fn a104_refused_solvent_liquidation_leaves_the_market_live() {
     w.refresh_others();
     let r = refresh(&mut w.h, &mut w.m, &mut w.trader);
     println!("refresh of the still-liquidatable trader -> {r:?}");
+    // RC1 (MED 5): asserted, not printed. The keeper's Refresh crank certifies the still
+    // liquidatable account (it is not left stale or locked by the refused liquidation).
+    assert_eq!(r, Ok(()), "refresh of the refused account");
+    assert_eq!(
+        (
+            w.trader.stale_state,
+            w.trader.b_stale_state,
+            w.trader.liquidation_lock
+        ),
+        (0, 0, 0),
+        "the refused account is current and unlocked"
+    );
+    assert!(
+        unit_a(&w.m),
+        "A still at unit after the refusal and the refresh"
+    );
     open_probe(&mut w.h, &mut w.m, 90).expect("opens are not blocked");
     // the keeper's matched liquidation still works on the next slot
     liquidate(&mut w.h, &mut w.m, &mut w.trader, Some(&mut w.lp)).expect("matched liquidation");
@@ -620,6 +658,54 @@ struct Stats {
     bankrupt: usize,
     /// NonProgress closes (S1(a) refusals and not-liquidatable / no-progress refusals)
     refused: usize,
+    /// RC1 (MED 5): S1(a) refusals specifically: the production call returned `NonProgress`
+    /// while the S1(a)-exempt entry on a copy of the same pre-state closed the position.
+    s1a_refused_liq: usize,
+    s1a_refused_tag44: usize,
+    /// liquidations that charged a nonzero fee (the fixture is not zero-fee)
+    liq_fee_charged: usize,
+}
+
+/// Was this `NonProgress` an S1(a) refusal? The exempt (test-only, no S1(a)) entry run on a copy of
+/// the pre-call state closes the position.
+/// `world_bytes` after the engine's full account refresh of `accts[t]` on a COPY of the state
+/// (the state itself is not touched); the plain pre-state when that refresh refuses.
+fn refreshed_world_bytes(h: &Header, m: &Markets, accts: &[Acct], t: usize) -> Vec<u8> {
+    let (mut h2, mut m2, mut a2) = (*h, m.clone(), accts.to_vec());
+    let ok = {
+        let mut market = MarketGroupV16ViewMut::new(&mut h2, &mut m2);
+        let mut v = PortfolioV16ViewMut::new(&mut a2[t]);
+        market.full_account_refresh_not_atomic(&mut v).is_ok()
+    };
+    if ok {
+        world_bytes(&h2, &m2, &a2)
+    } else {
+        world_bytes(h, m, accts)
+    }
+}
+
+fn s1a_refused_liquidation(h: &Header, m: &Markets, a: &Acct) -> bool {
+    let (mut h, mut m, mut a) = (*h, m.clone(), *a);
+    let mut market = MarketGroupV16ViewMut::new(&mut h, &mut m);
+    let mut v = PortfolioV16ViewMut::new(&mut a);
+    market
+        .liquidate_account_s1a_exempt_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 0 })
+        .is_ok_and(|o| o.closed_q > 0)
+}
+
+fn s1a_refused_tag44(h: &Header, m: &Markets, a: &Acct, reduce_q: u128) -> bool {
+    let (mut h, mut m, mut a) = (*h, m.clone(), *a);
+    let mut market = MarketGroupV16ViewMut::new(&mut h, &mut m);
+    let mut v = PortfolioV16ViewMut::new(&mut a);
+    market
+        .rebalance_reduce_position_s1a_exempt_not_atomic(
+            &mut v,
+            RebalanceRequestV16 {
+                asset_index: 0,
+                reduce_q,
+            },
+        )
+        .is_ok_and(|o| o.reduced_q > 0)
 }
 
 /// Over random open / bilateral reduce / tag 44 / liquidate (with or without a counterparty)
@@ -627,7 +713,8 @@ struct Stats {
 /// - S1(a) (Lean `adl_only_on_own_market_bankruptcy`): the asset leaves unit `A` only in a
 ///   step that is a liquidation booking a bankruptcy (insurance, residual or explicit loss);
 /// - an open is refused `AdlReduceOnly` only after such a bankruptcy;
-/// - a refused solvent close moves nothing (A, OI, raw basis, every equity, every ledger term);
+/// - an S1(a)-refused close moves nothing: the whole state (group header, market, every account,
+///   byte for byte) equals the state captured BEFORE the call, with NO restore (RC1, MED 5);
 /// - the ledger identity `V == C+I+E+Fa+R`, `R >= 0`, holds after every step and V is
 ///   constant (no deposits or withdrawals in the sequence, no fees in this fixture).
 fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
@@ -709,14 +796,20 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                 }
             }
             Op::Tag44 { a, q } => {
-                let r = tag44(
-                    &mut h,
-                    &mut m,
-                    &mut accts[a],
-                    u128::from(q) * POS_SCALE / 100,
-                );
+                let reduce_q = u128::from(q) * POS_SCALE / 100;
+                let pre = world_bytes(&h, &m, &accts);
+                let s1a = s1a_refused_tag44(&h, &m, &accts[a], reduce_q);
+                let r = tag44(&mut h, &mut m, &mut accts[a], reduce_q);
                 if r == Err(V16Error::NonProgress) {
                     refused_close = true;
+                    if s1a {
+                        // no restore: the refusal itself must have moved nothing
+                        st.s1a_refused_tag44 += 1;
+                        prop_assert!(
+                            world_bytes(&h, &m, &accts) == pre,
+                            "S1(a)-refused tag 44 changed state"
+                        );
+                    }
                 }
                 if r.is_ok() {
                     st.tag44_ok += 1;
@@ -732,6 +825,12 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                 let mut any_ok = false;
                 for k in 0..4 {
                     let t = (a + k) % 4;
+                    // Lean settles the leg before its `require`; a refused liquidation may leave
+                    // exactly the refresh any keeper may run on the account (the tag-5 crank plans
+                    // Liquidate only on a refreshed account, where that refresh is the identity),
+                    // and nothing else: no fee, principal, insurance, B, position, A or OI.
+                    let pre = refreshed_world_bytes(&h, &m, &accts, t);
+                    let s1a = s1a_refused_liquidation(&h, &m, &accts[t]);
                     let r = match cp {
                         Some(c) if c != t => {
                             let (x, y) = pair_mut(&mut accts, t, c);
@@ -742,6 +841,9 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                     match r {
                         Ok(o) => {
                             st.liq_ok += 1;
+                            if o.fee_charged > 0 {
+                                st.liq_fee_charged += 1;
+                            }
                             if o.insurance_used + o.residual_booked + o.explicit_loss > 0 {
                                 bankrupt_step = true;
                             } else {
@@ -753,6 +855,14 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                         Err(e) => {
                             if e == V16Error::NonProgress {
                                 any_nonprogress = true;
+                                if s1a {
+                                    // no restore before this check: the refusal moved nothing
+                                    st.s1a_refused_liq += 1;
+                                    prop_assert!(
+                                        world_bytes(&h, &m, &accts) == pre,
+                                        "S1(a)-refused liquidation changed state"
+                                    );
+                                }
                             }
                             (h, m, accts) = snap.clone();
                         }
@@ -792,14 +902,6 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                 "S1(a) violated: A left unit without a bankruptcy (A {:?})",
                 a_sides(&m)
             );
-        }
-        if refused_close {
-            // the refused close is reverted (SVM); the reverted state is the snapshot, so
-            // nothing moved. Check the snapshot itself is what we continue from.
-            prop_assert_eq!(a_sides(&m), a_sides(&snap.1));
-            for (x, y) in accts.iter().zip(snap.2.iter()) {
-                prop_assert_eq!(equity(x), equity(y));
-            }
         }
         let (v, ..) = ledger(&h);
         prop_assert_eq!(v, v0, "V constant");
@@ -841,5 +943,18 @@ fn a104_prop_coverage_is_not_vacuous() {
         "{st:?}"
     );
     assert!(st.bankrupt > 0, "no bankruptcy reached: {st:?}");
-    assert!(st.refused > 0, "no S1(a) refusal reached: {st:?}");
+    assert!(st.refused > 0, "no refusal reached: {st:?}");
+    // RC1 (MED 5): S1(a) refusals counted specifically, for both entries, and fees are charged.
+    assert!(
+        st.s1a_refused_liq > 0,
+        "no S1(a)-refused liquidation reached: {st:?}"
+    );
+    assert!(
+        st.s1a_refused_tag44 > 0,
+        "no S1(a)-refused tag 44 reached: {st:?}"
+    );
+    assert!(
+        st.liq_fee_charged > 0,
+        "no liquidation charged a fee: {st:?}"
+    );
 }

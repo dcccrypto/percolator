@@ -1999,12 +1999,39 @@ open until a side is flat (findings-vs-v22 A1-04: one unit of tag 44 was enough)
 **Rule (this engine).** A solvent unilateral close may not take an asset out of unit `A`
 (`kernel_s1a_unilateral_close_admitted`, `require_s1a_unilateral_close_admitted`). It is checked before the
 two production closes that can start from unit `A`: the owner's tag 44 (`rebalance_reduce_position_not_atomic`,
-never a bankruptcy close) and a liquidation close the counterparty did not take, which is "bankrupt" exactly
-when it is locked or books a residual, insurance, B or an explicit loss (the complement of the existing
-matched-close eligibility; Lean `shortfall > 0`). A refused close returns `NonProgress`. The matched close
-against the bound counterparty (`try_reduce_position_matched`, bigtest finding 2) is the mode-1 analogue and is
-unchanged. Tests: `tests/a104_s1a_bankruptcy_only_adl.rs` (RED on fe3927ec), `tests/bigtest_f2_liquidation_
-adl_latch.rs` (updated).
+never a bankruptcy close) and a liquidation close the counterparty does not take. A refused close returns
+`NonProgress`. The matched close against the bound counterparty (`try_reduce_position_matched`, bigtest
+finding 2) is the mode-1 analogue. Tests: `tests/a104_s1a_bankruptcy_only_adl.rs` (RED on fe3927ec),
+`tests/a104_s1a_rc1_atomic_per_leg.rs` (RED on 3c6a5a2c), `tests/bigtest_f2_liquidation_adl_latch.rs` (updated).
+
+**Per leg, as Lean (RC1, council port74d r1 HIGH 2).** Lean's `shortfall` is the closed leg's own loss beyond
+its own pnl, the free capital and that leg's `lockedMm` (`settleAndRefreshLeg` / `settleFirewallLoss`); another
+leg's loss never makes it bankrupt. Here realized losses sit in the account-global `pnl` with the loss domain on
+record, so a liquidation close is "bankrupt" for S1(a) exactly when the account is short after principal
+(`pnl < 0`, `|pnl| > capital`, measured before the fee, as Lean measures `shortfall` before its fee) AND the loss
+on record is the closed leg's own domain (`kernel_s1a_closed_leg_own_shortfall`). An UNLOCKED account's deficit
+was realized while it held one leg (a loss beside a second leg sets the lock) and liquidation charges it to the
+closed leg's domain, so for an unlocked account an untagged record also counts as the closed leg's own; a record
+naming another domain never does. Departure: Lean's firewall is per leg (`lockedMm`); here the capital that
+absorbs the loss first is the account's whole capital. Being locked is not enough: a
+locked multi-asset account's close of a leg whose market had no loss of its own is refused at unit `A` (or taken
+by the bound counterparty, Lean mode 1); it never cuts that market's `A`. A deficit on record as
+`Unattributable` on a LOCKED account (more than one domain) is no leg's own shortfall, so its unilateral closes are refused at unit
+`A` the same way (they still run inside an episode or as a full drain, S1a-2/3). The crank prefers the leg
+S1(a) admits (`kernel_auto_crank_liquidation_slot_s1a`), so a locked account's own-loss leg is liquidated
+first instead of the crank picking a riskier leg it would refuse on every call.
+
+**A refusal moves nothing (RC1, council port74d r1 HIGH 1).** Admission is decided read-only before the first
+value mutation of the close (locked pre-charge, fee, principal, insurance, B, position), from the same inputs
+(`matched_close_possible` is the exact predicate `try_reduce_position_matched` applies). As in Lean, the account
+is first refreshed (Lean settles the leg before its `require`); a refused liquidation leaves exactly that refresh,
+which any keeper may run, and nothing else: no fee, principal, insurance, B, position, `A` or OI (tests compare
+the whole state with a copy taken before the call, refreshed on the copy, never restored). The tag-5 crank plans
+`Liquidate` only on a refreshed account, so there the refusal changes no byte; the wrapper (percolator-prog#837)
+additionally reverts the crank if a refused Liquidate plan moved the account's capital, pnl, fee credits, legs or
+insurance. The late check stays as a hard check on the same predicate (defence in depth) plus a `debug_assert`.
+Tag 44 decides S1(a) on the committed leg before its settlement writes the account (settlement moves no `A` or
+OI); the late check stays. Its refusal is also an instruction error, so the wrapper reverts that transaction.
 
 **S1a-1. Error name.** Refused with the existing `NonProgress`; upstream uses `invalidParams`. A new variant would
 break the wrapper's exhaustive error map. ABI unchanged.
@@ -2019,7 +2046,8 @@ Spec-compliant alternative: a takeover / matched exit that works inside the epis
 sides reach zero and reset), not a lingering haircut; opens resume once the reset finalises (keeper refresh +
 `finalize_side_reset`). Lean returns to unit the same way (`r' = 0 -> ADL_ONE`).
 
-**S1a-4. A solvent liquidation needs the bound counterparty (Khubair decision pending).** Upstream's mode 1 is a
+**S1a-4. A solvent liquidation needs the bound counterparty (decided strict, lead 9 Dec 05:33 under the owner's
+delegation; rc1210 RC1).** Upstream's mode 1 is a
 takeover by any liquidator that signs and posts IM. We have no takeover; the only mode-1 path is the matched
 close against the market's bound vault LP, which only the crank passes and which needs an opposite LP leg at least
 the size of the close. When it cannot take the close, the solvent liquidation is refused (upstream's rule)
@@ -2027,11 +2055,31 @@ instead of haircutting the other side, so on a market with no bound vault LP, or
 side, a below-maintenance account waits until it is bankrupt (then mode 0 runs as before). Spec-compliant
 alternative: port Lean mode 1 (a liquidator-takeover instruction). The refusal cannot stall the crank: the
 crank plans `Liquidate` only on a current certificate and the Refresh crank still certifies a liquidatable
-account (`a104_refused_solvent_liquidation_leaves_the_market_live`).
+account (`a104_refused_solvent_liquidation_leaves_the_market_live`, asserted).
 
-**S1a-5. Tag 44 at unit A is refused.** The owner's matcher-free exit works only inside an episode (S1a-2) and
-for a full drain (S1a-3); otherwise owners close through the matcher, as in Lean. Not in Lean, so no
-spec-compliant alternative beyond this; an optional follow-up is tag 44 matched against the bound vault LP.
+*Cost.* With no usable bound vault LP (no LP, LP flat or on the victim's side, LP leg smaller than the close,
+LP stale or locked, or the keeper flag off) a solvent account below maintenance waits until it is bankrupt.
+The maintenance buffer then protects nothing, and the freeze is later and deeper, not avoided. Council port74d
+Risk PoC (`seats/risk/risk_seat_port74d.rs`): a clean 0.14-unit partial close with `A_short` 0.976 (old
+behaviour) becomes, five 1% steps later, a full 3-unit bankrupt close booking 2631 of loss with `A_short` 0.5,
+opens `AdlReduceOnly`, and the bankruptcy h-lock blocking insurance withdrawals until it clears. The LP, Trader
+and Attacker seats reproduced the same shape. The vault LP's own portfolio is never solvent-liquidatable
+(it cannot be its own counterparty). Lean avoids this with a mode-1 takeover by any liquidator; porting that
+is post-RC.
+
+*Deploy gates (devnet RC and any later cluster).* (1) The keeper runs with
+`KEEPER_V22_LIQUIDATE_MATCH_VAULT_LP=ON` wherever this engine runs, so every liquidation crank passes the bound
+vault LP. (2) Every RC market has a bound vault LP with liquidity on both sides. (3) The keeper alerts on an
+account that stays liquidatable while its crank returns `EngineNonProgress`, and skips it so its accrual is not
+rolled back with it.
+
+**S1a-5. Tag 44 at unit A is refused (decided strict, lead 9 Dec 05:33; rc1210 RC1).** The owner's matcher-free
+exit works only inside an episode (S1a-2) and for a full drain (S1a-3); otherwise owners close through the
+matcher, as in Lean. Not in Lean, so no spec-compliant alternative beyond this; an optional follow-up is tag 44
+matched against the bound vault LP. Error mapping: the engine returns `NonProgress`, the wrapper maps it to
+`EngineNonProgress`; the app shows it on a tag-44 close at unit `A` as "close via the market maker" and routes
+the close through the matcher. The app change is a follow-up (not in this PR); until it ships the user sees the
+generic error.
 
 **Test support.** Suites that need an ADL state only as a fixture call `*_s1a_exempt_not_atomic` (feature
 `s1a-exempt-test-support`, enabled only by this crate's self dev-dependency; `compile_error!` on
