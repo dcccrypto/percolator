@@ -11424,9 +11424,29 @@ fn proof_v16_view_fee_sync_settles_negative_pnl_before_fee() {
     assert_eq!(market.header.vault.get(), capital);
 }
 
+/// audit3 R1: the spec 6 step 7 write-off is unreachable in a harness that pins capital > 0 (the
+/// principal step pays, and the fee charge does not settle). Stubbing it with an assert keeps that
+/// claim checked (reaching it fails the proof) while sparing CBMC the domain-charge body that a
+/// symbolic loss provenance would otherwise pull into the formula.
+fn a3_r1_write_off_unreachable<'a, T>(
+    _market: &mut MarketGroupV16ViewMut<'a, T>,
+    _account: &mut PortfolioV16ViewMut<'_>,
+    _charged: &mut (u128, u128, u128),
+) -> percolator::v16::V16Result<bool>
+where
+    T: 'a,
+{
+    assert!(false, "audit3 R1 write-off reached in a capital > 0 settlement harness");
+    Ok(false)
+}
+
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
+#[kani::stub(
+    percolator::v16::MarketGroupV16ViewMut::resolve_flat_unattributed_deficit_locally,
+    a3_r1_write_off_unreachable
+)]
 fn proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee() {
     let capital_raw: u8 = kani::any();
     let hidden_loss_raw: u8 = kani::any();
@@ -14983,16 +15003,16 @@ fn proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency() {
     // (proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency).
     kani::assume(capital > 0);
 
-    let (market_id, _, _) = ids();
-    let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
-    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
-    let mut markets = [Market::new(0u64, EngineAssetSlotV16Account::default())];
+    // audit3 R1: an activated market and an initialised account (one_market_view_fixture, as the
+    // sibling settlement harnesses use). The former bare header + default account made every
+    // partial settlement (0 < capital < loss) return HiddenLeg, so this harness failed on base
+    // fe3927ec too (kani-r2/base-inductive, 37 s; native replay Err(HiddenLeg) at capital 3, loss 10).
+    let (mut header, mut markets, mut acct_header) = one_market_view_fixture();
     header.vault = V16PodU128::new(vault);
     header.c_tot = V16PodU128::new(c_tot);
     header.insurance = V16PodU128::new(insurance);
     header.negative_pnl_account_count = V16PodU64::new(1); // the one negative account
 
-    let mut acct_header = PortfolioAccountV16Account::default();
     acct_header.capital = V16PodU128::new(capital);
     acct_header.pnl = V16PodI128::new(pnl);
 

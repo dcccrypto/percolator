@@ -17463,6 +17463,37 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.set_account_pnl_inner(account, new_pnl, None, 0, None, None)
     }
 
+    /// audit3 R1: `set_account_pnl(account, 0)` for an account whose PnL is negative, i.e.
+    /// `set_account_pnl_inner` with `old_pos == new_pos == 0` (increase 0, no source domain):
+    /// the positive totals are unchanged (`pnl_pos_bound_tot` re-derived as there), the
+    /// negative-PnL count and the unattributed-loss lock/provenance follow the sign, the health
+    /// cert is invalidated. Kept separate so the spec 6 step 7 write-off on the settlement core
+    /// does not drag the positive-decrease (source-claim burn) path into every proof that
+    /// reaches settlement. Refuses a nonnegative PnL.
+    fn write_off_negative_account_pnl(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+    ) -> V16Result<()> {
+        let old_pnl = account.header.pnl.get();
+        if old_pnl >= 0 {
+            return Err(V16Error::InvalidConfig);
+        }
+        self.header.pnl_pos_bound_tot = V16PodU128::new(V16Core::amount_from_bound_num(
+            self.header.pnl_pos_bound_tot_num.get(),
+        )?);
+        self.header.negative_pnl_account_count = V16PodU64::new(
+            V16Core::kernel_negative_pnl_account_count(
+                self.header.negative_pnl_account_count.get(),
+                old_pnl,
+                0,
+            )?,
+        );
+        Self::sync_unattributed_loss_lock(account, 0, None)?;
+        account.header.pnl = V16PodI128::new(0);
+        account.header.health_cert.valid = 0;
+        Ok(())
+    }
+
     /// A pnl write that books a single leg's realized loss: `loss_domain` is that leg's loss
     /// domain (`insurance_domain_index(asset, leg.side)`), recorded as the loss provenance (#299).
     fn set_account_pnl_for_loss(
@@ -27885,10 +27916,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // exactly as the liquidation body does at the full close of d's own leg (spec req 5). Only
         // when `d` cannot absorb it in one step (insurance + B capacity short, or the asset is no
         // longer live-reducible) is the deficit written off, whole, without touching insurance.
-        let record = effective_loss_provenance(
-            decode_loss_provenance(account.header.loss_provenance.get())?,
-            account.header.pnl.get(),
-        );
+        // The route keys on the RECORDED provenance: `effective_loss_provenance` differs from it
+        // only by mapping None to Unattributable, and neither is a Domain, so the route is the
+        // same; keying on the raw field lets a fixed non-Domain record prune the ChargeDomain arm
+        // in every proof that reaches settlement (audit3 R1 Kani cost, kani-r2/diag).
+        let record = decode_loss_provenance(account.header.loss_provenance.get())?;
         // The recorded domain is charged whenever its asset can still be reduced in the live
         // market; how much it can absorb in one step only decides full vs partial (below).
         let route = match record {
@@ -27896,7 +27928,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 let (charge_asset, _) = self.domain_asset_side(domain)?;
                 flat_deficit_route(record, self.require_asset_live_reducible(charge_asset).is_ok())
             }
-            _ => flat_deficit_route(record, false),
+            _ => FlatDeficitRouteV16::WriteOff,
         };
         if let FlatDeficitRouteV16::ChargeDomain(domain) = route {
             self.charge_recorded_domain_up_to_capacity(account, domain, charged)?;
@@ -27915,7 +27947,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // (b) Truly unattributable (or uncoverable): the deficit is recognised account-locally.
         // Nothing new is marked on the h-lock: this moves no value and opens no new bankruptcy
         // event, so the byte keeps exactly the scope the original loss events gave it.
-        self.set_account_pnl(account, 0)?;
+        self.write_off_negative_account_pnl(account)?;
         account.header.health_cert.valid = 0;
         self.try_clear_bankruptcy_hlock_if_healthy()?;
         Ok(true)
