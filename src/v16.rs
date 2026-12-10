@@ -442,11 +442,14 @@ fn uncovered_loss_remains_with_open_risk(
     uncovered_loss_after_principal != 0 && !active_bitmap_is_empty(remaining_active_bitmap)
 }
 
-/// GH#292 (variants d / b-prime): the exact shape of the stranded state that is recognised
-/// account-locally: Live, flat, zero capital, negative PnL under the unattributed-loss lock, and no
-/// open bankruptcy-close ledger. Pure so Kani can prove it covers every stuck state.
+/// GH#292 (variants d / b-prime) + audit3 R1: the exact shape of the stranded state that is
+/// recognised account-locally: Live, flat, zero capital, negative PnL and no open bankruptcy-close
+/// ledger, locked or not. This is spec section 6 step 7 (flat and still negative after the
+/// principal step 6), run inside the principal-settlement core so every touch applies it; the
+/// recorded loss domain is charged first (D8), the rest written off. Pure so Kani can prove it
+/// covers every stuck state.
 #[inline]
-fn flat_locked_deficit_is_writable_off(
+fn flat_zero_capital_deficit_is_writable_off(
     live: bool,
     pnl: i128,
     capital: u128,
@@ -454,11 +457,20 @@ fn flat_locked_deficit_is_writable_off(
     flat: bool,
     pending_close_residual: bool,
 ) -> bool {
-    live && pnl < 0 && capital == 0 && locked && flat && !pending_close_residual
+    // audit3 R1 (A1-18 reopened): the lock is no longer a condition. A flat, zero-capital,
+    // negative-PnL account with no open close ledger is stranded whether or not it carries the
+    // unattributed-loss lock: the unlocked shape is reached by a B-settlement that detaches a
+    // prior-epoch leg (audit2 C5), by a tag-104 side reset that detaches an unliquidated bankrupt
+    // bystander (C4) and by a matched close (C2). It can't be liquidated (no leg) and the crank
+    // selects NoAction, so without this the negative-PnL count never returns to zero and the
+    // group bankruptcy h-lock stays latched in Live. spec.md section 6 step 7 has no lock
+    // condition either. `locked` is kept in the signature for the Kani harnesses that pin it.
+    let _ = locked;
+    live && pnl < 0 && capital == 0 && flat && !pending_close_residual
 }
 
 #[cfg(kani)]
-pub fn kani_flat_locked_deficit_is_writable_off(
+pub fn kani_flat_zero_capital_deficit_is_writable_off(
     live: bool,
     pnl: i128,
     capital: u128,
@@ -466,7 +478,7 @@ pub fn kani_flat_locked_deficit_is_writable_off(
     flat: bool,
     pending_close_residual: bool,
 ) -> bool {
-    flat_locked_deficit_is_writable_off(live, pnl, capital, locked, flat, pending_close_residual)
+    flat_zero_capital_deficit_is_writable_off(live, pnl, capital, locked, flat, pending_close_residual)
 }
 
 #[inline]
@@ -713,7 +725,8 @@ pub fn recovery_leg_exit_residual_charge(
     }
 }
 
-/// b-prime-2: how a flat, locked, zero-capital deficit is resolved. Pure, a Kani target.
+/// b-prime-2 / audit3 R1: how a flat, zero-capital deficit (locked or not) is resolved. Pure, a
+/// Kani target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlatDeficitRouteV16 {
     /// The record names loss domain `d` and `d`'s asset is still live-reducible: charge `d` as far
@@ -17451,6 +17464,36 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.set_account_pnl_inner(account, new_pnl, None, 0, None, None)
     }
 
+    /// audit3 R1: `set_account_pnl(account, 0)` for an account whose PnL is negative, i.e.
+    /// `set_account_pnl_inner` with `old_pos == new_pos == 0` (increase 0, no source domain):
+    /// the positive totals are unchanged (`pnl_pos_bound_tot` re-derived as there), the
+    /// negative-PnL count and the unattributed-loss lock/provenance follow the sign, the health
+    /// cert is invalidated. Kept separate so the spec 6 step 7 write-off on the settlement core
+    /// does not drag the positive-decrease (source-claim burn) path into every proof that
+    /// reaches settlement. Refuses a nonnegative PnL.
+    fn write_off_negative_account_pnl(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+    ) -> V16Result<()> {
+        let old_pnl = account.header.pnl.get();
+        if old_pnl >= 0 {
+            return Err(V16Error::InvalidConfig);
+        }
+        self.header.pnl_pos_bound_tot = V16PodU128::new(V16Core::amount_from_bound_num(
+            self.header.pnl_pos_bound_tot_num.get(),
+        )?);
+        self.header.negative_pnl_account_count =
+            V16PodU64::new(V16Core::kernel_negative_pnl_account_count(
+                self.header.negative_pnl_account_count.get(),
+                old_pnl,
+                0,
+            )?);
+        Self::sync_unattributed_loss_lock(account, 0, None)?;
+        account.header.pnl = V16PodI128::new(0);
+        account.header.health_cert.valid = 0;
+        Ok(())
+    }
+
     /// A pnl write that books a single leg's realized loss: `loss_domain` is that leg's loss
     /// domain (`insurance_domain_index(asset, leg.side)`), recorded as the loss provenance (#299).
     fn set_account_pnl_for_loss(
@@ -25752,7 +25795,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 )?,
                 AccountRefreshCertOutcomeV16::Certified(_)
             );
-            if !certified {
+            // audit3 C2: a counterparty that is underwater at the mark after its own refresh is
+            // not used. The matched close reduces its leg at the mark with no bankruptcy handling
+            // (no insurance, no B booking, no close ledger), so a bankrupt counterparty would shed
+            // loss weight while keeping its deficit and could be left flat, unlocked, with pnl < 0.
+            // Falling back to the unilateral close keeps `never worse than liquidate_account`.
+            // The equity check is infallible: a counterparty whose equity cannot be computed is
+            // skipped rather than erroring this liquidation (`?` here would). The counterparty's
+            // refresh above can still return an error, as before this change.
+            if !matched_close_counterparty_usable(
+                certified,
+                cp.header.capital.get(),
+                cp.header.pnl.get(),
+                cp.header.fee_credits.get(),
+            ) {
                 counterparty = None;
             }
         }
@@ -27850,23 +27906,25 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
-    /// GH#292 variant (d). A LIVE account that is flat, holds no capital, carries a negative PnL
-    /// under the unattributed-loss lock and has no open close ledger can no longer be liquidated
-    /// and cannot be attributed to any asset domain. Its deficit is recognised ACCOUNT-LOCALLY:
-    /// the PnL is set to zero (the same wind-down `clear_resolved_unattributed_negative_pnl`
-    /// applies at resolution, upstream 228d9b3f), which releases `negative_pnl_account_count` and
-    /// the lock. No value moves: vault, `C_tot`, insurance and every domain's B/K/F are untouched,
-    /// so no domain, LP or insurer is charged; the winners' positive claims are exactly as before
-    /// and stay bounded by realizable backing (they absorb the shortfall as an unrealized claim,
-    /// as at resolution). The group h-lock stays armed (unattributed) and clears through the
-    /// ordinary `try_clear_bankruptcy_hlock_if_healthy` once the other conjuncts hold.
+    /// GH#292 variant (d), audit3 R1. A LIVE account that is flat, holds no capital, carries a
+    /// negative PnL (with or without the unattributed-loss lock) and has no open close ledger can
+    /// no longer be liquidated. A deficit recorded against one live domain is charged to it first
+    /// (b-prime-2 below), as far as it can absorb. What no live domain absorbs is recognised
+    /// ACCOUNT-LOCALLY: the PnL is set to zero (the same wind-down
+    /// `clear_resolved_unattributed_negative_pnl` applies at resolution, upstream 228d9b3f), which
+    /// releases `negative_pnl_account_count` and the lock. That write-off moves no value: vault,
+    /// `C_tot`, insurance and every domain's B/K/F are untouched by it; the winners' positive claims
+    /// are exactly as before and stay bounded by realizable backing (they absorb the shortfall as an
+    /// unrealized claim, as at resolution). No new h-lock event is marked; the group h-lock is
+    /// re-evaluated at once by `try_clear_bankruptcy_hlock_if_healthy` and stays armed only while
+    /// another conjunct (e.g. winners' outstanding claims) holds it.
     fn resolve_flat_unattributed_deficit_locally(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
         // (insurance used, residual booked, explicit loss) charged to the recorded domain
         charged: &mut (u128, u128, u128),
     ) -> V16Result<bool> {
-        if !flat_locked_deficit_is_writable_off(
+        if !flat_zero_capital_deficit_is_writable_off(
             decode_market_mode(self.header.mode)? == MarketModeV16::Live,
             account.header.pnl.get(),
             account.header.capital.get(),
@@ -27878,21 +27936,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         // b-prime-2 (a): an ATTRIBUTABLE deficit (the record names one loss domain `d`) is charged
         // to `d` first: principal (capital is 0 here), then d's insurance, then B on d's winners,
-        // exactly as the liquidation body does at the full close of d's own leg (spec req 5). Only
-        // when `d` cannot absorb it in one step (insurance + B capacity short, or the asset is no
-        // longer live-reducible) is the deficit written off, whole, without touching insurance.
-        let record = effective_loss_provenance(
-            decode_loss_provenance(account.header.loss_provenance.get())?,
-            account.header.pnl.get(),
-        );
+        // exactly as the liquidation body does at the full close of d's own leg (spec req 5). If
+        // `d` absorbs only part (insurance + B capacity short), the remainder is written off; if
+        // d's asset is no longer live-reducible, the whole deficit is written off without touching
+        // insurance.
+        // The route keys on the RECORDED provenance: `effective_loss_provenance` differs from it
+        // only by mapping None to Unattributable, and neither is a Domain, so the route is the
+        // same; keying on the raw field lets a fixed non-Domain record prune the ChargeDomain arm
+        // in every proof that reaches settlement (audit3 R1 Kani cost, kani-r2/diag).
+        let record = decode_loss_provenance(account.header.loss_provenance.get())?;
         // The recorded domain is charged whenever its asset can still be reduced in the live
         // market; how much it can absorb in one step only decides full vs partial (below).
         let route = match record {
             LossProvenanceV16::Domain(domain) => {
                 let (charge_asset, _) = self.domain_asset_side(domain)?;
-                flat_deficit_route(record, self.require_asset_live_reducible(charge_asset).is_ok())
+                flat_deficit_route(
+                    record,
+                    self.require_asset_live_reducible(charge_asset).is_ok(),
+                )
             }
-            _ => flat_deficit_route(record, false),
+            _ => FlatDeficitRouteV16::WriteOff,
         };
         if let FlatDeficitRouteV16::ChargeDomain(domain) = route {
             self.charge_recorded_domain_up_to_capacity(account, domain, charged)?;
@@ -27911,7 +27974,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // (b) Truly unattributable (or uncoverable): the deficit is recognised account-locally.
         // Nothing new is marked on the h-lock: this moves no value and opens no new bankruptcy
         // event, so the byte keeps exactly the scope the original loss events gave it.
-        self.set_account_pnl(account, 0)?;
+        self.write_off_negative_account_pnl(account)?;
         account.header.health_cert.valid = 0;
         self.try_clear_bankruptcy_hlock_if_healthy()?;
         Ok(true)
@@ -27943,9 +28006,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             pnl,
         )?;
         if paid == 0 {
-            // GH#292 variant (d): a flat, zero-capital account whose deficit is unattributed
-            // (locked, no open close ledger) has no domain to charge and nothing to liquidate.
-            // Recognise the deficit account-locally instead of leaving the counter armed forever.
+            // GH#292 variant (d) + audit3 R1 = spec section 6 step 7: a flat, zero-capital account
+            // still negative after the principal step (locked or not, no open close ledger) has
+            // nothing to liquidate. Its recorded domain is charged first, the rest is recognised
+            // account-locally instead of leaving the counter armed forever. A partial payment
+            // (paid > 0) leaves capital 0, so the next touch takes this branch.
             if self.resolve_flat_unattributed_deficit_locally(account, &mut (0, 0, 0))? {
                 return Ok(0);
             }
@@ -32950,6 +33015,30 @@ fn risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
 #[cfg(kani)]
 pub fn kani_risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
     risk_notional_ceil(abs_pos_q, price)
+}
+
+/// audit3 C2: may the liquidation's matched close use this counterparty? Only when its refresh
+/// certified it AND its equity at the mark is computable and nonnegative. A bankrupt (or
+/// uncomputable) counterparty falls back to the unilateral close. Pure and infallible, a Kani
+/// target (`proof_a3_c2_matched_close_counterparty_never_underwater`).
+#[inline]
+fn matched_close_counterparty_usable(
+    certified: bool,
+    capital: u128,
+    pnl: i128,
+    fee_credits: i128,
+) -> bool {
+    certified && matches!(account_equity_from_parts(capital, pnl, fee_credits), Ok(e) if e >= 0)
+}
+
+#[cfg(kani)]
+pub fn kani_matched_close_counterparty_usable(
+    certified: bool,
+    capital: u128,
+    pnl: i128,
+    fee_credits: i128,
+) -> bool {
+    matched_close_counterparty_usable(certified, capital, pnl, fee_credits)
 }
 
 fn account_equity_from_parts(capital: u128, pnl: i128, fee_credits: i128) -> V16Result<i128> {
