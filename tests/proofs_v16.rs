@@ -22656,6 +22656,8 @@ fn proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved() {
     header.c_tot = V16PodU128::new(0);
     header.insurance = V16PodU128::new(insurance);
     header.negative_pnl_account_count = V16PodU64::new(1);
+    // armed, so the final hlock == 0 shows the write-off releases it (council a3-eng-e1-r2)
+    header.bankruptcy_hlock_active = 1;
     account_header.capital = V16PodU128::new(0);
     account_header.pnl = V16PodI128::new(-(loss as i128));
 

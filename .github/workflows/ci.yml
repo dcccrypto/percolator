@@ -113,7 +113,7 @@ jobs:
       # audit3 (10 Dec 2026): the R1/C2/C4/C5 regressions sit behind the `fuzz` facade, which
       # neither step above enables, and fuzz-v22.yml does not run on PRs. Run them here.
       - name: audit3 regressions (fuzz + audit-scan)
-        run: cargo test --release --features "fuzz audit-scan" --no-fail-fast --test audit2_pos_c4_winddown_strand --test audit2_pos_c5_crank_strand --test audit2_liq_matched_bankrupt_cp --test p2b_lock_exits
+        run: cargo test --release --features "fuzz audit-scan" --no-fail-fast --test audit2_pos_c4_winddown_strand --test audit2_pos_c5_crank_strand --test audit2_liq_matched_bankrupt_cp --test p2b_lock_exits --test audit3_r1_settle_core_restated --test audit3_r1_unlocked_charge_domain
 
   clippy:
     name: clippy
@@ -243,7 +243,7 @@ jobs:
             cargo kani --tests --features fuzz --jobs 1 --harness "$H" --output-format terse | tee "/tmp/$H.log"
             # A pass is not enough. Kani reports SUCCESSFUL for a harness whose covers are
             # unreachable, which is precisely how these two hid. Gate on the cover line.
-            if grep -qE "0 of [0-9]+ cover properties satisfied" "/tmp/$H.log"; then
+            if grep -oE "[0-9]+ of [0-9]+ cover properties satisfied" "/tmp/$H.log" | awk '$1 != $3 {bad=1} END {exit !bad}'; then
               echo "::error::$H is VACUOUS — cover properties unreachable"
               exit 1
             fi
@@ -258,8 +258,8 @@ jobs:
           cargo kani --tests --features fuzz --jobs 1 --output-format terse \
             --harness proof_a3_c2_matched_close_counterparty_never_underwater \
             --harness proof_gh292_ | tee /tmp/a3_kernels.log
-          if grep -qE "\b0 of [0-9]+ cover properties satisfied" /tmp/a3_kernels.log; then
-            echo "::error::an audit3 kernel harness is VACUOUS (cover properties unreachable)"
+          if grep -oE "[0-9]+ of [0-9]+ cover properties satisfied" /tmp/a3_kernels.log | awk '$1 != $3 {bad=1} END {exit !bad}'; then
+            echo "::error::an audit3 kernel harness has an unsatisfied cover (M of N with M < N)"
             exit 1
           fi
           grep -q "Complete - 7 successfully verified harnesses, 0 failures, 7 total" /tmp/a3_kernels.log

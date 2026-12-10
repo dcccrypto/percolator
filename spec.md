@@ -1969,6 +1969,13 @@ restated to this behaviour: `proof_v16_negative_pnl_settlement_consumes_principa
 `proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee`, `proof_gh292_*`. A partial
 principal payment leaves capital 0 and the next touch writes the rest off. Spec-compliant
 alternative: charge the global insurance balance first (needs a domain-free insurance draw).
+Restated proofs (round 3): the three settlement harnesses keep capital > 0 (two stub the write-off
+with an assert, unreachable there) and the capital == 0 point is `proof_a3_r1_*`.
+Divergence from upstream: upstream's h-lock is set-only in Live; this fork already clears it through
+`try_clear_bankruptcy_hlock_if_healthy` (P2b L1), so here the write-off can release it in Live once
+the other conjuncts hold, where upstream releases it only at resolution. Known limitation: a Domain(d)
+record that survives a side reset or epoch detach (the C5 shape) charges d's current winners, who
+may be new-epoch holders; value is conserved, only the absorber can be the wrong cohort. Follow-up.
 
 **Upstream changes with no counterpart here.**
 - The bad-debt buffer's orphan sweep at resolve (U8) and Ops 24/25: only with D8's alternative.

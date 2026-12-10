@@ -515,6 +515,10 @@ fn check_common(w: &pf::W, pre: &Snap, post: &Snap) {
         "no other account's pnl moves"
     );
     assert_eq!(post.bud, pre.bud, "budgets never change on a charge");
+    // The write-off itself opens no h-lock event, but here the winners still hold positive
+    // claims (pnl_pos_tot > 0), so the claim conjunct keeps the group h-lock armed; it clears
+    // through try_clear once they realize. Pinned so a change either way is seen.
+    assert_eq!(w.header.bankruptcy_hlock_active, 1, "h-lock held by the claim term");
     assert!(w.violations().is_empty(), "{:?}", w.violations());
     w.validate().unwrap();
 }

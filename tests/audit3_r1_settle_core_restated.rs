@@ -76,11 +76,15 @@ fn r1_partial_principal_leaves_rest_then_next_touch_writes_it_off() {
     // first touch: principal pays 3, deficit 7 stays, count 1, h-lock armed
     assert_eq!(settle(&mut fx), (3, -7, 0, 0, 10, 7, 1, 1));
     // next touch: capital 0, flat, no ledger -> section 6 step 7 write-off, no value moved
-    let (paid, pnl, capital, c_tot, vault, insurance, count, _hlock) = settle(&mut fx);
-    assert_eq!(
-        (paid, pnl, capital, c_tot, vault, insurance, count),
-        (0, 0, 0, 0, 10, 7, 0)
-    );
+    // the h-lock armed by the first touch is released by the write-off's try_clear
+    assert_eq!(settle(&mut fx), (0, 0, 0, 0, 10, 7, 0, 0));
+}
+
+#[test]
+fn r1_write_off_releases_an_armed_hlock() {
+    let mut fx = fixture(0, 5, 7);
+    fx.header.bankruptcy_hlock_active = 1;
+    assert_eq!(settle(&mut fx), (0, 0, 0, 0, 7, 7, 0, 0));
 }
 
 #[test]

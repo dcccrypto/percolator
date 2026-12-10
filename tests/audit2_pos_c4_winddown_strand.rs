@@ -557,10 +557,7 @@ fn c4_winddown_must_not_strand_unliquidated_bankrupt_bystander() {
             },
         )
     });
-    if r.is_err() {
-        println!("SKIP: precondition not met on this tree (wind-down refused: {r:?}); see the other witness");
-        return;
-    }
+    assert!(r.is_ok(), "wind-down precondition must hold on this tree: {r:?}");
     keepers(&mut a, 6);
     let a2 = &a.accts[2];
     let stranded = a2.legs.iter().all(|l| l.active == 0)
@@ -1003,8 +1000,12 @@ fn c4_pr431_witness_winddown_must_not_strand_bystander() {
                 },
             )
         });
-        if r.is_err() {
-            println!("SKIP: precondition not met on this tree (wind-down refused: {r:?}); see the other witness");
+        if let Err(e) = &r {
+            // This tree refuses the PR #431 witness's final wind-down with NonProgress, so the
+            // C4 shape cannot arise through this path here (the main witness above covers this
+            // tree). Pinned exactly: any other error fails, and if the wind-down is ever
+            // accepted the strand checks below run.
+            assert_eq!(format!("{e:?}"), "NonProgress", "unexpected wind-down refusal");
             return;
         }
     }

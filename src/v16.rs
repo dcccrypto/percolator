@@ -725,7 +725,8 @@ pub fn recovery_leg_exit_residual_charge(
     }
 }
 
-/// b-prime-2: how a flat, locked, zero-capital deficit is resolved. Pure, a Kani target.
+/// b-prime-2 / audit3 R1: how a flat, zero-capital deficit (locked or not) is resolved. Pure, a
+/// Kani target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlatDeficitRouteV16 {
     /// The record names loss domain `d` and `d`'s asset is still live-reducible: charge `d` as far
@@ -25778,8 +25779,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // (no insurance, no B booking, no close ledger), so a bankrupt counterparty would shed
             // loss weight while keeping its deficit and could be left flat, unlocked, with pnl < 0.
             // Falling back to the unilateral close keeps `never worse than liquidate_account`.
-            // Infallible: a counterparty whose equity cannot be computed is skipped, so another
-            // account's state can never error this liquidation (`?` here would).
+            // The equity check is infallible: a counterparty whose equity cannot be computed is
+            // skipped rather than erroring this liquidation (`?` here would). The counterparty's
+            // refresh above can still return an error, as before this change.
             if !matched_close_counterparty_usable(
                 certified,
                 cp.header.capital.get(),
@@ -27886,14 +27888,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// GH#292 variant (d), audit3 R1. A LIVE account that is flat, holds no capital, carries a
     /// negative PnL (with or without the unattributed-loss lock) and has no open close ledger can
     /// no longer be liquidated. A deficit recorded against one live domain is charged to it first
-    /// (b-prime-2 below); one with no chargeable domain cannot be attributed to any asset domain. Its deficit is recognised ACCOUNT-LOCALLY:
-    /// the PnL is set to zero (the same wind-down `clear_resolved_unattributed_negative_pnl`
-    /// applies at resolution, upstream 228d9b3f), which releases `negative_pnl_account_count` and
-    /// the lock. No value moves: vault, `C_tot`, insurance and every domain's B/K/F are untouched,
-    /// so no domain, LP or insurer is charged; the winners' positive claims are exactly as before
-    /// and stay bounded by realizable backing (they absorb the shortfall as an unrealized claim,
-    /// as at resolution). The group h-lock stays armed (unattributed) and clears through the
-    /// ordinary `try_clear_bankruptcy_hlock_if_healthy` once the other conjuncts hold.
+    /// (b-prime-2 below), as far as it can absorb. What no live domain absorbs is recognised
+    /// ACCOUNT-LOCALLY: the PnL is set to zero (the same wind-down
+    /// `clear_resolved_unattributed_negative_pnl` applies at resolution, upstream 228d9b3f), which
+    /// releases `negative_pnl_account_count` and the lock. That write-off moves no value: vault,
+    /// `C_tot`, insurance and every domain's B/K/F are untouched by it; the winners' positive claims
+    /// are exactly as before and stay bounded by realizable backing (they absorb the shortfall as an
+    /// unrealized claim, as at resolution). No new h-lock event is marked; the group h-lock is
+    /// re-evaluated at once by `try_clear_bankruptcy_hlock_if_healthy` and stays armed only while
+    /// another conjunct (e.g. winners' outstanding claims) holds it.
     fn resolve_flat_unattributed_deficit_locally(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
@@ -27912,9 +27915,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         // b-prime-2 (a): an ATTRIBUTABLE deficit (the record names one loss domain `d`) is charged
         // to `d` first: principal (capital is 0 here), then d's insurance, then B on d's winners,
-        // exactly as the liquidation body does at the full close of d's own leg (spec req 5). Only
-        // when `d` cannot absorb it in one step (insurance + B capacity short, or the asset is no
-        // longer live-reducible) is the deficit written off, whole, without touching insurance.
+        // exactly as the liquidation body does at the full close of d's own leg (spec req 5). If
+        // `d` absorbs only part (insurance + B capacity short), the remainder is written off; if
+        // d's asset is no longer live-reducible, the whole deficit is written off without touching
+        // insurance.
         // The route keys on the RECORDED provenance: `effective_loss_provenance` differs from it
         // only by mapping None to Unattributable, and neither is a Domain, so the route is the
         // same; keying on the raw field lets a fixed non-Domain record prune the ChargeDomain arm
