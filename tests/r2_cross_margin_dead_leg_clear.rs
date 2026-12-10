@@ -689,3 +689,100 @@ fn r2d_tag43_forfeit_stale_gain_on_other_asset_cannot_dodge_dead_leg_loss() {
         }
     }
 }
+
+/// (e) tag 43 with the other leg's backing bucket LAPSED (expiry slot passed, nobody expired it):
+/// the settlement of the other leg reads that bucket and refuses `Stale` unless the lapsed expiry is
+/// committed first (as tag 130 does, `r2c`). The owner's exit must not be refused, and must charge
+/// the Recovery asset exactly what the honest keeper order (expire, refresh, forfeit) charges.
+#[test]
+fn r2e_tag43_lapsed_backing_on_other_leg_does_not_block_the_forfeit() {
+    for ins0 in [0u128, 1_000_000] {
+        for rises in [1usize, 3] {
+            for idle in [0usize, 20, 200] {
+                let label = format!("ins0={ins0} rises={rises} idle={idle}");
+                let mut base = Book::new(200_000, [ins0, 0]);
+                for _ in 0..rises {
+                    base.step(1, true);
+                }
+                for _ in 0..6 {
+                    base.step(0, false);
+                }
+                base.refresh(S0).unwrap();
+                base.refresh(S1).unwrap();
+                base.recover(0);
+                for _ in 0..idle {
+                    base.slot += 1;
+                    let slot = base.slot;
+                    let p1 = base.p[1];
+                    base.m()
+                        .accrue_asset_to_not_atomic(1, slot, p1, 0, true)
+                        .unwrap();
+                }
+                let now = base.header.current_slot.get();
+
+                let mut honest = base.clone();
+                for d in 0..4 {
+                    let _ = honest.m().expire_source_backing_bucket_not_atomic(d, now);
+                }
+                honest
+                    .refresh(L)
+                    .unwrap_or_else(|e| panic!("{label}: honest refresh {e:?}"));
+                let h0 = honest.charge_state(0);
+                honest
+                    .forfeit_leg(L, 0)
+                    .unwrap_or_else(|e| panic!("{label}: honest tag 43 {e:?}"));
+                let h1 = honest.charge_state(0);
+
+                let mut stale = base.clone();
+                let s0 = stale.charge_state(0);
+                let out = stale.forfeit_leg(L, 0).unwrap_or_else(|e| {
+                    panic!("{label}: tag 43 blocked by the other leg's lapsed backing: {e:?}")
+                });
+                assert!(!stale.has_leg(L, 0), "{label}: {out:?}");
+                assert!(stale.has_leg(L, 1), "{label}: the live leg stays");
+                let s1 = stale.charge_state(0);
+                assert_eq!(
+                    (s0.0 - s1.0, s1.2 - s0.2, s1.3 - s0.3, s0.1 - s1.1),
+                    (h0.0 - h1.0, h1.2 - h0.2, h1.3 - h0.3, h0.1 - h1.1),
+                    "{label}: asset-0 charge (budget, B short, B long, insurance) differs by order"
+                );
+                stale.conservation(&label);
+                honest.conservation(&label);
+            }
+        }
+    }
+}
+
+/// (f) the forfeit still forfeits: the dead leg's OWN gain is dropped (not credited), while the
+/// other leg's loss is settled first. Alice is long both; asset 0 rises (her asset-0 leg holds a
+/// gain, then asset 0 goes to Recovery) and asset 1 falls (an unsettled loss on the other leg).
+#[test]
+fn r2f_tag43_still_forfeits_the_dead_legs_own_gain() {
+    for falls1 in [1usize, 2, 3] {
+        let label = format!("falls1={falls1}");
+        let mut b = Book::new(200_000, [0, 0]);
+        for _ in 0..3 {
+            b.step(0, true);
+        }
+        for _ in 0..falls1 {
+            b.step(1, false);
+        }
+        b.refresh(S0).unwrap();
+        b.refresh(S1).unwrap();
+        b.recover(0);
+        let cap_before = b.accounts[L].capital.get();
+        let out = b
+            .forfeit_leg(L, 0)
+            .unwrap_or_else(|e| panic!("{label}: tag 43 {e:?}"));
+        assert!(!b.has_leg(L, 0), "{label}: {out:?}");
+        assert!(
+            out.positive_pnl_forfeited > 0,
+            "{label}: the dead leg's gain must be forfeited, not credited: {out:?}"
+        );
+        // the other leg's loss was settled against Alice's capital, and no gain was credited
+        let cap_after = b.accounts[L].capital.get();
+        assert!(cap_after < cap_before, "{label}: asset-1 loss settled");
+        assert_eq!(b.accounts[L].pnl.get(), 0, "{label}: no gain credited");
+        b.conservation(&label);
+    }
+}
