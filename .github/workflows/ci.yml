@@ -248,3 +248,18 @@ jobs:
               exit 1
             fi
           done
+      # audit3 R1/C2 (council a3-eng-e1 r2): the write-off predicate, the flat-deficit route and the
+      # matched-close counterparty check. Pure kernels, each < 4 s locally; one invocation so the
+      # crate is code-generated once. The slow settlement harnesses restated for R1 run locally
+      # (~/audit2/fix/kani-r2/) and are replayed natively by tests/audit3_r1_settle_core_restated.rs.
+      - name: Verify audit3 R1/C2 kernels
+        run: |
+          set -euo pipefail
+          cargo kani --tests --features fuzz --jobs 1 --output-format terse \
+            --harness proof_a3_c2_matched_close_counterparty_never_underwater \
+            --harness proof_gh292_ | tee /tmp/a3_kernels.log
+          if grep -qE "\b0 of [0-9]+ cover properties satisfied" /tmp/a3_kernels.log; then
+            echo "::error::an audit3 kernel harness is VACUOUS (cover properties unreachable)"
+            exit 1
+          fi
+          grep -q "Complete - 7 successfully verified harnesses, 0 failures, 7 total" /tmp/a3_kernels.log
