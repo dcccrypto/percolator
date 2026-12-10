@@ -3195,6 +3195,10 @@ fn proof_v16_nonflat_withdraw_rejects_before_value_exit() {
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
+#[kani::stub(
+    percolator::v16::MarketGroupV16ViewMut::resolve_flat_unattributed_deficit_locally,
+    a3_r1_write_off_unreachable
+)]
 fn proof_v16_withdraw_settles_flat_negative_pnl_before_value_exit() {
     let start_capital_raw: u8 = kani::any();
     let other_capital_raw: u8 = kani::any();
@@ -11385,6 +11389,10 @@ fn proof_v16_liquidation_preflight_routes_insufficient_residual_capacity_to_reco
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
+#[kani::stub(
+    percolator::v16::MarketGroupV16ViewMut::resolve_flat_unattributed_deficit_locally,
+    a3_r1_write_off_unreachable
+)]
 fn proof_v16_view_fee_sync_settles_negative_pnl_before_fee() {
     let capital_raw: u8 = kani::any();
     let loss_raw: u8 = kani::any();
@@ -11424,10 +11432,11 @@ fn proof_v16_view_fee_sync_settles_negative_pnl_before_fee() {
     assert_eq!(market.header.vault.get(), capital);
 }
 
-/// audit3 R1: the spec 6 step 7 write-off is unreachable in a harness that pins capital > 0 (the
-/// principal step pays, and the fee charge does not settle). Stubbing it with an assert keeps that
-/// claim checked (reaching it fails the proof) while sparing CBMC the domain-charge body that a
-/// symbolic loss provenance would otherwise pull into the formula.
+/// audit3 R1: the spec 6 step 7 write-off needs capital == 0 at a settlement. It is unreachable in
+/// the harnesses that stub it: fee_ordering pins capital > 0 (and the fee charge does not settle),
+/// withdraw_settles_flat and view_fee_sync pin loss < capital. Stubbing it with an assert keeps that
+/// claim checked (reaching it fails the proof; mutant in kani-r2/stub-fee) while sparing CBMC the
+/// write-off body.
 fn a3_r1_write_off_unreachable<'a, T>(
     _market: &mut MarketGroupV16ViewMut<'a, T>,
     _account: &mut PortfolioV16ViewMut<'_>,
