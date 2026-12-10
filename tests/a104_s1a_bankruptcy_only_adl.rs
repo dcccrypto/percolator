@@ -684,6 +684,17 @@ fn refreshed_world_bytes(h: &Header, m: &Markets, accts: &[Acct], t: usize) -> V
     }
 }
 
+/// `world_bytes` after the full refresh of `accts[t]` and then of `accts[c]`, on a copy.
+fn refreshed_world_bytes2(snap: &(Header, Markets, Vec<Acct>), t: usize, c: usize) -> Vec<u8> {
+    let (mut h2, mut m2, mut a2) = (snap.0, snap.1.clone(), snap.2.clone());
+    for k in [t, c] {
+        let mut market = MarketGroupV16ViewMut::new(&mut h2, &mut m2);
+        let mut v = PortfolioV16ViewMut::new(&mut a2[k]);
+        let _ = market.full_account_refresh_not_atomic(&mut v);
+    }
+    world_bytes(&h2, &m2, &a2)
+}
+
 fn s1a_refused_liquidation(h: &Header, m: &Markets, a: &Acct) -> bool {
     let (mut h, mut m, mut a) = (*h, m.clone(), *a);
     let mut market = MarketGroupV16ViewMut::new(&mut h, &mut m);
@@ -830,6 +841,7 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                     // Liquidate only on a refreshed account, where that refresh is the identity),
                     // and nothing else: no fee, principal, insurance, B, position, A or OI.
                     let pre = refreshed_world_bytes(&h, &m, &accts, t);
+                    let snap_pre = (h, m.clone(), accts.clone());
                     let s1a = s1a_refused_liquidation(&h, &m, &accts[t]);
                     let r = match cp {
                         Some(c) if c != t => {
@@ -858,8 +870,17 @@ fn check_sequence(ops: Vec<Op>, st: &mut Stats) -> Result<(), TestCaseError> {
                                 if s1a {
                                     // no restore before this check: the refusal moved nothing
                                     st.s1a_refused_liq += 1;
+                                    // the offered counterparty may be refreshed too (its
+                                    // certificate), as any keeper may; nothing else moves
+                                    let post = world_bytes(&h, &m, &accts);
+                                    let with_cp = match cp {
+                                        Some(c) if c != t => {
+                                            refreshed_world_bytes2(&snap_pre, t, c) == post
+                                        }
+                                        _ => false,
+                                    };
                                     prop_assert!(
-                                        world_bytes(&h, &m, &accts) == pre,
+                                        post == pre || with_cp,
                                         "S1(a)-refused liquidation changed state"
                                     );
                                 }
@@ -957,4 +978,21 @@ fn a104_prop_coverage_is_not_vacuous() {
         st.liq_fee_charged > 0,
         "no liquidation charged a fee: {st:?}"
     );
+}
+
+/// CI regression (run 48664130203): an S1(a)-refused liquidation offered a counterparty.
+#[test]
+fn a104_regression_refused_liquidation_with_a_counterparty() {
+    let ops = vec![
+        Op::Open { a: 1, b: 2, q: 2 },
+        Op::Open { a: 1, b: 1, q: 1 },
+        Op::Open { a: 1, b: 0, q: 2 },
+        Op::Liquidate { a: 0, cp: None },
+        Op::Open { a: 1, b: 0, q: 9 },
+        Op::Open { a: 1, b: 3, q: 1 },
+        Op::Open { a: 2, b: 0, q: 9 },
+        Op::Move { bps: 67, n: 12 },
+        Op::Liquidate { a: 0, cp: Some(2) },
+    ];
+    check_sequence(ops, &mut Stats::default()).unwrap();
 }

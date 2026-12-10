@@ -2017,15 +2017,19 @@ absorbs the loss first is the account's whole capital. Being locked is not enoug
 locked multi-asset account's close of a leg whose market had no loss of its own is refused at unit `A` (or taken
 by the bound counterparty, Lean mode 1); it never cuts that market's `A`. A deficit on record as
 `Unattributable` on a LOCKED account (more than one domain) is no leg's own shortfall, so its unilateral closes are refused at unit
-`A` the same way (they still run inside an episode or as a full drain, S1a-2/3). The crank prefers the leg
+`A` the same way (they still run inside an episode or as a full drain, S1a-2/3). Cost: such an account is
+closed through the bound counterparty (the tag-5 crank with the vault LP); without one, its legs, its deficit
+and the bankruptcy h-lock it holds wait for an episode or a counterparty
+(`gh292_att_bprime::att_writeoff_hlock_pinned_by_honest_open_winner` closes it through the counterparty). Lean has
+no such account: its per-leg firewall writes a leg's shortfall off at that leg's own settlement. The crank prefers the leg
 S1(a) admits (`kernel_auto_crank_liquidation_slot_s1a`), so a locked account's own-loss leg is liquidated
 first instead of the crank picking a riskier leg it would refuse on every call.
 
 **A refusal moves nothing (RC1, council port74d r1 HIGH 1).** Admission is decided read-only before the first
 value mutation of the close (locked pre-charge, fee, principal, insurance, B, position), from the same inputs
 (`matched_close_possible` is the exact predicate `try_reduce_position_matched` applies). As in Lean, the account
-is first refreshed (Lean settles the leg before its `require`); a refused liquidation leaves exactly that refresh,
-which any keeper may run, and nothing else: no fee, principal, insurance, B, position, `A` or OI (tests compare
+is first refreshed (Lean settles the leg before its `require`); a refused liquidation leaves exactly that refresh
+(and, when a counterparty was offered and eligible, the counterparty's refresh), which any keeper may run, and nothing else: no fee, principal, insurance, B, position, `A` or OI (tests compare
 the whole state with a copy taken before the call, refreshed on the copy, never restored). The tag-5 crank plans
 `Liquidate` only on a refreshed account, so there the refusal changes no byte; the wrapper (percolator-prog#837)
 additionally reverts the crank if a refused Liquidate plan moved the account's capital, pnl, fee credits, legs or
