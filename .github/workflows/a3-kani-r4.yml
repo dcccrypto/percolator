@@ -1,0 +1,37 @@
+name: a3-kani-r4
+# audit3 R1 (percolator#432): one-off paired Kani run, base fe3927ec vs head, one harness per job
+# on dedicated runners (the local box was too loaded to tell a regression from noise). Not for main.
+on:
+  push:
+    branches: [ci/a3-kani-r4-1210]
+permissions:
+  contents: read
+jobs:
+  kani:
+    name: ${{ matrix.side }} ${{ matrix.h }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"h": "proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved", "side": "head"}, {"h": "proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency", "side": "head"}]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select tree
+        run: |
+          if [ "${{ matrix.side }}" = base ]; then git checkout --detach fe3927ec51f07d72533e2d558267a94df7f99fe9; fi
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.93.1
+      - name: Install Kani 0.67.0
+        run: |
+          cargo install --locked kani-verifier --version 0.67.0
+          cargo kani setup
+      - name: Kani
+        run: |
+          set -o pipefail
+          cargo kani --tests --features fuzz -Z stubbing -Z unstable-options --harness-timeout 5400 --exact --harness "${{ matrix.h }}" --output-format terse | tee /tmp/k.log
+      - name: Summary
+        if: always()
+        run: grep -E "VERIFICATION:-|Verification Time|cover properties|Failed Checks|timed out|Complete" /tmp/k.log || true
