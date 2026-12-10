@@ -82,12 +82,15 @@ fn proof_gh292_writeoff_covers_every_stuck_state_and_releases_the_lock() {
     }
     // ... and it is exact: every such state fires, whatever the lock
     if live && any_pnl < 0 && capital == 0 && is_flat && !pending {
-        assert!(kani_flat_locked_deficit_is_writable_off(live, any_pnl, capital, locked, is_flat, pending));
+        assert!(kani_flat_locked_deficit_is_writable_off(
+            live, any_pnl, capital, locked, is_flat, pending
+        ));
     }
     let mut one_leg = V16_EMPTY_ACTIVE_BITMAP;
     active_bitmap_set(&mut one_leg, 0).unwrap();
     kani::cover!(any_pnl < 0 && capital == 0 && locked && is_flat && live && !pending, "fires");
-    kani::cover!(any_pnl < 0 && capital == 0 && !locked && is_flat && live && !pending, "fires unlocked");
+    let unlocked_fires = any_pnl < 0 && capital == 0 && !locked && is_flat && live && !pending;
+    kani::cover!(unlocked_fires, "fires unlocked");
 }
 
 /// b-prime-2: the flat-deficit route charges ONLY the recorded domain (never one the caller picks),

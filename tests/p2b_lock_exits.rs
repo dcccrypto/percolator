@@ -1050,11 +1050,12 @@ fn l3_mg_flat_account_without_a_close_ledger_stays_unattributed() {
     // the refresh (spec 6 step 7) instead of latching. The attribution rule this test guards still
     // holds: nothing is guessed onto a domain (no domain bit is set), and the count is released.
     assert_eq!(
-        header.bankruptcy_hlock_active & !1, 0,
+        header.bankruptcy_hlock_active & !1,
+        0,
         "flat, no ledger: never attributed to domain 0 or 1"
     );
-    assert_eq!(a.pnl.get(), 0, "audit3 R1: the flat unlocked deficit is written off");
-    assert_eq!(header.negative_pnl_account_count.get(), 0, "audit3 R1: count released");
+    assert_eq!(a.pnl.get(), 0, "audit3 R1: deficit written off");
+    assert_eq!(header.negative_pnl_account_count.get(), 0, "audit3 R1");
     // NEGATIVE CONTROL: the same deficit on an account WITH a short leg is attributed to
     // domain 1 (asset 0, Short) -- the mark helper is not simply always-unattributed.
     let (mut header, mut markets) = market_fixture_slots(1, 100);

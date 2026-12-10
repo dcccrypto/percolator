@@ -198,7 +198,6 @@ fn eff_q(markets: &Markets, a: &PortfolioAccountV16Account) -> u128 {
     (leg.basis_pos_q.unsigned_abs() * a_now).div_ceil(leg.a_basis)
 }
 
-
 struct W {
     header: Header,
     markets: Markets,
@@ -221,7 +220,14 @@ fn liquidate(w: &mut W, with_cp: bool) -> Result<LiquidationOutcomeV16, V16Error
 }
 
 fn clone_w(w: &W) -> W {
-    W { header: w.header, markets: w.markets.clone(), s: w.s, x: w.x, l: w.l, y: w.y }
+    W {
+        header: w.header,
+        markets: w.markets.clone(),
+        s: w.s,
+        x: w.x,
+        l: w.l,
+        y: w.y,
+    }
 }
 
 /// l: long LOT at ~9x. s: short q_s at ~9x (the standing counterparty). y: deep-pocket short for
@@ -240,11 +246,34 @@ fn build(q_s: u128) -> (W, LiquidationOutcomeV16) {
     deposit(&mut header, &mut markets, &mut s, s_dep);
     deposit(&mut header, &mut markets, &mut l, l_dep);
     deposit(&mut header, &mut markets, &mut y, 400_000_000);
-    trade(&mut header, &mut markets, &mut l, &mut s, signed_q(q_s), PRICE).unwrap();
+    trade(
+        &mut header,
+        &mut markets,
+        &mut l,
+        &mut s,
+        signed_q(q_s),
+        PRICE,
+    )
+    .unwrap();
     if LOT > q_s {
-        trade(&mut header, &mut markets, &mut l, &mut y, signed_q(LOT - q_s), PRICE).unwrap();
+        trade(
+            &mut header,
+            &mut markets,
+            &mut l,
+            &mut y,
+            signed_q(LOT - q_s),
+            PRICE,
+        )
+        .unwrap();
     }
-    let mut w = W { header, markets, s, x, l, y };
+    let mut w = W {
+        header,
+        markets,
+        s,
+        x,
+        l,
+        y,
+    };
     let mut p = PRICE;
     for step in 0..20u64 {
         p = p * 101 / 100;
@@ -260,8 +289,15 @@ fn build(q_s: u128) -> (W, LiquidationOutcomeV16) {
         match liquidate(&mut probe, true) {
             Err(V16Error::NonProgress) => continue,
             Ok(o) => {
-                assert_eq!((o.insurance_used, o.residual_booked, o.explicit_loss), (0, 0, 0));
-                println!("l liquidatable at mark {p} target {target}: {o:?} l.pnl={} l.cap={}", probe.l.pnl.get(), probe.l.capital.get());
+                assert_eq!(
+                    (o.insurance_used, o.residual_booked, o.explicit_loss),
+                    (0, 0, 0)
+                );
+                println!(
+                    "l liquidatable at mark {p} target {target}: {o:?} l.pnl={} l.cap={}",
+                    probe.l.pnl.get(),
+                    probe.l.capital.get()
+                );
                 return (w, o);
             }
             Err(e) => panic!("unexpected at target {target}: {e:?}"),
@@ -293,7 +329,10 @@ fn audit2_liq_matched_close_strands_bankrupt_counterparty_deficit() {
     // baseline: the plain path leaves s's leg (and so its later liquidation) intact
     let mut base = clone_w(&w);
     let ob = liquidate(&mut base, false).unwrap();
-    println!("unilateral: {ob:?}; s.active={}", base.s.legs[0].try_to_runtime().unwrap().active);
+    println!(
+        "unilateral: {ob:?}; s.active={}",
+        base.s.legs[0].try_to_runtime().unwrap().active
+    );
     let out = liquidate(&mut w, true);
     println!("matched liquidation: {out:?}");
     let s_leg = w.s.legs[0].try_to_runtime().unwrap();
@@ -315,8 +354,15 @@ fn audit2_liq_matched_close_strands_bankrupt_counterparty_deficit() {
         && w.s.capital.get() == 0
         && w.s.pnl.get() < 0
         && w.s.liquidation_lock == 0
-        && { let c = w.s.close_progress.try_to_runtime().unwrap(); !(c.active && !c.finalized && !c.canceled && c.residual_remaining != 0) };
-    assert!(!stranded, "bankrupt counterparty left flat with an unhandled deficit: pnl={}", w.s.pnl.get());
+        && {
+            let c = w.s.close_progress.try_to_runtime().unwrap();
+            !(c.active && !c.finalized && !c.canceled && c.residual_remaining != 0)
+        };
+    assert!(
+        !stranded,
+        "bankrupt counterparty left flat with an unhandled deficit: pnl={}",
+        w.s.pnl.get()
+    );
     // what can still touch s? (printed; the assert above is the finding)
 }
 
@@ -326,28 +372,51 @@ fn audit2_liq_stranded_cp_cannot_be_resolved() {
     let mut found = None;
     for _ in 0..40 {
         let (w, o) = build(q);
-        if o.closed_q == q { found = Some(w); break; }
+        if o.closed_q == q {
+            found = Some(w);
+            break;
+        }
         q = o.closed_q;
     }
     let mut w = found.unwrap();
     liquidate(&mut w, true).unwrap();
     let now_slot = w.header.current_slot.get();
-    let price = w.markets[0].engine.asset.try_to_runtime().unwrap().effective_price;
+    let price = w.markets[0]
+        .engine
+        .asset
+        .try_to_runtime()
+        .unwrap()
+        .effective_price;
     for action in [
         PermissionlessCrankActionV16::Refresh,
         PermissionlessCrankActionV16::Liquidate(LiquidationRequestV16 { asset_index: 0 }),
     ] {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut sv = PortfolioV16ViewMut::new(&mut w.s);
-        let r = market.permissionless_crank_not_atomic(&mut sv, PermissionlessCrankRequestV16 {
-            now_slot, asset_index: 0, effective_price: price, funding_rate_e9: 0, action,
-        });
-        println!("crank {action:?} on s -> {r:?}; s.pnl={} neg_count={} hlock={}",
-            w.s.pnl.get(), w.header.negative_pnl_account_count.get(), w.header.bankruptcy_hlock_active);
+        let r = market.permissionless_crank_not_atomic(
+            &mut sv,
+            PermissionlessCrankRequestV16 {
+                now_slot,
+                asset_index: 0,
+                effective_price: price,
+                funding_rate_e9: 0,
+                action,
+            },
+        );
+        println!(
+            "crank {action:?} on s -> {r:?}; s.pnl={} neg_count={} hlock={}",
+            w.s.pnl.get(),
+            w.header.negative_pnl_account_count.get(),
+            w.header.bankruptcy_hlock_active
+        );
     }
     // the deficit must not survive the cranks a keeper can run
-    assert!(w.s.pnl.get() >= 0 || w.header.negative_pnl_account_count.get() == 0,
-        "s deficit {} stranded; negative_pnl_account_count={}", w.s.pnl.get(), w.header.negative_pnl_account_count.get());
+    assert!(
+        w.s.pnl.get() >= 0 || w.header.negative_pnl_account_count.get() == 0,
+        "s deficit {} stranded; negative_pnl_account_count={}",
+        w.s.pnl.get(),
+        w.header.negative_pnl_account_count.get()
+    );
 }
 
 /// Every permissionless or owner path that could clear the stranded deficit, tried in turn.
@@ -357,51 +426,101 @@ fn audit2_liq_probe_clear_paths() {
     let mut found = None;
     for _ in 0..40 {
         let (w, o) = build(q);
-        if o.closed_q == q { found = Some(w); break; }
+        if o.closed_q == q {
+            found = Some(w);
+            break;
+        }
         q = o.closed_q;
     }
     let mut w = found.unwrap();
     liquidate(&mut w, true).unwrap();
-    let show = |w: &W, tag: &str| println!("{tag}: s.cap={} s.pnl={} neg={} hlock={} pnl_pos_tot={}",
-        w.s.capital.get(), w.s.pnl.get(), w.header.negative_pnl_account_count.get(), w.header.bankruptcy_hlock_active, w.header.pnl_pos_tot.get());
+    let show = |w: &W, tag: &str| {
+        println!(
+            "{tag}: s.cap={} s.pnl={} neg={} hlock={} pnl_pos_tot={}",
+            w.s.capital.get(),
+            w.s.pnl.get(),
+            w.header.negative_pnl_account_count.get(),
+            w.header.bankruptcy_hlock_active,
+            w.header.pnl_pos_tot.get()
+        )
+    };
     show(&w, "after matched");
     {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut sv = PortfolioV16ViewMut::new(&mut w.s);
-        println!("full refresh s: {:?}", market.full_account_refresh_not_atomic(&mut sv).map(|_| ()));
+        println!(
+            "full refresh s: {:?}",
+            market.full_account_refresh_not_atomic(&mut sv).map(|_| ())
+        );
     }
     show(&w, "after full refresh");
     let now = w.header.current_slot.get();
-    let price = w.markets[0].engine.asset.try_to_runtime().unwrap().effective_price;
-    let obs = [AutoCrankObservationV16 { asset_index: 0, effective_price: price, funding_rate_e9: 0 }];
+    let price = w.markets[0]
+        .engine
+        .asset
+        .try_to_runtime()
+        .unwrap()
+        .effective_price;
+    let obs = [AutoCrankObservationV16 {
+        asset_index: 0,
+        effective_price: price,
+        funding_rate_e9: 0,
+    }];
     for k in 0..6 {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut sv = PortfolioV16ViewMut::new(&mut w.s);
-        let r = market.permissionless_auto_crank_not_atomic(&mut sv, AutoCrankWorkV16 { now_slot: now, observations: &obs, resolved_close_fee_rate_per_slot: 0 });
+        let r = market.permissionless_auto_crank_not_atomic(
+            &mut sv,
+            AutoCrankWorkV16 {
+                now_slot: now,
+                observations: &obs,
+                resolved_close_fee_rate_per_slot: 0,
+            },
+        );
         println!("auto crank {k} on s: {:?}", r.map(|r| r.selected));
     }
     show(&w, "after auto cranks");
     // later slot accrual + refresh everyone
     accrue(&mut w.header, &mut w.markets, now + 1, price);
     for who in 0..4 {
-        let a: &mut PortfolioAccountV16Account = match who { 0 => &mut w.s, 1 => &mut w.x, 2 => &mut w.l, _ => &mut w.y };
+        let a: &mut PortfolioAccountV16Account = match who {
+            0 => &mut w.s,
+            1 => &mut w.x,
+            2 => &mut w.l,
+            _ => &mut w.y,
+        };
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut v = PortfolioV16ViewMut::new(a);
-        println!("refresh {who} at +1: {:?}", market.full_account_refresh_not_atomic(&mut v).map(|_| ()));
+        println!(
+            "refresh {who} at +1: {:?}",
+            market.full_account_refresh_not_atomic(&mut v).map(|_| ())
+        );
     }
     show(&w, "after accrual + refresh all");
     {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
-        println!("try_clear_hlock: {:?}", market.try_clear_bankruptcy_hlock_not_atomic());
+        println!(
+            "try_clear_hlock: {:?}",
+            market.try_clear_bankruptcy_hlock_not_atomic()
+        );
         let mut sv = PortfolioV16ViewMut::new(&mut w.s);
-        println!("deposit 100000 into s: {:?}", market.deposit_not_atomic(&mut sv, 100_000));
+        println!(
+            "deposit 100000 into s: {:?}",
+            market.deposit_not_atomic(&mut sv, 100_000)
+        );
     }
     show(&w, "after deposit");
     {
         let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut sv = PortfolioV16ViewMut::new(&mut w.s);
-        println!("full refresh s: {:?}", market.full_account_refresh_not_atomic(&mut sv).map(|_| ()));
-        println!("try_clear_hlock: {:?}", market.try_clear_bankruptcy_hlock_not_atomic());
+        println!(
+            "full refresh s: {:?}",
+            market.full_account_refresh_not_atomic(&mut sv).map(|_| ())
+        );
+        println!(
+            "try_clear_hlock: {:?}",
+            market.try_clear_bankruptcy_hlock_not_atomic()
+        );
     }
     show(&w, "end");
 }
@@ -414,7 +533,10 @@ fn audit2_liq_probe_resolved_exit() {
     let mut found = None;
     for _ in 0..40 {
         let (w, o) = build(q);
-        if o.closed_q == q { found = Some(w); break; }
+        if o.closed_q == q {
+            found = Some(w);
+            break;
+        }
         q = o.closed_q;
     }
     for matched in [false, true] {
@@ -429,14 +551,25 @@ fn audit2_liq_probe_resolved_exit() {
         let mut paid = [None::<u128>; 4];
         for round in 0..20 {
             for who in 0..4 {
-                if paid[who].is_some() { continue; }
-                let a: &mut PortfolioAccountV16Account = match who { 0 => &mut w.s, 1 => &mut w.x, 2 => &mut w.l, _ => &mut w.y };
+                if paid[who].is_some() {
+                    continue;
+                }
+                let a: &mut PortfolioAccountV16Account = match who {
+                    0 => &mut w.s,
+                    1 => &mut w.x,
+                    2 => &mut w.l,
+                    _ => &mut w.y,
+                };
                 let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
                 let mut v = PortfolioV16ViewMut::new(a);
                 match market.close_resolved_account_not_atomic(&mut v, 0) {
                     Ok(ResolvedCloseOutcomeV16::Closed { payout }) => paid[who] = Some(payout),
                     Ok(_) => {}
-                    Err(e) => if round == 19 { println!("  {who} err {e:?}") },
+                    Err(e) => {
+                        if round == 19 {
+                            println!("  {who} err {e:?}")
+                        }
+                    }
                 }
             }
         }
@@ -453,25 +586,50 @@ fn audit2_liq_probe_hlock_counterfactual() {
     let mut found = None;
     for _ in 0..40 {
         let (w, o) = build(q);
-        if o.closed_q == q { found = Some(w); break; }
+        if o.closed_q == q {
+            found = Some(w);
+            break;
+        }
         q = o.closed_q;
     }
     for matched in [false, true] {
         let mut w = clone_w(found.as_ref().unwrap());
         liquidate(&mut w, matched).unwrap();
-        let price = w.markets[0].engine.asset.try_to_runtime().unwrap().effective_price;
+        let price = w.markets[0]
+            .engine
+            .asset
+            .try_to_runtime()
+            .unwrap()
+            .effective_price;
         let start = w.header.current_slot.get();
         for k in 1..6u64 {
             accrue(&mut w.header, &mut w.markets, start + k, price);
             for who in 0..4 {
-                let a: &mut PortfolioAccountV16Account = match who { 0 => &mut w.s, 1 => &mut w.x, 2 => &mut w.l, _ => &mut w.y };
+                let a: &mut PortfolioAccountV16Account = match who {
+                    0 => &mut w.s,
+                    1 => &mut w.x,
+                    2 => &mut w.l,
+                    _ => &mut w.y,
+                };
                 let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
                 let mut v = PortfolioV16ViewMut::new(a);
                 let _ = market.full_account_refresh_not_atomic(&mut v);
-                let _ = market.liquidate_account_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 0 });
-                let obs = [AutoCrankObservationV16 { asset_index: 0, effective_price: price, funding_rate_e9: 0 }];
+                let _ = market
+                    .liquidate_account_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 0 });
+                let obs = [AutoCrankObservationV16 {
+                    asset_index: 0,
+                    effective_price: price,
+                    funding_rate_e9: 0,
+                }];
                 for _ in 0..6 {
-                    match market.permissionless_auto_crank_not_atomic(&mut v, AutoCrankWorkV16 { now_slot: start + k, observations: &obs, resolved_close_fee_rate_per_slot: 0 }) {
+                    match market.permissionless_auto_crank_not_atomic(
+                        &mut v,
+                        AutoCrankWorkV16 {
+                            now_slot: start + k,
+                            observations: &obs,
+                            resolved_close_fee_rate_per_slot: 0,
+                        },
+                    ) {
                         Ok(r) if r.selected != AutoCrankPlanV16::NoAction => {}
                         _ => break,
                     }
