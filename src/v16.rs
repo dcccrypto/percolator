@@ -442,9 +442,12 @@ fn uncovered_loss_remains_with_open_risk(
     uncovered_loss_after_principal != 0 && !active_bitmap_is_empty(remaining_active_bitmap)
 }
 
-/// GH#292 (variants d / b-prime): the exact shape of the stranded state that is recognised
-/// account-locally: Live, flat, zero capital, negative PnL under the unattributed-loss lock, and no
-/// open bankruptcy-close ledger. Pure so Kani can prove it covers every stuck state.
+/// GH#292 (variants d / b-prime) + audit3 R1: the exact shape of the stranded state that is
+/// recognised account-locally: Live, flat, zero capital, negative PnL and no open bankruptcy-close
+/// ledger, locked or not. This is spec section 6 step 7 (flat and still negative after the
+/// principal step 6), run inside the principal-settlement core so every touch applies it; the
+/// recorded loss domain is charged first (D8), the rest written off. Pure so Kani can prove it
+/// covers every stuck state.
 #[inline]
 fn flat_locked_deficit_is_writable_off(
     live: bool,
@@ -25745,13 +25748,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // (no insurance, no B booking, no close ledger), so a bankrupt counterparty would shed
             // loss weight while keeping its deficit and could be left flat, unlocked, with pnl < 0.
             // Falling back to the unilateral close keeps `never worse than liquidate_account`.
-            if !certified
-                || account_equity_from_parts(
-                    cp.header.capital.get(),
-                    cp.header.pnl.get(),
-                    cp.header.fee_credits.get(),
-                )? < 0
-            {
+            // Infallible: a counterparty whose equity cannot be computed is skipped, so another
+            // account's state can never error this liquidation (`?` here would).
+            if !matched_close_counterparty_usable(
+                certified,
+                cp.header.capital.get(),
+                cp.header.pnl.get(),
+                cp.header.fee_credits.get(),
+            ) {
                 counterparty = None;
             }
         }
@@ -27849,9 +27853,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
-    /// GH#292 variant (d). A LIVE account that is flat, holds no capital, carries a negative PnL
-    /// under the unattributed-loss lock and has no open close ledger can no longer be liquidated
-    /// and cannot be attributed to any asset domain. Its deficit is recognised ACCOUNT-LOCALLY:
+    /// GH#292 variant (d), audit3 R1. A LIVE account that is flat, holds no capital, carries a
+    /// negative PnL (with or without the unattributed-loss lock) and has no open close ledger can
+    /// no longer be liquidated. A deficit recorded against one live domain is charged to it first
+    /// (b-prime-2 below); one with no chargeable domain cannot be attributed to any asset domain. Its deficit is recognised ACCOUNT-LOCALLY:
     /// the PnL is set to zero (the same wind-down `clear_resolved_unattributed_negative_pnl`
     /// applies at resolution, upstream 228d9b3f), which releases `negative_pnl_account_count` and
     /// the lock. No value moves: vault, `C_tot`, insurance and every domain's B/K/F are untouched,
@@ -27942,9 +27947,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             pnl,
         )?;
         if paid == 0 {
-            // GH#292 variant (d): a flat, zero-capital account whose deficit is unattributed
-            // (locked, no open close ledger) has no domain to charge and nothing to liquidate.
-            // Recognise the deficit account-locally instead of leaving the counter armed forever.
+            // GH#292 variant (d) + audit3 R1 = spec section 6 step 7: a flat, zero-capital account
+            // still negative after the principal step (locked or not, no open close ledger) has
+            // nothing to liquidate. Its recorded domain is charged first, the rest is recognised
+            // account-locally instead of leaving the counter armed forever. A partial payment
+            // (paid > 0) leaves capital 0, so the next touch takes this branch.
             if self.resolve_flat_unattributed_deficit_locally(account, &mut (0, 0, 0))? {
                 return Ok(0);
             }
@@ -32871,6 +32878,30 @@ fn risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
 #[cfg(kani)]
 pub fn kani_risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
     risk_notional_ceil(abs_pos_q, price)
+}
+
+/// audit3 C2: may the liquidation's matched close use this counterparty? Only when its refresh
+/// certified it AND its equity at the mark is computable and nonnegative. A bankrupt (or
+/// uncomputable) counterparty falls back to the unilateral close. Pure and infallible, a Kani
+/// target (`proof_a3_c2_matched_close_counterparty_never_underwater`).
+#[inline]
+fn matched_close_counterparty_usable(
+    certified: bool,
+    capital: u128,
+    pnl: i128,
+    fee_credits: i128,
+) -> bool {
+    certified && matches!(account_equity_from_parts(capital, pnl, fee_credits), Ok(e) if e >= 0)
+}
+
+#[cfg(kani)]
+pub fn kani_matched_close_counterparty_usable(
+    certified: bool,
+    capital: u128,
+    pnl: i128,
+    fee_credits: i128,
+) -> bool {
+    matched_close_counterparty_usable(certified, capital, pnl, fee_credits)
 }
 
 fn account_equity_from_parts(capital: u128, pnl: i128, fee_credits: i128) -> V16Result<i128> {

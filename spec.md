@@ -1953,6 +1953,23 @@ carries its remainder (`k_rem_num` / `f_rem_num`). Measured bleed is 0 atoms ove
 after a non-exact haircut (`tests/r5_post_adl_reduced_side_bleed.rs`, percolator#423).
 Spec-compliant alternative: none needed.
 
+**D16. A flat, zero-capital deficit is written off whether or not the account is locked (audit3 R1,
+10 Dec 2026).** Section 6 step 7 runs inside the principal-settlement core (`flat_locked_deficit_is_writable_off`,
+`resolve_flat_unattributed_deficit_locally`): a Live account that is flat, has capital 0, PnL < 0 and no
+open close ledger has its recorded live loss domain charged first (insurance, then B, D8), and the rest
+is set to zero with no value moved. Before R1 this needed the unattributed-loss lock, so unlocked
+shapes reached by a tag-104 side reset (C4), a B settlement that detaches a prior-epoch leg (C5) or a
+matched close (C2) kept `negative_pnl_account_count` at 1 and latched the h-lock in Live. Departure:
+step 7 calls `absorb_protocol_loss` (the global insurance fund). Here insurance is budgeted per
+domain, so a deficit with no chargeable domain charges none and the winners carry it through the
+haircut, as at resolution (upstream 228d9b3f) and as D8 already does for the locked shape. Upstream's
+write-off (D8 row) has no lock condition either, so the lock condition was the outlier. Proofs
+restated to this behaviour: `proof_v16_negative_pnl_settlement_consumes_principal_before_residual`,
+`proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency`,
+`proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee`, `proof_gh292_*`. A partial
+principal payment leaves capital 0 and the next touch writes the rest off. Spec-compliant
+alternative: charge the global insurance balance first (needs a domain-free insurance draw).
+
 **Upstream changes with no counterpart here.**
 - The bad-debt buffer's orphan sweep at resolve (U8) and Ops 24/25: only with D8's alternative.
 - The Op 18 tombstone deleted: tag 13 `CloseSlab` already closes a drained Resolved market in one step.
