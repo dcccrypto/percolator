@@ -3195,6 +3195,10 @@ fn proof_v16_nonflat_withdraw_rejects_before_value_exit() {
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
+#[kani::stub(
+    percolator::v16::MarketGroupV16ViewMut::resolve_flat_unattributed_deficit_locally,
+    a3_r1_write_off_unreachable
+)]
 fn proof_v16_withdraw_settles_flat_negative_pnl_before_value_exit() {
     let start_capital_raw: u8 = kani::any();
     let other_capital_raw: u8 = kani::any();
@@ -5100,6 +5104,9 @@ fn proof_v16_negative_pnl_settlement_consumes_principal_before_residual() {
     let capital: u128 = kani::any();
     let loss: u128 = kani::any();
     kani::assume(capital <= MAX_VAULT_TVL);
+    // audit3 R1: capital == 0 on this flat Live fixture is the spec 6 step 7 write-off, proved
+    // separately (proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved).
+    kani::assume(capital > 0);
     kani::assume((1..=MAX_VAULT_TVL).contains(&loss));
     let paid_expected = capital.min(loss);
     let (mut header, mut markets, mut account_header) = one_market_view_fixture();
@@ -11382,6 +11389,10 @@ fn proof_v16_liquidation_preflight_routes_insufficient_residual_capacity_to_reco
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
+#[kani::stub(
+    percolator::v16::MarketGroupV16ViewMut::resolve_flat_unattributed_deficit_locally,
+    a3_r1_write_off_unreachable
+)]
 fn proof_v16_view_fee_sync_settles_negative_pnl_before_fee() {
     let capital_raw: u8 = kani::any();
     let loss_raw: u8 = kani::any();
@@ -11421,14 +11432,41 @@ fn proof_v16_view_fee_sync_settles_negative_pnl_before_fee() {
     assert_eq!(market.header.vault.get(), capital);
 }
 
+/// audit3 R1: the spec 6 step 7 write-off needs capital == 0 at a settlement. It is unreachable in
+/// the harnesses that stub it: fee_ordering pins capital > 0 (and the fee charge does not settle),
+/// withdraw_settles_flat and view_fee_sync pin loss < capital. Stubbing it with an assert keeps that
+/// claim checked (reaching it fails the proof; mutant in kani-r2/stub-fee) while sparing CBMC the
+/// write-off body.
+fn a3_r1_write_off_unreachable<'a, T>(
+    _market: &mut MarketGroupV16ViewMut<'a, T>,
+    _account: &mut PortfolioV16ViewMut<'_>,
+    _charged: &mut (u128, u128, u128),
+) -> percolator::v16::V16Result<bool>
+where
+    T: 'a,
+{
+    assert!(
+        false,
+        "audit3 R1 write-off reached in a capital > 0 settlement harness"
+    );
+    Ok(false)
+}
+
 #[kani::proof]
 #[kani::unwind(48)]
 #[kani::solver(cadical)]
+#[kani::stub(
+    percolator::v16::MarketGroupV16ViewMut::resolve_flat_unattributed_deficit_locally,
+    a3_r1_write_off_unreachable
+)]
 fn proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee() {
     let capital_raw: u8 = kani::any();
     let hidden_loss_raw: u8 = kani::any();
     let requested_fee_raw: u8 = kani::any();
     kani::assume(hidden_loss_raw > 0);
+    // audit3 R1: capital == 0 is the spec 6 step 7 write-off, proved separately
+    // (proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved).
+    kani::assume(capital_raw > 0);
 
     let (mut header, mut markets, mut account_header) = one_market_view_fixture();
     let capital = capital_raw as u128;
@@ -14973,16 +15011,20 @@ fn proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency() {
     kani::assume(pnl > i128::MIN); // engine validate_non_min_i128 precondition
     kani::assume(pnl < 0); // the negative-PnL principal-settlement case
 
-    let (market_id, _, _) = ids();
-    let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
-    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
-    let mut markets = [Market::new(0u64, EngineAssetSlotV16Account::default())];
+    // audit3 R1: capital == 0 is the spec 6 step 7 write-off, proved separately
+    // (proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency).
+    kani::assume(capital > 0);
+
+    // audit3 R1: an activated market and an initialised account (one_market_view_fixture, as the
+    // sibling settlement harnesses use). The former bare header + default account made every
+    // partial settlement (0 < capital < loss) return HiddenLeg, so this harness failed on base
+    // fe3927ec too (kani-r2/base-inductive, 37 s; native replay Err(HiddenLeg) at capital 3, loss 10).
+    let (mut header, mut markets, mut acct_header) = one_market_view_fixture();
     header.vault = V16PodU128::new(vault);
     header.c_tot = V16PodU128::new(c_tot);
     header.insurance = V16PodU128::new(insurance);
     header.negative_pnl_account_count = V16PodU64::new(1); // the one negative account
 
-    let mut acct_header = PortfolioAccountV16Account::default();
     acct_header.capital = V16PodU128::new(capital);
     acct_header.pnl = V16PodI128::new(pnl);
 
@@ -22595,4 +22637,88 @@ fn proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded() {
     assert!(maintenance_req >= 1);
     assert!(initial_req >= config.min_nonzero_im_req);
     assert!(initial_req >= maintenance_req);
+}
+
+// audit3 R1 (council a3-eng-e1 r2): the capital == 0 point split out of the three settlement
+// harnesses above. The fixture is Live, flat, with no close ledger and no recorded loss domain, so
+// with nothing to pay from principal the settlement core runs spec.md section 6 step 7: the
+// deficit is written off account-locally (pnl 0), no value moves and no h-lock event is opened.
+#[kani::proof]
+#[kani::unwind(48)]
+#[kani::solver(cadical)]
+fn proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved() {
+    let loss: u128 = kani::any();
+    let insurance: u128 = kani::any();
+    kani::assume((1..=MAX_VAULT_TVL).contains(&loss));
+    kani::assume(insurance <= MAX_VAULT_TVL);
+    let (mut header, mut markets, mut account_header) = one_market_view_fixture();
+    header.vault = V16PodU128::new(insurance);
+    header.c_tot = V16PodU128::new(0);
+    header.insurance = V16PodU128::new(insurance);
+    header.negative_pnl_account_count = V16PodU64::new(1);
+    // armed, so the final hlock == 0 shows the write-off releases it (council a3-eng-e1-r2)
+    header.bankruptcy_hlock_active = 1;
+    account_header.capital = V16PodU128::new(0);
+    account_header.pnl = V16PodI128::new(-(loss as i128));
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut account = PortfolioV16ViewMut::new(&mut account_header);
+    let paid = market
+        .kani_settle_negative_pnl_from_principal_core_not_atomic(&mut account)
+        .unwrap();
+
+    kani::cover!(
+        loss > 1 && insurance > 0,
+        "write-off with a funded insurance balance"
+    );
+    assert_eq!(paid, 0);
+    assert_eq!(account.header.pnl.get(), 0);
+    assert_eq!(account.header.capital.get(), 0);
+    assert_eq!(market.header.vault.get(), insurance);
+    assert_eq!(market.header.c_tot.get(), 0);
+    assert_eq!(market.header.insurance.get(), insurance);
+    assert_eq!(market.header.negative_pnl_account_count.get(), 0);
+    assert_eq!(market.header.bankruptcy_hlock_active, 0);
+}
+
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(cadical)]
+fn proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency() {
+    let vault: u128 = kani::any();
+    let c_tot: u128 = kani::any();
+    let insurance: u128 = kani::any();
+    let pnl: i128 = kani::any();
+    kani::assume(inv_senior_accounting(vault, c_tot, insurance));
+    kani::assume(pnl > i128::MIN);
+    kani::assume(pnl < 0);
+
+    let (market_id, _, _) = ids();
+    let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
+    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
+    let mut markets = [Market::new(0u64, EngineAssetSlotV16Account::default())];
+    header.vault = V16PodU128::new(vault);
+    header.c_tot = V16PodU128::new(c_tot);
+    header.insurance = V16PodU128::new(insurance);
+    header.negative_pnl_account_count = V16PodU64::new(1);
+    let mut acct_header = PortfolioAccountV16Account::default();
+    acct_header.capital = V16PodU128::new(0);
+    acct_header.pnl = V16PodI128::new(pnl);
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut account = PortfolioV16ViewMut::new(&mut acct_header);
+    let result = market.kani_settle_negative_pnl_from_principal_core_not_atomic(&mut account);
+    assert!(result.is_ok());
+    kani::cover!(pnl < -1 && c_tot > 0, "write-off beside other capital");
+    assert_eq!(result.unwrap(), 0);
+    assert!(inv_senior_accounting(
+        market.header.vault.get(),
+        market.header.c_tot.get(),
+        market.header.insurance.get()
+    ));
+    assert_eq!(market.header.vault.get(), vault);
+    assert_eq!(market.header.c_tot.get(), c_tot);
+    assert_eq!(market.header.insurance.get(), insurance);
+    assert_eq!(account.header.pnl.get(), 0);
+    assert_eq!(market.header.negative_pnl_account_count.get(), 0);
 }
