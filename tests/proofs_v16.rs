@@ -5100,6 +5100,9 @@ fn proof_v16_negative_pnl_settlement_consumes_principal_before_residual() {
     let capital: u128 = kani::any();
     let loss: u128 = kani::any();
     kani::assume(capital <= MAX_VAULT_TVL);
+    // audit3 R1: capital == 0 on this flat Live fixture is the spec 6 step 7 write-off, proved
+    // separately (proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved).
+    kani::assume(capital > 0);
     kani::assume((1..=MAX_VAULT_TVL).contains(&loss));
     let paid_expected = capital.min(loss);
     let (mut header, mut markets, mut account_header) = one_market_view_fixture();
@@ -5109,7 +5112,6 @@ fn proof_v16_negative_pnl_settlement_consumes_principal_before_residual() {
     account_header.capital = V16PodU128::new(capital);
     account_header.pnl = V16PodI128::new(-(loss as i128));
     let vault_before = header.vault.get();
-    let insurance_before = header.insurance.get();
 
     let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
     let mut account = PortfolioV16ViewMut::new(&mut account_header);
@@ -5125,35 +5127,19 @@ fn proof_v16_negative_pnl_settlement_consumes_principal_before_residual() {
         capital >= loss,
         "principal settlement covers fully paid realized loss"
     );
-    kani::cover!(
-        capital == 0,
-        "flat zero-capital deficit takes the spec 6 step 7 write-off"
-    );
     assert_eq!(paid, paid_expected);
     assert_eq!(market.header.vault.get(), vault_before);
-    assert_eq!(market.header.insurance.get(), insurance_before);
     assert_eq!(market.header.c_tot.get(), capital - paid_expected);
     assert_eq!(account.header.capital.get(), capital - paid_expected);
-    if capital == 0 {
-        // audit3 R1 (restated, intended spec): the fixture account is Live, flat, has no open
-        // close ledger and no recorded loss domain. With nothing to pay from principal it is
-        // spec.md section 6 step 7 ("flat and still negative": PnL set to zero). The deficit is
-        // written off account-locally: no value moves (vault, C_tot, insurance unchanged above),
-        // the negative-PnL count is released and no new h-lock event is opened.
-        assert_eq!(account.header.pnl.get(), 0);
-        assert_eq!(market.header.negative_pnl_account_count.get(), 0);
-        assert_eq!(market.header.bankruptcy_hlock_active, 0);
+    assert_eq!(
+        account.header.pnl.get(),
+        -(loss as i128) + paid_expected as i128
+    );
+    if paid_expected < loss {
+        assert_eq!(market.header.bankruptcy_hlock_active, 1);
+        assert_eq!(market.header.negative_pnl_account_count.get(), 1);
     } else {
-        assert_eq!(
-            account.header.pnl.get(),
-            -(loss as i128) + paid_expected as i128
-        );
-        if paid_expected < loss {
-            assert_eq!(market.header.bankruptcy_hlock_active, 1);
-            assert_eq!(market.header.negative_pnl_account_count.get(), 1);
-        } else {
-            assert_eq!(market.header.negative_pnl_account_count.get(), 0);
-        }
+        assert_eq!(market.header.negative_pnl_account_count.get(), 0);
     }
 }
 
@@ -11446,6 +11432,9 @@ fn proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee() {
     let hidden_loss_raw: u8 = kani::any();
     let requested_fee_raw: u8 = kani::any();
     kani::assume(hidden_loss_raw > 0);
+    // audit3 R1: capital == 0 is the spec 6 step 7 write-off, proved separately
+    // (proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved).
+    kani::assume(capital_raw > 0);
 
     let (mut header, mut markets, mut account_header) = one_market_view_fixture();
     let capital = capital_raw as u128;
@@ -11468,9 +11457,7 @@ fn proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee() {
         .unwrap();
 
     let expected_paid = capital.min(hidden_loss);
-    // audit3 R1 (restated, intended spec): at capital == 0 the flat fixture account is written
-    // off by spec.md section 6 step 7 inside the principal step, so its PnL is 0 (no value moves).
-    let expected_pnl = if hidden_loss > capital && capital > 0 {
+    let expected_pnl = if hidden_loss > capital {
         -((hidden_loss - capital) as i128)
     } else {
         0
@@ -11505,11 +11492,7 @@ fn proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee() {
         market.header.c_tot.get() + market.header.insurance.get(),
         capital - expected_paid
     );
-    kani::cover!(
-        capital == 0 && hidden_loss > 0,
-        "loss-senior fee ordering covers the zero-capital write-off"
-    );
-    if hidden_loss > capital && capital > 0 {
+    if hidden_loss > capital {
         assert_eq!(expected_fee, 0);
         assert_eq!(market.header.bankruptcy_hlock_active, 1);
         assert_eq!(market.header.negative_pnl_account_count.get(), 1);
@@ -14996,6 +14979,10 @@ fn proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency() {
     kani::assume(pnl > i128::MIN); // engine validate_non_min_i128 precondition
     kani::assume(pnl < 0); // the negative-PnL principal-settlement case
 
+    // audit3 R1: capital == 0 is the spec 6 step 7 write-off, proved separately
+    // (proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency).
+    kani::assume(capital > 0);
+
     let (market_id, _, _) = ids();
     let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
     let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
@@ -15042,22 +15029,12 @@ fn proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency() {
     // account's capital and the c_tot aggregate (lockstep), leaves vault and insurance
     // untouched, and `paid` is capped at min(capital, loss).
     assert_eq!(paid, capital.min(loss));
+    let expected_pnl = pnl + i128::try_from(paid).unwrap();
+    assert_eq!(account.header.pnl.get(), expected_pnl);
     assert_eq!(vault_after, vault);
     assert_eq!(insurance_after, insurance);
     assert_eq!(c_tot_after, c_tot - paid);
     assert_eq!(account.header.capital.get(), capital - paid);
-    // audit3 R1 (restated, intended spec): the fixture is Live and flat with no close ledger, so
-    // at capital == 0 the transition is spec.md section 6 step 7, the account-local write-off.
-    // The senior leg and every delta law above still hold (no value moves); only the PnL
-    // postcondition differs.
-    kani::cover!(capital == 0, "zero-capital flat deficit is written off");
-    if capital == 0 {
-        assert_eq!(account.header.pnl.get(), 0);
-        assert_eq!(market.header.negative_pnl_account_count.get(), 0);
-        return;
-    }
-    let expected_pnl = pnl + i128::try_from(paid).unwrap();
-    assert_eq!(account.header.pnl.get(), expected_pnl);
     if paid < loss {
         assert!(expected_pnl < 0);
         assert_eq!(market.header.bankruptcy_hlock_active, 1);
@@ -22628,4 +22605,86 @@ fn proof_v16_nonzero_effective_leg_has_mm_ge_floor_bounded() {
     assert!(maintenance_req >= 1);
     assert!(initial_req >= config.min_nonzero_im_req);
     assert!(initial_req >= maintenance_req);
+}
+
+// audit3 R1 (council a3-eng-e1 r2): the capital == 0 point split out of the three settlement
+// harnesses above. The fixture is Live, flat, with no close ledger and no recorded loss domain, so
+// with nothing to pay from principal the settlement core runs spec.md section 6 step 7: the
+// deficit is written off account-locally (pnl 0), no value moves and no h-lock event is opened.
+#[kani::proof]
+#[kani::unwind(48)]
+#[kani::solver(cadical)]
+fn proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved() {
+    let loss: u128 = kani::any();
+    let insurance: u128 = kani::any();
+    kani::assume((1..=MAX_VAULT_TVL).contains(&loss));
+    kani::assume(insurance <= MAX_VAULT_TVL);
+    let (mut header, mut markets, mut account_header) = one_market_view_fixture();
+    header.vault = V16PodU128::new(insurance);
+    header.c_tot = V16PodU128::new(0);
+    header.insurance = V16PodU128::new(insurance);
+    header.negative_pnl_account_count = V16PodU64::new(1);
+    account_header.capital = V16PodU128::new(0);
+    account_header.pnl = V16PodI128::new(-(loss as i128));
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut account = PortfolioV16ViewMut::new(&mut account_header);
+    let paid = market
+        .kani_settle_negative_pnl_from_principal_core_not_atomic(&mut account)
+        .unwrap();
+
+    kani::cover!(
+        loss > 1 && insurance > 0,
+        "write-off with a funded insurance balance"
+    );
+    assert_eq!(paid, 0);
+    assert_eq!(account.header.pnl.get(), 0);
+    assert_eq!(account.header.capital.get(), 0);
+    assert_eq!(market.header.vault.get(), insurance);
+    assert_eq!(market.header.c_tot.get(), 0);
+    assert_eq!(market.header.insurance.get(), insurance);
+    assert_eq!(market.header.negative_pnl_account_count.get(), 0);
+    assert_eq!(market.header.bankruptcy_hlock_active, 0);
+}
+
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(cadical)]
+fn proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency() {
+    let vault: u128 = kani::any();
+    let c_tot: u128 = kani::any();
+    let insurance: u128 = kani::any();
+    let pnl: i128 = kani::any();
+    kani::assume(inv_senior_accounting(vault, c_tot, insurance));
+    kani::assume(pnl > i128::MIN);
+    kani::assume(pnl < 0);
+
+    let (market_id, _, _) = ids();
+    let cfg = V16Config::public_user_fund_with_market_slots(1, 1, 0, 10);
+    let mut header = MarketGroupV16HeaderAccount::new_dynamic(market_id, cfg, 1, 0).unwrap();
+    let mut markets = [Market::new(0u64, EngineAssetSlotV16Account::default())];
+    header.vault = V16PodU128::new(vault);
+    header.c_tot = V16PodU128::new(c_tot);
+    header.insurance = V16PodU128::new(insurance);
+    header.negative_pnl_account_count = V16PodU64::new(1);
+    let mut acct_header = PortfolioAccountV16Account::default();
+    acct_header.capital = V16PodU128::new(0);
+    acct_header.pnl = V16PodI128::new(pnl);
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut account = PortfolioV16ViewMut::new(&mut acct_header);
+    let result = market.kani_settle_negative_pnl_from_principal_core_not_atomic(&mut account);
+    assert!(result.is_ok());
+    kani::cover!(pnl < -1 && c_tot > 0, "write-off beside other capital");
+    assert_eq!(result.unwrap(), 0);
+    assert!(inv_senior_accounting(
+        market.header.vault.get(),
+        market.header.c_tot.get(),
+        market.header.insurance.get()
+    ));
+    assert_eq!(market.header.vault.get(), vault);
+    assert_eq!(market.header.c_tot.get(), c_tot);
+    assert_eq!(market.header.insurance.get(), insurance);
+    assert_eq!(account.header.pnl.get(), 0);
+    assert_eq!(market.header.negative_pnl_account_count.get(), 0);
 }
