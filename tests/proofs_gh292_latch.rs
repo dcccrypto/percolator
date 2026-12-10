@@ -21,7 +21,7 @@
 
 use percolator::{
     kani_active_bitmap_set as active_bitmap_set, kani_liquidation_close_would_leave_uncovered_loss_with_open_risk,
-    kani_flat_deficit_route, kani_flat_locked_deficit_is_writable_off,
+    kani_flat_deficit_route, kani_flat_zero_capital_deficit_is_writable_off,
     kani_unattributed_loss_lock_after_pnl, FlatDeficitRouteV16, LossProvenanceV16,
     V16_EMPTY_ACTIVE_BITMAP,
 };
@@ -66,9 +66,13 @@ fn proof_gh292_writeoff_covers_every_stuck_state_and_releases_the_lock() {
     let pnl: i128 = kani::any();
     kani::assume(pnl < 0);
     let flat = V16_EMPTY_ACTIVE_BITMAP;
-    assert!(kani_flat_locked_deficit_is_writable_off(true, pnl, 0, true, true, false));
+    assert!(kani_flat_zero_capital_deficit_is_writable_off(
+        true, pnl, 0, true, true, false
+    ));
     // audit3 R1: the unlocked stuck state is recognised too
-    assert!(kani_flat_locked_deficit_is_writable_off(true, pnl, 0, false, true, false));
+    assert!(kani_flat_zero_capital_deficit_is_writable_off(
+        true, pnl, 0, false, true, false
+    ));
     assert!(!kani_unattributed_loss_lock_after_pnl(true, flat, 0));
     // guard safety: each conjunct is necessary
     let live: bool = kani::any();
@@ -77,12 +81,12 @@ fn proof_gh292_writeoff_covers_every_stuck_state_and_releases_the_lock() {
     let is_flat: bool = kani::any();
     let pending: bool = kani::any();
     let any_pnl: i128 = kani::any();
-    if kani_flat_locked_deficit_is_writable_off(live, any_pnl, capital, locked, is_flat, pending) {
+    if kani_flat_zero_capital_deficit_is_writable_off(live, any_pnl, capital, locked, is_flat, pending) {
         assert!(live && any_pnl < 0 && capital == 0 && is_flat && !pending);
     }
     // ... and it is exact: every such state fires, whatever the lock
     if live && any_pnl < 0 && capital == 0 && is_flat && !pending {
-        assert!(kani_flat_locked_deficit_is_writable_off(
+        assert!(kani_flat_zero_capital_deficit_is_writable_off(
             live, any_pnl, capital, locked, is_flat, pending
         ));
     }

@@ -1954,7 +1954,7 @@ after a non-exact haircut (`tests/r5_post_adl_reduced_side_bleed.rs`, percolator
 Spec-compliant alternative: none needed.
 
 **D16. A flat, zero-capital deficit is written off whether or not the account is locked (audit3 R1,
-10 Dec 2026).** Section 6 step 7 runs inside the principal-settlement core (`flat_locked_deficit_is_writable_off`,
+10 Dec 2026).** Section 6 step 7 runs inside the principal-settlement core (`flat_zero_capital_deficit_is_writable_off`,
 `resolve_flat_unattributed_deficit_locally`): a Live account that is flat, has capital 0, PnL < 0 and no
 open close ledger has its recorded live loss domain charged first (insurance, then B, D8), and the rest
 is set to zero with no value moved. Before R1 this needed the unattributed-loss lock, so unlocked

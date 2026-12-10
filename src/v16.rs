@@ -449,7 +449,7 @@ fn uncovered_loss_remains_with_open_risk(
 /// recorded loss domain is charged first (D8), the rest written off. Pure so Kani can prove it
 /// covers every stuck state.
 #[inline]
-fn flat_locked_deficit_is_writable_off(
+fn flat_zero_capital_deficit_is_writable_off(
     live: bool,
     pnl: i128,
     capital: u128,
@@ -470,7 +470,7 @@ fn flat_locked_deficit_is_writable_off(
 }
 
 #[cfg(kani)]
-pub fn kani_flat_locked_deficit_is_writable_off(
+pub fn kani_flat_zero_capital_deficit_is_writable_off(
     live: bool,
     pnl: i128,
     capital: u128,
@@ -478,7 +478,7 @@ pub fn kani_flat_locked_deficit_is_writable_off(
     flat: bool,
     pending_close_residual: bool,
 ) -> bool {
-    flat_locked_deficit_is_writable_off(live, pnl, capital, locked, flat, pending_close_residual)
+    flat_zero_capital_deficit_is_writable_off(live, pnl, capital, locked, flat, pending_close_residual)
 }
 
 #[inline]
@@ -27903,7 +27903,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // (insurance used, residual booked, explicit loss) charged to the recorded domain
         charged: &mut (u128, u128, u128),
     ) -> V16Result<bool> {
-        if !flat_locked_deficit_is_writable_off(
+        if !flat_zero_capital_deficit_is_writable_off(
             decode_market_mode(self.header.mode)? == MarketModeV16::Live,
             account.header.pnl.get(),
             account.header.capital.get(),
