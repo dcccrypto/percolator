@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"h": "proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved", "side": "head"}, {"h": "proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency", "side": "head"}, {"h": "proof_v16_withdraw_settles_flat_negative_pnl_before_value_exit", "side": "head"}, {"h": "proof_v16_view_fee_sync_settles_negative_pnl_before_fee", "side": "head"}]
+        include: [{"h": "proof_v16_terminal_realization_floored_rate_pays_zero_and_moves_nothing", "side": "head"}, {"h": "proof_v16_capital_backed_loss_reservation_is_value_neutral_and_capital_capped", "side": "head"}, {"h": "proof_v16_lapsed_latent_favorable_backing_forces_live_refresh", "side": "head"}]
     steps:
       - uses: actions/checkout@v4
         with:
