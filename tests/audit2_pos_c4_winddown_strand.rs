@@ -557,7 +557,10 @@ fn c4_winddown_must_not_strand_unliquidated_bankrupt_bystander() {
             },
         )
     });
-    assert!(r.is_ok(), "wind-down precondition must hold on this tree: {r:?}");
+    assert!(
+        r.is_ok(),
+        "wind-down precondition must hold on this tree: {r:?}"
+    );
     keepers(&mut a, 6);
     let a2 = &a.accts[2];
     let stranded = a2.legs.iter().all(|l| l.active == 0)
@@ -1005,7 +1008,11 @@ fn c4_pr431_witness_winddown_must_not_strand_bystander() {
             // C4 shape cannot arise through this path here (the main witness above covers this
             // tree). Pinned exactly: any other error fails, and if the wind-down is ever
             // accepted the strand checks below run.
-            assert_eq!(format!("{e:?}"), "NonProgress", "unexpected wind-down refusal");
+            assert_eq!(
+                format!("{e:?}"),
+                "NonProgress",
+                "unexpected wind-down refusal"
+            );
             return;
         }
     }
