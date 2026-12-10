@@ -11436,7 +11436,10 @@ fn a3_r1_write_off_unreachable<'a, T>(
 where
     T: 'a,
 {
-    assert!(false, "audit3 R1 write-off reached in a capital > 0 settlement harness");
+    assert!(
+        false,
+        "audit3 R1 write-off reached in a capital > 0 settlement harness"
+    );
     Ok(false)
 }
 

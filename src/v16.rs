@@ -17481,13 +17481,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.header.pnl_pos_bound_tot = V16PodU128::new(V16Core::amount_from_bound_num(
             self.header.pnl_pos_bound_tot_num.get(),
         )?);
-        self.header.negative_pnl_account_count = V16PodU64::new(
-            V16Core::kernel_negative_pnl_account_count(
+        self.header.negative_pnl_account_count =
+            V16PodU64::new(V16Core::kernel_negative_pnl_account_count(
                 self.header.negative_pnl_account_count.get(),
                 old_pnl,
                 0,
-            )?,
-        );
+            )?);
         Self::sync_unattributed_loss_lock(account, 0, None)?;
         account.header.pnl = V16PodI128::new(0);
         account.header.health_cert.valid = 0;
@@ -27926,7 +27925,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let route = match record {
             LossProvenanceV16::Domain(domain) => {
                 let (charge_asset, _) = self.domain_asset_side(domain)?;
-                flat_deficit_route(record, self.require_asset_live_reducible(charge_asset).is_ok())
+                flat_deficit_route(
+                    record,
+                    self.require_asset_live_reducible(charge_asset).is_ok(),
+                )
             }
             _ => FlatDeficitRouteV16::WriteOff,
         };
