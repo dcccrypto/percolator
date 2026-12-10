@@ -110,6 +110,10 @@ jobs:
       # 0 passed), so nothing is dropped by not running them here.
       - name: All targets under --features audit-scan
         run: cargo test --features audit-scan --no-fail-fast --verbose --all-targets
+      # audit3 (10 Dec 2026): the R1/C2/C4/C5 regressions sit behind the `fuzz` facade, which
+      # neither step above enables, and fuzz-v22.yml does not run on PRs. Run them here.
+      - name: audit3 regressions (fuzz + audit-scan)
+        run: cargo test --release --features "fuzz audit-scan" --no-fail-fast --test audit2_pos_c4_winddown_strand --test audit2_pos_c5_crank_strand --test audit2_liq_matched_bankrupt_cp --test p2b_lock_exits
 
   clippy:
     name: clippy
