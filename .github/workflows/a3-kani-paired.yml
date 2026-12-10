@@ -1,0 +1,37 @@
+name: a3-kani-paired
+# audit3 R1 (percolator#432): one-off paired Kani run, base fe3927ec vs head, one harness per job
+# on dedicated runners (the local box was too loaded to tell a regression from noise). Not for main.
+on:
+  push:
+    branches: [ci/a3-kani-paired-1210]
+permissions:
+  contents: read
+jobs:
+  kani:
+    name: ${{ matrix.side }} ${{ matrix.h }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"h": "proof_v16_negative_pnl_settlement_consumes_principal_before_residual", "side": "head"}, {"h": "proof_v16_negative_pnl_settlement_consumes_principal_before_residual", "side": "base"}, {"h": "proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency", "side": "head"}, {"h": "proof_v16_inductive_settle_negative_pnl_preserves_senior_solvency", "side": "base"}, {"h": "proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee", "side": "head"}, {"h": "proof_v16_loss_senior_fee_ordering_consumes_kf_loss_before_fee", "side": "base"}, {"h": "proof_a3_r1_flat_zero_capital_settlement_writes_off_with_no_value_moved", "side": "head"}, {"h": "proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency", "side": "head"}, {"h": "proof_v16_withdraw_settles_flat_negative_pnl_before_value_exit", "side": "head"}, {"h": "proof_v16_withdraw_settles_flat_negative_pnl_before_value_exit", "side": "base"}, {"h": "proof_v16_view_fee_sync_settles_negative_pnl_before_fee", "side": "head"}, {"h": "proof_v16_view_fee_sync_settles_negative_pnl_before_fee", "side": "base"}, {"h": "proof_v16_capital_backed_loss_reservation_is_value_neutral_and_capital_capped", "side": "head"}, {"h": "proof_v16_capital_backed_loss_reservation_is_value_neutral_and_capital_capped", "side": "base"}, {"h": "proof_v16_nonflat_withdraw_rejects_before_value_exit", "side": "head"}, {"h": "proof_v16_nonflat_withdraw_rejects_before_value_exit", "side": "base"}, {"h": "proof_v16_public_counterparty_backing_withdraw_debits_vault_and_scaled_source_state", "side": "head"}, {"h": "proof_v16_public_counterparty_backing_withdraw_debits_vault_and_scaled_source_state", "side": "base"}, {"h": "proof_v16_public_counterparty_backing_withdraw_rejects_underbacking_source_claims", "side": "head"}, {"h": "proof_v16_public_counterparty_backing_withdraw_rejects_underbacking_source_claims", "side": "base"}, {"h": "proof_v16_public_live_settled_backing_withdraw_never_takes_loser_paid_backing", "side": "head"}, {"h": "proof_v16_public_live_settled_backing_withdraw_never_takes_loser_paid_backing", "side": "base"}, {"h": "proof_v16_recovery_mode_blocks_fee_sync_and_pnl_conversion_before_mutation", "side": "head"}, {"h": "proof_v16_recovery_mode_blocks_fee_sync_and_pnl_conversion_before_mutation", "side": "base"}, {"h": "proof_v16_recovery_mode_blocks_withdraw", "side": "head"}, {"h": "proof_v16_recovery_mode_blocks_withdraw", "side": "base"}, {"h": "proof_v16_terminal_realization_floored_rate_pays_zero_and_moves_nothing", "side": "head"}, {"h": "proof_v16_terminal_realization_floored_rate_pays_zero_and_moves_nothing", "side": "base"}, {"h": "proof_v16_view_overwithdraw_rejects", "side": "head"}, {"h": "proof_v16_view_overwithdraw_rejects", "side": "base"}, {"h": "proof_v22_livefix_liquidation_slot_riskiest_unblocked_reducible_leg", "side": "head"}, {"h": "proof_v22_livefix_liquidation_slot_riskiest_unblocked_reducible_leg", "side": "base"}, {"h": "proof_k3_wired_close_keeps_gain_one_sided", "side": "head"}, {"h": "proof_k3_wired_close_keeps_gain_one_sided", "side": "base"}, {"h": "proof_v16_expired_backing_yields_zero_realizable_support_after_expiry", "side": "head"}, {"h": "proof_v16_expired_backing_yields_zero_realizable_support_after_expiry", "side": "base"}, {"h": "proof_v16_grant_source_positive_pnl_rejects_non_live", "side": "head"}, {"h": "proof_v16_grant_source_positive_pnl_rejects_non_live", "side": "base"}, {"h": "proof_v16_insurance_lien_consume_spends_only_its_domain_budget", "side": "head"}, {"h": "proof_v16_insurance_lien_consume_spends_only_its_domain_budget", "side": "base"}, {"h": "proof_v16_lapsed_latent_favorable_backing_forces_live_refresh", "side": "head"}, {"h": "proof_v16_lapsed_latent_favorable_backing_forces_live_refresh", "side": "base"}, {"h": "proof_v16_provider_exit_never_pays_out_more_than_provider_principal", "side": "head"}, {"h": "proof_v16_provider_exit_never_pays_out_more_than_provider_principal", "side": "base"}, {"h": "proof_v16_public_backing_fee_charges_only_selected_domain", "side": "head"}, {"h": "proof_v16_public_backing_fee_charges_only_selected_domain", "side": "base"}, {"h": "proof_v16_public_backing_provider_earnings_withdraw_debits_only_earned_vault", "side": "head"}, {"h": "proof_v16_public_backing_provider_earnings_withdraw_debits_only_earned_vault", "side": "base"}, {"h": "proof_v16_public_backing_withdraw_brings_the_floor_up_to_date_once_then_lowers_it", "side": "head"}, {"h": "proof_v16_public_backing_withdraw_brings_the_floor_up_to_date_once_then_lowers_it", "side": "base"}, {"h": "proof_v16_public_live_backing_withdraw_is_capped_at_principal", "side": "head"}, {"h": "proof_v16_public_live_backing_withdraw_is_capped_at_principal", "side": "base"}, {"h": "proof_v16_residual_excludes_recoverable_counterparty_backing_principal", "side": "head"}, {"h": "proof_v16_residual_excludes_recoverable_counterparty_backing_principal", "side": "base"}, {"h": "proof_v16_view_withdraw_reduces_vault_ctot_and_capital_equally", "side": "head"}, {"h": "proof_v16_view_withdraw_reduces_vault_ctot_and_capital_equally", "side": "base"}, {"h": "proof_v16_withdraw_allowed_after_canceled_close", "side": "head"}, {"h": "proof_v16_withdraw_allowed_after_canceled_close", "side": "base"}]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select tree
+        run: |
+          if [ "${{ matrix.side }}" = base ]; then git checkout --detach fe3927ec51f07d72533e2d558267a94df7f99fe9; fi
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.93.1
+      - name: Install Kani 0.67.0
+        run: |
+          cargo install --locked kani-verifier --version 0.67.0
+          cargo kani setup
+      - name: Kani
+        run: |
+          set -o pipefail
+          cargo kani --tests --features fuzz -Z stubbing -Z unstable-options --harness-timeout 5400 --exact --harness "${{ matrix.h }}" --output-format terse | tee /tmp/k.log
+      - name: Summary
+        if: always()
+        run: grep -E "VERIFICATION:-|Verification Time|cover properties|Failed Checks|timed out|Complete" /tmp/k.log || true
