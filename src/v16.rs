@@ -31996,18 +31996,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::LockActive);
         }
         let mut kf_net_settled = 0i128;
+        // Tag 43 with another open leg: the dead leg's own K/F loss settled the ordinary way
+        // together with every other leg (see below); added to the outcome's `loss_settled`.
+        let mut forfeit_presettled_loss = 0u128;
         if exit == RecoveryLegExitV16::Forfeit
             && decode_market_mode(self.header.mode)? == MarketModeV16::Live
         {
             // Council percolator421 HIGH (tag 43): the owner forfeit settled nothing but this leg,
             // so an unsettled gain on ANOTHER asset still sat outside the waterfall below: the
             // dead leg's shortfall was charged to this asset's insurance / B index and the owner
-            // kept the gain (the same selective bankruptcy tag 130 closes above; Toly's engine
-            // has the same gap). Settle every OTHER open leg first, through the same settlement
-            // the refresh crank and tag 130 use (the lapsed-backing commit first, the dead leg
-            // skipped: its gain is forfeited, its loss is the waterfall's). Only when there is
-            // another open leg, so a single-leg forfeit, and a forfeit in market Recovery
-            // (every asset dead, nothing to dodge; tag 130 is Live-only too), are unchanged.
+            // kept the gain (the same selective bankruptcy tag 130 closes below; Toly's engine
+            // `forfeit_recovery_leg_not_atomic` has the same gap, Lean has no owner forfeit and
+            // its Op 13 covers every leg). With another open leg, settle the account first the
+            // way the refresh crank and tag 130 do (lapsed backing committed first):
+            // - dead leg's K/F net <= 0: EVERY leg, this one included. Settling a loss is what
+            //   any crank may do at any time, so the result equals the honest order (refresh,
+            //   then forfeit) exactly, backing buckets included;
+            // - dead leg's K/F net > 0: every OTHER leg; this leg's gain is then forfeited below
+            //   (the owner's choice, it charges nobody).
+            // A single-leg forfeit, and a forfeit in market Recovery (tag 130 is Live-only too;
+            // the next step there is Resolve, which settles every leg), are unchanged.
             let dead_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
             let other_legs = active_bitmap_count_ones(active_bitmap_with_cleared(
@@ -32016,11 +32024,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             )?);
             if other_legs != 0 {
                 self.commit_lapsed_source_backing_for_account_not_atomic(account)?;
+                let dead_slot =
+                    Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+                let (_, prepared) =
+                    self.prepare_account_kf_settlement_entry(account, dead_slot, true)?;
+                let skip = if prepared.net > 0 {
+                    Some(dead_slot)
+                } else {
+                    forfeit_presettled_loss = prepared.net.unsigned_abs();
+                    None
+                };
                 self.settle_account_kf_effects_except_slot_not_atomic(
-                    account,
-                    true,
-                    &mut 0u8,
-                    Some(dead_slot),
+                    account, true, &mut 0u8, skip,
                 )?;
                 leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
             }
@@ -32119,12 +32134,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let (loss_settled, positive_pnl_forfeited, support_consumed, junior_face_burned) =
             match exit {
                 RecoveryLegExitV16::Forfeit => {
-                    self.settle_forfeited_leg_kf_effects(account, asset_index)?
+                    let (loss, forfeited, support, burned) =
+                        self.settle_forfeited_leg_kf_effects(account, asset_index)?;
+                    (
+                        loss.checked_add(forfeit_presettled_loss)
+                            .ok_or(V16Error::ArithmeticOverflow)?,
+                        forfeited,
+                        support,
+                        burned,
+                    )
                 }
                 // K/F was settled the ordinary way above; nothing to forfeit.
-                RecoveryLegExitV16::CloseAtMark => {
-                    (kf_net_settled.min(0).unsigned_abs(), 0, 0, 0)
-                }
+                RecoveryLegExitV16::CloseAtMark => (kf_net_settled.min(0).unsigned_abs(), 0, 0, 0),
             };
 
         let mut total_loss_settled = loss_settled;

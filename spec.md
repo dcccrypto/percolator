@@ -1836,9 +1836,9 @@ market account, so the close needs no other account, no same-slot refresh and no
 gap percolator-lean #34 reports against upstream's check does not arise. Departure (D14): we settle in place
 instead of requiring freshness. Pinned by `tests/r2_cross_margin_dead_leg_clear.rs`
 (`r2a_*` red on e0f4a026, `r2b_*` liveness: a dead bankrupt leg next to a winning, losing or long-unrefreshed
-leg, and two dead legs in either order, always clear; with the counterparties current, in one call. If a
-pending-gain wait rule is in force (percolator#429 D18), the only refusal allowed is `NonProgress` while the
-other leg's gain is unpaid, lifted by one permissionless crank of that gain's loser, never by the owner).
+leg, and two dead legs in either order, always clear in one call, with or without the counterparties current).
+The owner's tag 43 forfeit settles every other leg the same way before it forfeits the dead leg (D14 item 4;
+`r2d_*` red on 16529944).
 Lapsed backing (fix421, 8 Dec): settling another leg's gain reads its counterparty backing bucket, and a bucket
 past its expiry slot that nobody has expired refuses `Stale`. The close first commits the expiry of every
 lapsed bucket the account's settlement reads (the refresh crank and wrapper tag 89 `ExpireBackingBucket` do the
@@ -1961,20 +1961,42 @@ The property upstream wants (a fee never becomes bad debt) holds: the fee never 
 shortfall (`tests/r4_liquidation_fee_never_grows_shortfall.rs`, percolator#422). Spec-compliant
 alternative: none needed.
 
-**D14. Tag 130 settles every leg in place; upstream requires same-slot freshness.** Upstream 08abab6
-(#25.2, :1875-1887 with `checkAllLegsFreshLoop` :341-357) refuses a shortfall-producing Op 13 unless
-every other open leg was refreshed in the same slot and its market passed. Public issue percolator-lean
-#34 shows that check can block clearing a cross-margin account's dead leg. Our tag 130 (since
-percolator#421) runs the refresh crank's own all-legs K/F settlement before charging the shortfall. All
-assets live in one market account, so this needs no other account and no fresh oracle. It gives the same
-protection against selective bankruptcy without the liveness gap. What it does not copy: upstream also
-wants each other market same-slot post-oracle; ours settles each other leg at that asset's last accrued
-K/F (the price the market has already accepted), exactly what a refresh crank in that slot would book. A
-move on another asset since its last accrual is counted at that asset's next accrual, in both
-directions; its size is bounded by the per-slot price-move cap times the slots since that accrual.
-Requiring same-slot accrual of every other asset would let a dead or slow oracle on one asset block the
-exit of another asset's dead leg (the #34 gap). Spec-compliant alternative: copy upstream's freshness
-refusal.
+**D14. Both Recovery-leg exits (tag 130 and the owner's tag 43) settle every other leg in place; upstream
+requires same-slot freshness.** Upstream 08abab6 (#25.2, :1875-1887 with `checkAllLegsFreshLoop` :341-357)
+refuses a shortfall-producing Op 13 unless every other open leg was refreshed in the same slot and its
+market passed. Public issue percolator-lean #34 shows that check can block clearing a cross-margin
+account's dead leg. Our tag 130 (since percolator#421) runs the refresh crank's own all-legs K/F
+settlement before charging the shortfall; all assets live in one market account, so this needs no other
+account and no fresh oracle. Departures, each deliberate:
+1. Settle in place instead of refusing (no #34 liveness gap). Spec-compliant alternative: copy upstream's
+   freshness refusal.
+2. The settle is unconditional (whenever another leg is open). Lean runs its check only when the cleared
+   leg leaves a shortfall (`sf > 0`). Settling a leg is what any crank may do at any time, so the result
+   always equals the honest order (refresh, then exit); the unconditional form only removes a branch.
+3. Lapsed backing buckets the settle reads are expired in the same call, all of them (bounded by the
+   account's source-domain cap). Upstream's engine expires one bucket per call (c09d4575) to bound CU; here
+   one call is needed for the exit to stay one call. Worst-case CU must be measured before deploy.
+4. Tag 43 (owner forfeit, `RecoveryLegExitV16::Forfeit`) with another open leg settles the account first
+   (council percolator421 HIGH: before, the owner could forfeit first and keep a stale other-asset gain
+   while asset 0's insurance / B paid the dead leg's shortfall, 64,909 in `r2d`). If the dead leg's own
+   K/F net is a loss, every leg is settled the ordinary way, this one included (any crank may do that, so
+   the result equals refresh-then-forfeit bucket for bucket, `r2p`). If it is a gain, every OTHER leg is
+   settled and the dead leg's gain is then forfeited as before (`r2f`). Lean has no separate owner
+   forfeit (its only dead-leg exit, Op 13, covers every leg); Toly's Rust `forfeit_recovery_leg_not_atomic`
+   (av/master) settles only the dead leg and has the gap. A single-leg forfeit is unchanged. Only in market
+   mode Live (as tag 130); in market-wide Recovery the next step is Resolve, whose close settles every leg.
+5. Residual (not closed by this rule): each other leg is settled at that asset's last ACCRUED K/F, not at
+   a same-slot price. A move on another asset since its last accrual is not seen by the exit; it is
+   counted at that asset's next accrual. If such a move is a gain for the owner, the exit can charge
+   asset 0 up to that unaccrued gain more than an exit after accrual would (council percolator421
+   finding 2: boring_57's own shape, 64,909 vs 0 / 14,909). The bound is the per-slot price-move cap times
+   the slots since that asset's last accrual times the leg's size. Keepers should accrue every asset
+   before an exit; the engine does not require it, because requiring it is the #34 gap (a dead or slow
+   oracle on one asset would block another asset's exit). Spec-compliant alternative: refuse unless every
+   other asset was accrued in this slot.
+Pinned by `tests/r2_cross_margin_dead_leg_clear.rs` (r2a-r2f) and `tests/r2_dead_leg_exit_multi.rs`
+(r2g two lapsed buckets for both exits; r2p proptest: a stale exit charges asset 0 exactly what the honest
+order expire / refresh / exit charges, for tag 43 and tag 130).
 
 **D15. No `K_SCALE`.** Upstream divides settlement by `POS_SCALE·K_SCALE` to stop post-ADL rounding
 bleed (`d6d9c11`, boring_52). Our K is exact (`price_delta·A`, `ADL_ONE = 1e15`) and each settlement

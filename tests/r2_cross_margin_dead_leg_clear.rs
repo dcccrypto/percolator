@@ -343,36 +343,19 @@ fn r2a_stale_gain_on_other_asset_cannot_dodge_recovery_leg_loss() {
 /// clear WAIT while L holds a pending cross-asset gain (percolator#429 r3 rule D18) or not.
 ///
 /// Tag 130's own liveness property (#34): the clear never needs L's owner, a refresh of L's other
-/// leg, or a same-slot fresh oracle. The only refusal tolerated is `NonProgress` (no state change)
-/// while `other_leg_has_gain` (L's asset-1 gain is still unpaid by its loser S1). One permissionless
-/// crank of that LOSER (S1, a third party; never L) must then let the clear through in one call.
-/// Without #429 the first call always succeeds and the wait branch never runs.
-/// Returns the outcome and whether the wait happened.
+/// leg, or a same-slot fresh oracle. It succeeds in ONE call, whatever the other leg holds (council
+/// percolator421 finding 7: no `NonProgress` wait is tolerated; #429's pending-gain wait was removed).
+/// Returns the outcome and `false` (kept for the callers' one-call assertion).
 fn stranger_clears_l_dead_leg(
     b: &mut Book,
     label: &str,
-    other_leg_has_gain: bool,
+    _other_leg_has_gain: bool,
 ) -> (percolator::RecoveryLegCloseOutcomeV16, bool) {
     match b.close_leg(L, 0) {
         Ok(out) => (out, false),
-        Err(V16Error::NonProgress) => {
-            assert!(
-                other_leg_has_gain,
-                "{label}: tag 130 may only wait on a pending gain of the other leg"
-            );
-            assert!(
-                b.has_leg(L, 0),
-                "{label}: the dead leg is still there while waiting"
-            );
-            // A stranger cranks the gain's LOSER (not L, not L's owner).
-            b.refresh(S1)
-                .unwrap_or_else(|e| panic!("{label}: crank of the loser S1 {e:?}"));
-            let out = b
-                .close_leg(L, 0)
-                .unwrap_or_else(|e| panic!("{label}: tag 130 after the loser's crank {e:?}"));
-            (out, true)
+        Err(e) => {
+            panic!("{label}: tag 130 must clear in one call, blocked by the other leg: {e:?}")
         }
-        Err(e) => panic!("{label}: tag 130 blocked by the other leg: {e:?}"),
     }
 }
 
@@ -381,8 +364,7 @@ fn stranger_clears_l_dead_leg(
 /// same slot and no owner signature, whatever the other leg is doing.
 /// - `keeper = true`: the counterparties S0/S1 are kept current (as a keeper does). The clear must
 ///   succeed in ONE call on every engine (with or without a pending-gain wait rule).
-/// - `keeper = false`: nobody but the stranger acts. The clear succeeds in one call, or (only with
-///   a gain on the other leg) waits until one permissionless crank of the gain's loser.
+/// - `keeper = false`: nobody but the stranger acts. The clear still succeeds in one call.
 #[test]
 fn r2b_dead_bankrupt_leg_always_clearable_with_other_leg_open() {
     // (other-asset steps up, steps down) for the live leg; L's asset-0 leg is bankrupt.
@@ -650,9 +632,9 @@ fn r2d_tag43_forfeit_stale_gain_on_other_asset_cannot_dodge_dead_leg_loss() {
 
             let mut stale = base.clone();
             let s0 = stale.charge_state(0);
-            let out_s = stale
-                .forfeit_leg(L, 0)
-                .unwrap_or_else(|e| panic!("{label}: stale tag 43 must succeed (exits never refused): {e:?}"));
+            let out_s = stale.forfeit_leg(L, 0).unwrap_or_else(|e| {
+                panic!("{label}: stale tag 43 must succeed (exits never refused): {e:?}")
+            });
             assert!(!stale.has_leg(L, 0), "{label}: dead leg left: {out_s:?}");
             let s1 = stale.charge_state(0);
             eprintln!(
