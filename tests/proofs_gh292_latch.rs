@@ -56,9 +56,10 @@ fn proof_gh292_lock_is_held_on_a_flat_deficit_and_released_only_by_repayment() {
     kani::cover!(new_pnl >= 0 && !locked_after, "repayment releases it");
 }
 
-/// Variant: every stuck state (Live, flat, capital 0, pnl < 0, locked, no open close ledger) is
-/// recognised for write-off; after the write-off (pnl = 0) the lock kernel releases the lock; and
-/// the guard never fires with open risk, without the lock, with capital, or off Live.
+/// Variant: every stuck state (Live, flat, capital 0, pnl < 0, no open close ledger, LOCKED OR NOT:
+/// audit3 R1, the unlocked shape is reachable via C2/C4/C5) is recognised for write-off; after the
+/// write-off (pnl = 0) the lock kernel releases the lock; and the guard never fires with open risk,
+/// with capital, with an open close ledger, or off Live.
 #[kani::proof]
 #[kani::unwind(8)]
 fn proof_gh292_writeoff_covers_every_stuck_state_and_releases_the_lock() {
@@ -66,6 +67,8 @@ fn proof_gh292_writeoff_covers_every_stuck_state_and_releases_the_lock() {
     kani::assume(pnl < 0);
     let flat = V16_EMPTY_ACTIVE_BITMAP;
     assert!(kani_flat_locked_deficit_is_writable_off(true, pnl, 0, true, true, false));
+    // audit3 R1: the unlocked stuck state is recognised too
+    assert!(kani_flat_locked_deficit_is_writable_off(true, pnl, 0, false, true, false));
     assert!(!kani_unattributed_loss_lock_after_pnl(true, flat, 0));
     // guard safety: each conjunct is necessary
     let live: bool = kani::any();
@@ -75,11 +78,16 @@ fn proof_gh292_writeoff_covers_every_stuck_state_and_releases_the_lock() {
     let pending: bool = kani::any();
     let any_pnl: i128 = kani::any();
     if kani_flat_locked_deficit_is_writable_off(live, any_pnl, capital, locked, is_flat, pending) {
-        assert!(live && any_pnl < 0 && capital == 0 && locked && is_flat && !pending);
+        assert!(live && any_pnl < 0 && capital == 0 && is_flat && !pending);
+    }
+    // ... and it is exact: every such state fires, whatever the lock
+    if live && any_pnl < 0 && capital == 0 && is_flat && !pending {
+        assert!(kani_flat_locked_deficit_is_writable_off(live, any_pnl, capital, locked, is_flat, pending));
     }
     let mut one_leg = V16_EMPTY_ACTIVE_BITMAP;
     active_bitmap_set(&mut one_leg, 0).unwrap();
     kani::cover!(any_pnl < 0 && capital == 0 && locked && is_flat && live && !pending, "fires");
+    kani::cover!(any_pnl < 0 && capital == 0 && !locked && is_flat && live && !pending, "fires unlocked");
 }
 
 /// b-prime-2: the flat-deficit route charges ONLY the recorded domain (never one the caller picks),

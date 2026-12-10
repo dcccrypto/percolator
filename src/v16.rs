@@ -454,7 +454,16 @@ fn flat_locked_deficit_is_writable_off(
     flat: bool,
     pending_close_residual: bool,
 ) -> bool {
-    live && pnl < 0 && capital == 0 && locked && flat && !pending_close_residual
+    // audit3 R1 (A1-18 reopened): the lock is no longer a condition. A flat, zero-capital,
+    // negative-PnL account with no open close ledger is stranded whether or not it carries the
+    // unattributed-loss lock: the unlocked shape is reached by a B-settlement that detaches a
+    // prior-epoch leg (audit2 C5), by a tag-104 side reset that detaches an unliquidated bankrupt
+    // bystander (C4) and by a matched close (C2). It can't be liquidated (no leg) and the crank
+    // selects NoAction, so without this the negative-PnL count never returns to zero and the
+    // group bankruptcy h-lock stays latched in Live. spec.md section 6 step 7 has no lock
+    // condition either. `locked` is kept in the signature for the Kani harnesses that pin it.
+    let _ = locked;
+    live && pnl < 0 && capital == 0 && flat && !pending_close_residual
 }
 
 #[cfg(kani)]
@@ -25731,7 +25740,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 )?,
                 AccountRefreshCertOutcomeV16::Certified(_)
             );
-            if !certified {
+            // audit3 C2: a counterparty that is underwater at the mark after its own refresh is
+            // not used. The matched close reduces its leg at the mark with no bankruptcy handling
+            // (no insurance, no B booking, no close ledger), so a bankrupt counterparty would shed
+            // loss weight while keeping its deficit and could be left flat, unlocked, with pnl < 0.
+            // Falling back to the unilateral close keeps `never worse than liquidate_account`.
+            if !certified
+                || account_equity_from_parts(
+                    cp.header.capital.get(),
+                    cp.header.pnl.get(),
+                    cp.header.fee_credits.get(),
+                )? < 0
+            {
                 counterparty = None;
             }
         }
