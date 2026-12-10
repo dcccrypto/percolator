@@ -495,13 +495,54 @@ fn att_writeoff_hlock_pinned_by_honest_open_winner() {
     println!("acct4 pnl={} open={:?}", w.accounts[4].pnl.get(), w.legs(4));
     println!("pre-close hlock={} pnl_pos_tot={}", w.header.bankruptcy_hlock_active, w.header.pnl_pos_tot.get());
     let hl_pre = w.header.bankruptcy_hlock_active;
-    let _ = close(&mut w, 0); let r = close(&mut w, 1);
-    println!("final close {:?} ins={}", r.map(|o| o.insurance_used), w.header.insurance.get());
-    for _ in 0..6 { w.now += 1; for i in 1..6usize { let _ = w.refresh(i); } }
-    let cl = w.market(|m| m.try_clear_bankruptcy_hlock_not_atomic()).unwrap();
+    // Engine #431 (A1-04 S1(a) per leg): acct0's deficit is on record from more than one domain, so
+    // its a0 leg (a0 at unit A) is not "own-short" and its UNILATERAL close is refused; it goes to
+    // the bound counterparty (Lean mode 1), here acct1 (short a0). Before #431 it was an a0 ADL.
+    assert_eq!(
+        close(&mut w, 0).err(),
+        Some(V16Error::NonProgress),
+        "unilateral a0 close at unit A"
+    );
+    let r = close(&mut w, 1);
+    println!(
+        "final close {:?} ins={}",
+        r.map(|o| o.insurance_used),
+        w.header.insurance.get()
+    );
+    {
+        let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+        let (lo, hi) = w.accounts.split_at_mut(1);
+        let r0 = m.liquidate_account_against_counterparty_not_atomic(
+            &mut PortfolioV16ViewMut::new(&mut lo[0]),
+            &mut PortfolioV16ViewMut::new(&mut hi[0]),
+            LiquidationRequestV16 { asset_index: 0 },
+        );
+        println!("a0 close matched against acct1 {r0:?}");
+        assert!(r0.is_ok_and(|o| o.closed_q > 0), "matched a0 close");
+    }
+    let a0 = w.markets[0].engine.asset.try_to_runtime().unwrap();
+    assert_eq!(
+        (a0.a_long, a0.a_short),
+        (percolator::ADL_ONE, percolator::ADL_ONE),
+        "a0 never left unit A"
+    );
+    for _ in 0..6 {
+        w.now += 1;
+        for i in 1..6usize {
+            let _ = w.refresh(i);
+        }
+    }
+    let cl = w
+        .market(|m| m.try_clear_bankruptcy_hlock_not_atomic())
+        .unwrap();
     dump("honest open winner", &w);
     let conv = w.with(4, |m, a| m.convert_released_pnl_to_capital_not_atomic(a));
-    println!("RESULT hlock={} cleared={} acct4 convert={:?}", w.header.bankruptcy_hlock_active, cl, conv.map_err(|e| format!("{e:?}")));
+    println!(
+        "RESULT hlock={} cleared={} acct4 convert={:?}",
+        w.header.bankruptcy_hlock_active,
+        cl,
+        conv.map_err(|e| format!("{e:?}"))
+    );
     // KNOWN, PRE-EXISTING, NOT FIXED HERE (claim-term over-lock, issue (ii)): an honest winner with an
     // OPEN leg cannot convert (LockActive) and its reducing trade is refused (AdlReduceOnly in this
     // fixture), so it keeps the global claim term armed. The byte was already 1 BEFORE the
