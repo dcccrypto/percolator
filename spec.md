@@ -1984,8 +1984,13 @@ account and no fresh oracle. Departures, each deliberate:
    settled and the dead leg's gain is then forfeited (`r2f`), except the part the account needs (item 6).
    Lean has no separate owner
    forfeit (its only dead-leg exit, Op 13, covers every leg); Toly's Rust `forfeit_recovery_leg_not_atomic`
-   (av/master) settles only the dead leg and has the gap. A single-leg forfeit is unchanged. Only in market
-   mode Live (as tag 130); in market-wide Recovery the next step is Resolve, whose close settles every leg.
+   (av/master) settles only the dead leg and has the gap. A single-leg forfeit is unchanged. Tag 43 does
+   this in every market mode, market-wide Recovery included (RC20-1, council rc-eng421-f). It used to be
+   Live-only on the grounds that Resolve settles every leg next; that was wrong, because the forfeit spends
+   insurance before Resolve: with the owner's other-asset gain unsettled, asset 0's insurance paid 1,663 in
+   market Recovery vs 0 in Live. A plain refresh crank already settles in market Recovery, so the result
+   equals the honest order there too (`rc20_market_recovery_tag43_settles_other_legs_like_live`, red on
+   e2f1035b). Tag 130 stays Live-only.
 5. Residual (not closed by this rule): each other leg is settled at that asset's last ACCRUED K/F, not at
    a same-slot price. A move on another asset since its last accrual is not seen by the exit; it is
    counted at that asset's next accrual. If such a move is a gain for the owner, the exit can charge
@@ -2000,8 +2005,10 @@ account and no fresh oracle. Departures, each deliberate:
    Hybrid feed past soft-stale accrue from the stored target; a Hybrid feed before soft-stale accrues
    from its oracle accounts when the caller appends them (trailing accounts, found by the first feed
    key) and is skipped otherwise; a plain external feed is skipped (a crank without its oracle would
-   only re-stamp the stored price). Still open: a skipped asset, and a gap longer than 4 x
-   `max_accrual_dt_slots`. Worst-case CU at 16 held assets is printed by #828 CI. Spec-compliant
+   only re-stamp the stored price). On tag 43 the skip is caller-selectable: the owner
+   chooses whether to append a pre-soft-stale Hybrid feed's oracle accounts (tag 130 likewise for its
+   caller). Still open: a skipped asset, and a gap longer than 4 x `max_accrual_dt_slots`. Worst-case CU
+   at 4 held assets (the wrapper's cap, `WRAPPER_MAX_PORTFOLIO_ASSETS`) is printed by #828 CI. Spec-compliant
    alternative: refuse unless every other asset was accrued in this slot.
 6. Fork departure for safety (RC7, council rc-eng421-r2 finding 1): when the dead leg's K/F net is a gain,
    tag 43 forfeits only the part the account does not need. The part covering its own deficit (negative
