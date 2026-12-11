@@ -13,6 +13,9 @@ bytemuck = { version = "1.23", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1.4"
+# A1-04: this crate's own tests link the lib with the S1(a)-exempt fixture entry points
+# (`s1a-exempt-test-support`). Dev-dependencies never reach the wrapper's build.
+percolator = { path = ".", features = ["s1a-exempt-test-support"] }
 
 [features]
 default = []
@@ -27,6 +30,10 @@ fork-facade = []
 x1-diff = []
 # Negative control for the monitor: drops the clamp from the new path (the harness MUST then fail).
 x1-mutant-noclamp = ["x1-diff"]
+# A1-04 (Lean 74d0e1b S1(a)): TEST SUPPORT ONLY. Exposes `*_s1a_exempt_not_atomic`, the unilateral
+# close without the bankruptcy-only admission check, for suites that need an ADL state as a fixture.
+# A compile_error refuses it on target_os = "solana" (src/lib.rs).
+s1a-exempt-test-support = []
 
 [profile.release]
 lto = "fat"

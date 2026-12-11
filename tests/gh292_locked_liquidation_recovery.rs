@@ -240,7 +240,7 @@ fn latched(chunk: Option<u128>, insure_a0_short: u128) -> Latched {
 }
 
 fn close(l: &mut Latched, ai: usize) -> Result<LiquidationOutcomeV16, V16Error> {
-    l.w.with(0, |m, a| m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: ai }))
+    l.w.with(0, |m, a| m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: ai }))
 }
 
 /// Liquidates the legs in `l.order` and returns the summed outcome; stops at the first error. A
@@ -465,7 +465,7 @@ fn gh292_locked_close_with_open_risk_remaining_charges_nothing() {
     let b = (b_total(&w, 0).1, b_total(&w, 1).1);
     let pnl = w.accounts[0].pnl.get();
     let out = w
-        .with(0, |m, a| m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 }))
+        .with(0, |m, a| m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 }))
         .unwrap();
     assert_eq!((out.insurance_used, out.residual_booked, out.fee_charged), (0, 0, 0));
     assert_eq!(w.header.insurance.get(), ins);
@@ -511,7 +511,7 @@ fn gh292_single_asset_bankruptcy_still_resolves_in_place() {
     assert!(liquidatable, "precondition: the control account must breach maintenance");
     assert_eq!(w.accounts[0].liquidation_lock, 0, "a single-leg account never takes the locked branch");
     let out = w.with(0, |m, a| {
-        m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+        m.liquidate_account_s1a_exempt_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
     });
     assert!(out.is_ok(), "got {:?}", out.as_ref().map(|o| o.closed_q).map_err(|e| format!("{e:?}")));
 }

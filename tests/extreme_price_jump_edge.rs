@@ -135,7 +135,7 @@ impl World {
     }
     fn try_liq_long(&mut self) -> Result<(), V16Error> {
         let mut g = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
-        g.liquidate_account_not_atomic(
+        g.liquidate_account_s1a_exempt_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut self.long),
             LiquidationRequestV16 { asset_index: 0 },
         )
@@ -143,7 +143,7 @@ impl World {
     }
     fn try_liq_short(&mut self) -> Result<(), V16Error> {
         let mut g = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
-        g.liquidate_account_not_atomic(
+        g.liquidate_account_s1a_exempt_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut self.short),
             LiquidationRequestV16 { asset_index: 0 },
         )

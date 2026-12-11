@@ -605,7 +605,7 @@ fn scenario(cfg: V16Config, seed: &mut u64, t: &mut Tally) {
     let mm_after = core::cmp::max(mm_prop.saturating_sub(2), cfg.min_nonzero_mm_req);
     if eq >= 0 && (eq as u128) < mm_after {
         t.liq_needed += 1;
-        let r = g.liquidate_account_not_atomic(
+        let r = g.liquidate_account_s1a_exempt_not_atomic(
             &mut PortfolioV16ViewMut::new(&mut trader),
             LiquidationRequestV16 { asset_index: 0 },
         );

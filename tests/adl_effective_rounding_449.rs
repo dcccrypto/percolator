@@ -124,7 +124,7 @@ fn rebalance(
     let mut market = MarketGroupV16ViewMut::new(header, markets);
     let mut a = PortfolioV16ViewMut::new(acct);
     market
-        .rebalance_reduce_position_not_atomic(
+        .rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut a,
             RebalanceRequestV16 {
                 asset_index: 0,

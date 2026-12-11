@@ -137,7 +137,7 @@ impl W {
     }
     fn liquidate(&mut self, a: &mut PortfolioAccountV16Account, i: usize) -> Result<LiquidationOutcomeV16, V16Error> {
         self.view()
-            .liquidate_account_not_atomic(&mut PortfolioV16ViewMut::new(a), LiquidationRequestV16 { asset_index: i })
+            .liquidate_account_s1a_exempt_not_atomic(&mut PortfolioV16ViewMut::new(a), LiquidationRequestV16 { asset_index: i })
     }
     fn total_value(&self, accts: &[&PortfolioAccountV16Account]) -> i128 {
         accts.iter().map(|a| value(a)).sum::<i128>() + self.header.insurance.get() as i128

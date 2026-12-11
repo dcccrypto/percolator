@@ -81,7 +81,7 @@ fn crank_to_fixpoint(
 ) {
     for _ in 0..32 {
         let result = market
-            .permissionless_auto_crank_not_atomic(
+            .permissionless_auto_crank_s1a_exempt_not_atomic(
                 account,
                 AutoCrankWorkV16 {
                     now_slot: slot,

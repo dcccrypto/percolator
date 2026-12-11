@@ -263,3 +263,15 @@ jobs:
             exit 1
           fi
           grep -q "Complete - 7 successfully verified harnesses, 0 failures, 7 total" /tmp/a3_kernels.log
+      # A1-04 / RC1 (council port74d r1 MED 5): the S1(a) admission kernel, its per-leg bankrupt
+      # input and the crank's S1(a)-preferring leg selector. Pure kernels.
+      - name: Verify A1-04 S1(a) kernels
+        run: |
+          set -euo pipefail
+          cargo kani --tests --features fuzz --jobs 1 --output-format terse \
+            --harness proof_a104_s1a_ | tee /tmp/a104_kernels.log
+          if grep -oE "[0-9]+ of [0-9]+ cover properties satisfied" /tmp/a104_kernels.log | awk '$1 != $3 {bad=1} END {exit !bad}'; then
+            echo "::error::an A1-04 kernel harness has an unsatisfied cover (M of N with M < N)"
+            exit 1
+          fi
+          grep -q "Complete - 3 successfully verified harnesses, 0 failures, 3 total" /tmp/a104_kernels.log

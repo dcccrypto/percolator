@@ -102,6 +102,20 @@ fn pair<'a, 'b>(
     }
 }
 
+fn liq1(
+    m: &mut MarketGroupV16ViewMut<'_, u64>,
+    a: &mut PortfolioV16ViewMut<'_>,
+    asset: usize,
+    exempt: bool,
+) -> Result<percolator::LiquidationOutcomeV16, V16Error> {
+    let req = LiquidationRequestV16 { asset_index: asset };
+    if exempt {
+        m.liquidate_account_s1a_exempt_not_atomic(a, req)
+    } else {
+        m.liquidate_account_not_atomic(a, req)
+    }
+}
+
 #[derive(Clone)]
 pub struct W {
     pub p: Params,
@@ -118,6 +132,9 @@ pub struct W {
     pub withdrawn: Vec<u128>,
     pub errs: BTreeMap<String, u64>,
     pub oks: BTreeMap<&'static str, u64>,
+    /// A1-04 (engine #431): replay through the feature-gated S1(a)-exempt liquidation / crank
+    /// entries, so a witness recorded on a tree without S1(a) reaches the same state here.
+    pub s1a_exempt: bool,
 }
 
 impl W {
@@ -158,6 +175,7 @@ impl W {
             withdrawn: vec![0; deposits.len()],
             errs: BTreeMap::new(),
             oks: BTreeMap::new(),
+            s1a_exempt: false,
         };
         for (i, d) in deposits.iter().enumerate() {
             w.op("register", |m, a| {
@@ -292,9 +310,8 @@ impl W {
     }
 
     pub fn liquidate(&mut self, i: usize, asset: usize) -> Result<(), V16Error> {
-        let r = self.op("liquidate", |m, a| {
-            m.liquidate_account_not_atomic(&mut a[i], LiquidationRequestV16 { asset_index: asset })
-        })?;
+        let exempt = self.s1a_exempt;
+        let r = self.op("liquidate", |m, a| liq1(m, &mut a[i], asset, exempt))?;
         if r.closed_q > 0 {
             *self.oks.entry("liq_closed").or_default() += 1;
         }
@@ -302,12 +319,7 @@ impl W {
         // must be refused (otherwise a keeper can farm fees off one account in one slot).
         if r.closed_q > 0 && self.accts[i].legs.iter().any(|l| l.active != 0) {
             let mut w2 = self.clone();
-            if let Ok(r2) = w2.op("liquidate", |m, a| {
-                m.liquidate_account_not_atomic(
-                    &mut a[i],
-                    LiquidationRequestV16 { asset_index: asset },
-                )
-            }) {
+            if let Ok(r2) = w2.op("liquidate", |m, a| liq1(m, &mut a[i], asset, exempt)) {
                 if r2.closed_q > 0 {
                     let k = if r2.fee_charged > 0 {
                         "LIQ-REPEAT-FEE"
@@ -363,15 +375,18 @@ impl W {
             })
             .collect();
         let vault_before = self.header.vault.get();
+        let exempt = self.s1a_exempt;
         let r = self.op("crank", |m, a| {
-            m.permissionless_auto_crank_not_atomic(
-                &mut a[i],
-                AutoCrankWorkV16 {
-                    now_slot,
-                    observations: &obs,
-                    resolved_close_fee_rate_per_slot: 0,
-                },
-            )
+            let work = AutoCrankWorkV16 {
+                now_slot,
+                observations: &obs,
+                resolved_close_fee_rate_per_slot: 0,
+            };
+            if exempt {
+                m.permissionless_auto_crank_s1a_exempt_not_atomic(&mut a[i], work)
+            } else {
+                m.permissionless_auto_crank_not_atomic(&mut a[i], work)
+            }
             .map(|r| r.selected)
         });
         // A crank that closes a resolved account pays it out of the vault.
@@ -1138,11 +1153,22 @@ fn apply_off(px: u64, off_bps: i64) -> u64 {
 
 /// Plays the case; Err = first invariant violation (with op index and description).
 pub fn play(c: &Case, wind: bool) -> Result<W, String> {
+    play_with(c, wind, false)
+}
+
+/// `play` through the S1(a)-exempt liquidation / crank entries (see `W::s1a_exempt`).
+#[allow(dead_code)]
+pub fn play_s1a_exempt(c: &Case, wind: bool) -> Result<W, String> {
+    play_with(c, wind, true)
+}
+
+fn play_with(c: &Case, wind: bool, s1a_exempt: bool) -> Result<W, String> {
     let mut w = match W::new(c.p, &c.deposits) {
         Ok(w) => w,
         Err(V16Error::InvalidConfig) => return Err("SKIP invalid config".into()),
         Err(e) => return Err(format!("setup: {e:?}")),
     };
+    w.s1a_exempt = s1a_exempt;
     let v = w.violations();
     if !v.is_empty() {
         return Err(format!("setup: {}", v.join("; ")));
@@ -1234,13 +1260,15 @@ pub fn play(c: &Case, wind: bool) -> Result<W, String> {
             Op::LiquidateMatched(i, j, a) => {
                 let _ = w.refresh(i);
                 let _ = w.refresh(j);
+                let exempt = w.s1a_exempt;
                 let r = w.op("liquidate_matched", |m, accts| {
                     let (x, y) = pair(accts, i, j);
-                    m.liquidate_account_against_counterparty_not_atomic(
-                        x,
-                        y,
-                        LiquidationRequestV16 { asset_index: a },
-                    )
+                    let req = LiquidationRequestV16 { asset_index: a };
+                    if exempt {
+                        m.liquidate_account_against_counterparty_s1a_exempt_not_atomic(x, y, req)
+                    } else {
+                        m.liquidate_account_against_counterparty_not_atomic(x, y, req)
+                    }
                 });
                 if r.is_ok() {
                     let cp = &w.accts[j];
@@ -1312,19 +1340,23 @@ pub fn play(c: &Case, wind: bool) -> Result<W, String> {
                 for _ in 0..4 {
                     let vault_before = w.header.vault.get();
                     let cp_had_leg = w.accts[j].legs.iter().any(|l| l.active != 0);
+                    let exempt = w.s1a_exempt;
                     let r = w.op("crank_cp", |m, ac| {
                         let (x, y) = pair(ac, i, j);
-                        m.permissionless_auto_crank_s10_with_counterparty_not_atomic(
-                            x,
-                            y,
-                            a,
-                            AutoCrankWorkV16 {
-                                now_slot,
-                                observations: &obs,
-                                resolved_close_fee_rate_per_slot: 0,
-                            },
-                            grant,
-                        )
+                        let work = AutoCrankWorkV16 {
+                            now_slot,
+                            observations: &obs,
+                            resolved_close_fee_rate_per_slot: 0,
+                        };
+                        if exempt {
+                            m.permissionless_auto_crank_s10_with_counterparty_s1a_exempt_not_atomic(
+                                x, y, a, work, grant,
+                            )
+                        } else {
+                            m.permissionless_auto_crank_s10_with_counterparty_not_atomic(
+                                x, y, a, work, grant,
+                            )
+                        }
                         .map(|r| r.selected)
                     });
                     let vault_after = w.header.vault.get();

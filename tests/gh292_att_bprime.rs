@@ -495,13 +495,54 @@ fn att_writeoff_hlock_pinned_by_honest_open_winner() {
     println!("acct4 pnl={} open={:?}", w.accounts[4].pnl.get(), w.legs(4));
     println!("pre-close hlock={} pnl_pos_tot={}", w.header.bankruptcy_hlock_active, w.header.pnl_pos_tot.get());
     let hl_pre = w.header.bankruptcy_hlock_active;
-    let _ = close(&mut w, 0); let r = close(&mut w, 1);
-    println!("final close {:?} ins={}", r.map(|o| o.insurance_used), w.header.insurance.get());
-    for _ in 0..6 { w.now += 1; for i in 1..6usize { let _ = w.refresh(i); } }
-    let cl = w.market(|m| m.try_clear_bankruptcy_hlock_not_atomic()).unwrap();
+    // Engine #431 (A1-04 S1(a) per leg): acct0's deficit is on record from more than one domain, so
+    // its a0 leg (a0 at unit A) is not "own-short" and its UNILATERAL close is refused; it goes to
+    // the bound counterparty (Lean mode 1), here acct1 (short a0). Before #431 it was an a0 ADL.
+    assert_eq!(
+        close(&mut w, 0).err(),
+        Some(V16Error::NonProgress),
+        "unilateral a0 close at unit A"
+    );
+    let r = close(&mut w, 1);
+    println!(
+        "final close {:?} ins={}",
+        r.map(|o| o.insurance_used),
+        w.header.insurance.get()
+    );
+    {
+        let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+        let (lo, hi) = w.accounts.split_at_mut(1);
+        let r0 = m.liquidate_account_against_counterparty_not_atomic(
+            &mut PortfolioV16ViewMut::new(&mut lo[0]),
+            &mut PortfolioV16ViewMut::new(&mut hi[0]),
+            LiquidationRequestV16 { asset_index: 0 },
+        );
+        println!("a0 close matched against acct1 {r0:?}");
+        assert!(r0.is_ok_and(|o| o.closed_q > 0), "matched a0 close");
+    }
+    let a0 = w.markets[0].engine.asset.try_to_runtime().unwrap();
+    assert_eq!(
+        (a0.a_long, a0.a_short),
+        (percolator::ADL_ONE, percolator::ADL_ONE),
+        "a0 never left unit A"
+    );
+    for _ in 0..6 {
+        w.now += 1;
+        for i in 1..6usize {
+            let _ = w.refresh(i);
+        }
+    }
+    let cl = w
+        .market(|m| m.try_clear_bankruptcy_hlock_not_atomic())
+        .unwrap();
     dump("honest open winner", &w);
     let conv = w.with(4, |m, a| m.convert_released_pnl_to_capital_not_atomic(a));
-    println!("RESULT hlock={} cleared={} acct4 convert={:?}", w.header.bankruptcy_hlock_active, cl, conv.map_err(|e| format!("{e:?}")));
+    println!(
+        "RESULT hlock={} cleared={} acct4 convert={:?}",
+        w.header.bankruptcy_hlock_active,
+        cl,
+        conv.map_err(|e| format!("{e:?}"))
+    );
     // KNOWN, PRE-EXISTING, NOT FIXED HERE (claim-term over-lock, issue (ii)): an honest winner with an
     // OPEN leg cannot convert (LockActive) and its reducing trade is refused (AdlReduceOnly in this
     // fixture), so it keeps the global claim term armed. The byte was already 1 BEFORE the
@@ -570,4 +611,143 @@ fn att_d6_shape_steers_payer() {
         for ai in [0usize, 1] { if let Ok(o) = close(&mut w, ai) { used += o.insurance_used; } }
         println!("D6 two_legs={two_legs} dip={dip} insurance {ins0}->{} used={used} pnl={} mode={}", w.header.insurance.get(), w.accounts[0].pnl.get(), w.header.mode);
     }
+}
+
+/// RC9 5 (council rc-port74d-r2 finding 5), PRODUCTION entries only (no `*_s1a_exempt`): a locked
+/// account whose deficit is on record as Unattributable (a0 dip + a1 crash). Neither leg's own
+/// domain is short, so at unit A every unilateral liquidation close is refused and moves nothing:
+/// the deficit stays and so does the group's bankruptcy h-lock (the stated S1(a) cost). The bound
+/// counterparty (Lean mode 1) takes both legs at unit A, and the flat GH#292 write-off then runs in
+/// the live market (no Recovery, no `A` move).
+#[test]
+fn rc9_unattributable_locked_deficit_production_path() {
+    // `crash_a1_only(true)` plus a third holder on each asset (acct3 long a0 vs acct1, acct4 long
+    // a1 vs acct2), so no close of account 0 drains a side (S1a-3 would admit that).
+    let q = POS_SCALE;
+    let mut w = W2::new(
+        band_cfg(2),
+        &[260_000, 50_000_000, 50_000_000, 50_000_000, 50_000_000],
+        2,
+    );
+    w.trade(0, 3, 1, q).unwrap();
+    w.trade(1, 4, 2, q).unwrap();
+    w.now += 1;
+    w.step_price(0, P0);
+    w.step_price(1, P0);
+    for i in 1..5 {
+        let _ = w.refresh(i);
+    }
+    w.trade(0, 0, 1, q).unwrap();
+    w.trade(1, 0, 2, q).unwrap();
+    w.refresh(0).unwrap();
+    for _ in 0..3 {
+        w.now += 1;
+        w.step_price(1, P0 + P0 / 20);
+        w.step_price(0, P0 - P0 / 100);
+        w.refresh(0).unwrap();
+        for i in 1..5 {
+            let _ = w.refresh(i);
+        }
+    }
+    let mut hit = false;
+    for _ in 0..80 {
+        w.now += 1;
+        w.step_price(0, P0);
+        w.step_price(1, 1);
+        let _ = w.refresh(0);
+        if w.accounts[0].pnl.get() < 0 && w.accounts[0].liquidation_lock != 0 {
+            hit = true;
+            break;
+        }
+    }
+    assert!(hit, "fixture: account 0 locked with a deficit");
+    for i in 1..5 {
+        let _ = w.refresh(i);
+    }
+    assert_eq!(
+        w.accounts[0].loss_provenance.get(),
+        percolator::LOSS_PROVENANCE_UNATTRIBUTABLE,
+        "vacuity: the deficit is on record from more than one domain"
+    );
+    assert!(w.accounts[0].pnl.get() < 0 && w.accounts[0].liquidation_lock != 0);
+    for ai in [0usize, 1] {
+        let a = w.asset(ai);
+        assert_eq!(
+            (a.a_long, a.a_short),
+            (percolator::ADL_ONE, percolator::ADL_ONE)
+        );
+    }
+    // the liquidation refreshes the account first (as a keeper may): bring it current, so a
+    // refusal must leave it byte-identical
+    w.now += 1;
+    let _ = w.refresh(0);
+    let s0 = snapshot(&w);
+    let acct0 = w.accounts[0];
+    let neg0 = w.header.negative_pnl_account_count.get();
+    let hlock0 = w.header.bankruptcy_hlock_active;
+    for ai in [0usize, 1] {
+        assert_eq!(
+            close(&mut w, ai).err(),
+            Some(V16Error::NonProgress),
+            "unilateral close of a{ai}"
+        );
+    }
+    assert_eq!(snapshot(&w), s0, "the refusals moved nothing");
+    assert!(
+        bytemuck::bytes_of(&w.accounts[0]) == bytemuck::bytes_of(&acct0),
+        "the refusals left the account as it was"
+    );
+    assert_eq!(
+        w.header.negative_pnl_account_count.get(),
+        neg0,
+        "the deficit stays (cost)"
+    );
+    assert_eq!(
+        w.header.bankruptcy_hlock_active, hlock0,
+        "the h-lock stays (cost)"
+    );
+    // The bound counterparty takes each leg (acct1 short a0, acct2 short a1).
+    for (ai, cp) in [(0usize, 1usize), (1, 2)] {
+        let r = {
+            let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+            let (lo, hi) = w.accounts.split_at_mut(cp);
+            m.liquidate_account_against_counterparty_not_atomic(
+                &mut PortfolioV16ViewMut::new(&mut lo[0]),
+                &mut PortfolioV16ViewMut::new(&mut hi[0]),
+                LiquidationRequestV16 { asset_index: ai },
+            )
+        };
+        println!("matched a{ai} vs acct{cp}: {r:?}");
+        let o = r.expect("matched close");
+        assert!(o.closed_q > 0);
+        assert_eq!(
+            (o.insurance_used, o.residual_booked),
+            (0, 0),
+            "a matched close books nothing"
+        );
+    }
+    for ai in [0usize, 1] {
+        let a = w.asset(ai);
+        assert_eq!(
+            (a.a_long, a.a_short),
+            (percolator::ADL_ONE, percolator::ADL_ONE),
+            "a{ai} never left unit A"
+        );
+    }
+    for _ in 0..3 {
+        w.now += 1;
+        let _ = w.refresh(0);
+    }
+    dump("rc9 unattributable production path", &w);
+    assert!(
+        w.legs(0).iter().all(|(_, active)| !active),
+        "account 0 is flat"
+    );
+    assert_eq!(
+        w.accounts[0].pnl.get(),
+        0,
+        "the flat deficit is written off account-locally"
+    );
+    assert_eq!(w.header.negative_pnl_account_count.get(), 0);
+    assert_eq!(w.header.mode, 0, "no Recovery");
 }
