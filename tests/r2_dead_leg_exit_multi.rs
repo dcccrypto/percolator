@@ -220,20 +220,24 @@ impl Book {
         }
         n
     }
-    /// (insurance budget of asset 0's long-loss domain, global insurance, B short, B long).
-    fn charge_state(&self) -> (u128, u128, u128, u128) {
+    /// Everything any party can be charged, on EVERY asset (RC7 note 3): global insurance, then
+    /// per asset both insurance domain budgets and both B indices.
+    fn charge_state(&self) -> Vec<u128> {
         let mut h = self.header;
         let mut mk = self.markets.clone();
-        let budget = MarketGroupV16ViewMut::new(&mut h, &mut mk)
-            .domain_insurance_budget_remaining(long_draw_domain(0))
-            .unwrap();
-        let s = self.asset(0);
-        (
-            budget,
-            self.header.insurance.get(),
-            s.b_short_num,
-            s.b_long_num,
-        )
+        let m = MarketGroupV16ViewMut::new(&mut h, &mut mk);
+        let mut v = vec![self.header.insurance.get()];
+        for a in 0..N {
+            let s = self.asset(a);
+            v.push(m.domain_insurance_budget_remaining(2 * a).unwrap());
+            v.push(
+                m.domain_insurance_budget_remaining(long_draw_domain(a))
+                    .unwrap(),
+            );
+            v.push(s.b_short_num);
+            v.push(s.b_long_num);
+        }
+        v
     }
     fn conservation(&mut self, label: &str) {
         assert_eq!(self.header.vault.get(), self.deposited, "{label}: vault");
@@ -251,14 +255,13 @@ impl Book {
     }
 }
 
-/// Asset-0 charge of one exit: (budget drawn, B short up, B long up, global insurance drawn).
-fn charge(before: (u128, u128, u128, u128), after: (u128, u128, u128, u128)) -> [u128; 4] {
-    [
-        before.0 - after.0,
-        after.2 - before.2,
-        after.3 - before.3,
-        before.1 - after.1,
-    ]
+/// Charge of one exit on every asset: signed change of each `charge_state` entry.
+fn charge(before: Vec<u128>, after: Vec<u128>) -> Vec<i128> {
+    before
+        .iter()
+        .zip(&after)
+        .map(|(b, a)| *a as i128 - *b as i128)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,8 +330,19 @@ fn stale_equals_honest(s: Shape, exit: Exit) -> usize {
     assert_eq!(
         charge(s0, s1),
         charge(h0, h1),
-        "{label}: asset-0 charge (budget, B short, B long, insurance) differs by order\n  stale  {os}\n  honest {oh}"
+        "{label}: charge (insurance; per asset budgets, B short, B long) differs by order\n  stale  {os}\n  honest {oh}"
     );
+    // No other account pays for the order either.
+    for i in 1..=N {
+        assert_eq!(
+            (stale.accounts[i].capital.get(), stale.accounts[i].pnl.get()),
+            (
+                honest.accounts[i].capital.get(),
+                honest.accounts[i].pnl.get()
+            ),
+            "{label}: account {i} differs by order"
+        );
+    }
     // Every asset's backing buckets end the same (the same lapsed set was committed and the legs
     // were settled the same way). Tag 43 with a dead-leg LOSS settles every leg the ordinary way
     // first, so it equals the honest order bucket for bucket too. Tag 43 with a dead-leg GAIN
@@ -340,6 +354,23 @@ fn stale_equals_honest(s: Shape, exit: Exit) -> usize {
     } else {
         0
     };
+    if first != 0 {
+        // RC7: a forfeited gain never leaves L with a larger deficit than the honest order (the
+        // part L needs is credited), and the forfeit never leaves L better off.
+        let (sc, sp) = (stale.accounts[L].capital.get(), stale.accounts[L].pnl.get());
+        let (hc, hp) = (
+            honest.accounts[L].capital.get(),
+            honest.accounts[L].pnl.get(),
+        );
+        assert!(
+            sp.min(0) >= hp.min(0),
+            "{label}: L deficit {sp} vs honest {hp}"
+        );
+        assert!(
+            sc as i128 + sp <= hc as i128 + hp,
+            "{label}: L better off by forfeiting"
+        );
+    }
     if first == 0 {
         // ...and L ends with the same capital and PnL (no order keeps a gain the other pays).
         assert_eq!(
@@ -409,8 +440,8 @@ fn shape() -> impl Strategy<Value = Shape> {
         prop_oneof![Just(300_000u128), Just(450_000), Just(2_000_000)],
         prop_oneof![Just(0u128), Just(1_000_000)],
         -10i8..=4,
-        -4i8..=4,
-        -4i8..=4,
+        -7i8..=4,
+        -7i8..=4,
         prop_oneof![Just(0u16), 1u16..40, Just(200)],
         any::<bool>(),
     )

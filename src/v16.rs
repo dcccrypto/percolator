@@ -31574,7 +31574,39 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 0,
             )?;
         } else {
-            positive_pnl_forfeited = net as u128;
+            // RC7 (council rc-eng421-r2 finding 1): forfeit only the gain the account does not
+            // need. The part that covers the account's own deficit (what principal cannot pay
+            // of its negative PnL plus this leg's pending B loss) is credited the ordinary way,
+            // so a bankrupt owner's forfeit never moves that deficit onto other users. A solvent
+            // account forfeits the whole gain, as before. Toly's forfeit has the same gap
+            // (spec D14 item 6).
+            let gain = net as u128;
+            let keep = self
+                .forfeit_gain_needed_for_own_deficit(&account.as_view(), asset_index, leg)?
+                .min(gain);
+            if keep != 0 {
+                let source_domain =
+                    self.insurance_domain_index(asset_index, opposite_side(leg.side))?;
+                let claims_before = self
+                    .source_credit_for_domain(source_domain)?
+                    .positive_claim_bound_num;
+                self.apply_signed_kf_delta_to_pnl(
+                    account,
+                    i128::try_from(keep).map_err(|_| V16Error::ArithmeticOverflow)?,
+                    Some(source_domain),
+                )?;
+                let claims_after = self
+                    .source_credit_for_domain(source_domain)?
+                    .positive_claim_bound_num;
+                let credited = i128::try_from(claims_after.saturating_sub(claims_before))
+                    .map_err(|_| V16Error::ArithmeticOverflow)?;
+                self.add_kf_pending_credit(source_domain, credited)?;
+                for side in [SideV16::Long, SideV16::Short] {
+                    let domain = self.insurance_domain_index(asset_index, side)?;
+                    self.clamp_kf_pending_credit_to_claims(domain)?;
+                }
+            }
+            positive_pnl_forfeited = gain - keep;
         }
 
         Self::record_account_funding_flow(account, leg.side, f_delta)?;
@@ -31609,6 +31641,34 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             support_consumed,
             junior_face_burned,
         ))
+    }
+
+    /// RC7: how much of a forfeited K/F gain the account itself needs: the part of its negative
+    /// PnL that principal cannot pay, plus the forfeited leg's whole pending B loss (settled right
+    /// after the forfeit), net of any positive PnL. 0 for a solvent account.
+    fn forfeit_gain_needed_for_own_deficit(
+        &self,
+        account: &PortfolioV16View<'_>,
+        asset_index: usize,
+        leg: PortfolioLegV16,
+    ) -> V16Result<u128> {
+        let target = self.b_target_for_leg(asset_index, leg)?;
+        let b_loss = if target > leg.b_snap {
+            leg.loss_weight
+                .checked_mul(target - leg.b_snap)
+                .and_then(|v| v.checked_add(leg.b_rem))
+                .map_or(u128::MAX, |num| num / SOCIAL_LOSS_DEN)
+        } else {
+            0
+        };
+        let pnl = account.header.pnl.get();
+        let owed = b_loss.saturating_add(pnl.min(0).unsigned_abs());
+        let covered = account
+            .header
+            .capital
+            .get()
+            .saturating_add(pnl.max(0).unsigned_abs());
+        Ok(owed.saturating_sub(covered))
     }
 
     /// Whole atoms of new loss-created backing that existing claimants of
@@ -32013,7 +32073,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             //   any crank may do at any time, so the result equals the honest order (refresh,
             //   then forfeit) exactly, backing buckets included;
             // - dead leg's K/F net > 0: every OTHER leg; this leg's gain is then forfeited below
-            //   (the owner's choice, it charges nobody).
+            //   (the owner's choice), except the part the account needs to cover its own
+            //   deficit (RC7, `forfeit_gain_needed_for_own_deficit`), so it charges nobody.
             // A single-leg forfeit, and a forfeit in market Recovery (tag 130 is Live-only too;
             // the next step there is Resolve, which settles every leg), are unchanged.
             let dead_slot =
