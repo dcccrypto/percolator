@@ -211,11 +211,68 @@ fn liquidate(w: &mut W, with_cp: bool) -> Result<LiquidationOutcomeV16, V16Error
     let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
     let mut lv = PortfolioV16ViewMut::new(&mut w.l);
     let req = LiquidationRequestV16 { asset_index: 0 };
+    // Engine #431 (A1-04 S1(a)): l's close here is solvent and s (bankrupt) is not used, so the
+    // production entry refuses the unilateral fallback at unit A (pinned by
+    // `audit2_liq_s1a_refuses_the_unmatched_fallback_and_moves_nothing`). The C2 subject (a
+    // bankrupt counterparty never takes a matched close) is exercised through the S1(a)-exempt
+    // entries: the same close code minus the admission check.
+    if with_cp {
+        let mut cv = PortfolioV16ViewMut::new(&mut w.s);
+        market.liquidate_account_against_counterparty_s1a_exempt_not_atomic(&mut lv, &mut cv, req)
+    } else {
+        market.liquidate_account_s1a_exempt_not_atomic(&mut lv, req)
+    }
+}
+
+fn liquidate_production(w: &mut W, with_cp: bool) -> Result<LiquidationOutcomeV16, V16Error> {
+    let mut market = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+    let mut lv = PortfolioV16ViewMut::new(&mut w.l);
+    let req = LiquidationRequestV16 { asset_index: 0 };
     if with_cp {
         let mut cv = PortfolioV16ViewMut::new(&mut w.s);
         market.liquidate_account_against_counterparty_not_atomic(&mut lv, &mut cv, req)
     } else {
         market.liquidate_account_not_atomic(&mut lv, req)
+    }
+}
+
+fn w_bytes(w: &W) -> Vec<u8> {
+    let mut out = bytemuck::bytes_of(&w.header).to_vec();
+    for mk in &w.markets {
+        out.extend_from_slice(bytemuck::bytes_of(&mk.engine));
+    }
+    for a in [&w.s, &w.x, &w.l, &w.y] {
+        out.extend_from_slice(bytemuck::bytes_of(a));
+    }
+    out
+}
+
+/// Engine #431: on the C2 state (l solvent and liquidatable, the only bound counterparty s
+/// bankrupt so unusable) the production liquidation refuses the unmatched close at unit A
+/// (S1(a), NonProgress) and moves nothing, with or without s offered.
+#[test]
+fn audit2_liq_s1a_refuses_the_unmatched_fallback_and_moves_nothing() {
+    let (w, _) = build(LOT);
+    for with_cp in [true, false] {
+        let mut p = clone_w(&w);
+        // the refresh any keeper may run first (the liquidation's own first step); the refusal
+        // may move nothing beyond it
+        {
+            let mut market = MarketGroupV16ViewMut::new(&mut p.header, &mut p.markets);
+            // s, l, s: l's refresh moves the risk epoch, which s's certificate records
+            let _ = market.full_account_refresh_not_atomic(&mut PortfolioV16ViewMut::new(&mut p.s));
+            let _ = market.full_account_refresh_not_atomic(&mut PortfolioV16ViewMut::new(&mut p.l));
+            let _ = market.full_account_refresh_not_atomic(&mut PortfolioV16ViewMut::new(&mut p.s));
+        }
+        let pre = w_bytes(&p);
+        assert_eq!(
+            liquidate_production(&mut p, with_cp).err(),
+            Some(V16Error::NonProgress)
+        );
+        assert!(
+            w_bytes(&p) == pre,
+            "a refused liquidation moved state (with_cp {with_cp})"
+        );
     }
 }
 

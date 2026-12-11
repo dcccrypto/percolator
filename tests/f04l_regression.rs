@@ -226,7 +226,7 @@ fn drive_prediction_to_the_dead_leg() -> Pred {
     {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut long = PortfolioV16ViewMut::new(&mut w.pl);
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut long,
             RebalanceRequestV16 {
                 asset_index: 1,
@@ -475,7 +475,7 @@ fn drive_to_the_dead_side_mode() -> World {
     {
         let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
         let mut s1 = PortfolioV16ViewMut::new(&mut w.s1);
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut s1,
             RebalanceRequestV16 {
                 asset_index: 0,

@@ -143,7 +143,7 @@ impl World {
     fn rebalance(&mut self, k: usize, q: u128) -> Result<u128, percolator::V16Error> {
         let mut m = MarketGroupV16ViewMut::new(&mut self.header, &mut self.markets);
         let mut a = PortfolioV16ViewMut::new(&mut self.accts[k]);
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             &mut a,
             RebalanceRequestV16 {
                 asset_index: 0,

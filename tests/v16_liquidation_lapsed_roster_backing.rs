@@ -240,8 +240,11 @@ impl World {
 
     fn liquidate(&mut self, i: usize, asset: usize) -> V16Result<()> {
         self.on(i, |m, a| {
-            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: asset })
-                .map(|_| ())
+            m.liquidate_account_s1a_exempt_not_atomic(
+                a,
+                LiquidationRequestV16 { asset_index: asset },
+            )
+            .map(|_| ())
         })
     }
 
@@ -266,7 +269,9 @@ impl World {
             })
             .collect();
         self.on(i, |m, a| {
-            m.permissionless_auto_crank_not_atomic(
+            // A1-04: this suite's subject is backing-bucket deferral of liquidation, not S1(a); its
+            // liquidations are CLEAN unmatched closes, so they run on the S1(a)-exempt crank.
+            m.permissionless_auto_crank_s1a_exempt_not_atomic(
                 a,
                 AutoCrankWorkV16 {
                     now_slot,

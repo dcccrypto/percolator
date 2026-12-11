@@ -926,7 +926,10 @@ fn band_liq_pending_blocks_advance_until_liquidated_then_no_bad_debt() {
                 assert_eq!(w.asset().band_epoch, e, "liq-pending blocks (I-B3)");
                 let out = w
                     .with(i, |m, a| {
-                        m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                        m.liquidate_account_s1a_exempt_not_atomic(
+                            a,
+                            LiquidationRequestV16 { asset_index: 0 },
+                        )
                     })
                     .unwrap();
                 assert_eq!(
@@ -1000,7 +1003,10 @@ fn band_liq_pending_blocks_advance_even_after_the_leg_was_certified() {
             );
             let out = w
                 .with(0, |m, a| {
-                    m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                    m.liquidate_account_s1a_exempt_not_atomic(
+                        a,
+                        LiquidationRequestV16 { asset_index: 0 },
+                    )
                 })
                 .unwrap();
             assert_eq!(
@@ -1118,7 +1124,7 @@ fn band_off_keeps_every_band_field_zero_through_a_full_lifecycle() {
                 if let Ok(c) = w.refresh(i) {
                     if c.certified_liq_deficit != 0 {
                         let _ = w.with(i, |m, a| {
-                            m.liquidate_account_not_atomic(
+                            m.liquidate_account_s1a_exempt_not_atomic(
                                 a,
                                 LiquidationRequestV16 { asset_index: 0 },
                             )
@@ -1437,7 +1443,7 @@ fn adversarial_run(seed: u64, band_bps: u64, cover: &mut Cover) {
                     if w.positioned(i) && cert.valid && cert.certified_liq_deficit != 0 {
                         let snapshot = (w.header, w.markets.clone(), w.accounts.clone());
                         match w.with(i, |m, a| {
-                            m.liquidate_account_not_atomic(
+                            m.liquidate_account_s1a_exempt_not_atomic(
                                 a,
                                 LiquidationRequestV16 { asset_index: 0 },
                             )
@@ -1730,7 +1736,7 @@ fn sec_run(cfg: V16Config, seed: u64, stats: &mut SecStats) {
                         // delayed liquidation, then assert D == 0 and equity >= fee
                         let snap2 = (w.header, w.markets.clone(), w.accounts.clone());
                         match w.with(i, |m, a| {
-                            m.liquidate_account_not_atomic(
+                            m.liquidate_account_s1a_exempt_not_atomic(
                                 a,
                                 LiquidationRequestV16 { asset_index: 0 },
                             )
@@ -1997,7 +2003,10 @@ fn sec_lunge(
         if cert.certified_liq_deficit != 0 {
             let out = w
                 .with(i, |m, a| {
-                    m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                    m.liquidate_account_s1a_exempt_not_atomic(
+                        a,
+                        LiquidationRequestV16 { asset_index: 0 },
+                    )
                 })
                 .map_err(|e| format!("liq blocker {e:?}"))?;
             assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0),
@@ -2043,7 +2052,10 @@ fn sec_lunge(
     if cert.certified_liq_deficit != 0 {
         let out = w
             .with(0, |m, a| {
-                m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                m.liquidate_account_s1a_exempt_not_atomic(
+                    a,
+                    LiquidationRequestV16 { asset_index: 0 },
+                )
             })
             .map_err(|e| format!("liq {e:?}"))?;
         assert_eq!((out.insurance_used, out.residual_booked, out.explicit_loss), (0, 0, 0),
@@ -2414,7 +2426,7 @@ fn band_dust_leg_becomes_sweepable_only_below_half_the_minimum() {
     );
     let before = w.asset().stored_pos_count_long;
     w.with(0, |m, a| {
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             a,
             // u128::MAX: exactly what wrapper tag 118 sends (the engine clamps to the leg).
             percolator::RebalanceRequestV16 {
@@ -2456,7 +2468,7 @@ fn sec3_dust_sweep_scales_the_opposite_side_and_flips_the_market_reduce_only() {
     assert!(dust);
     // the permissionless sweep (tag 118 body): unilateral reduce of the dust LONG
     w.with(0, |m, a| {
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             a,
             percolator::RebalanceRequestV16 {
                 asset_index: 0,
@@ -2518,7 +2530,10 @@ fn sec3_does_an_ordinary_liquidation_also_scale_a() {
     if cert.certified_liq_deficit != 0 {
         let out = w
             .with(0, |m, a| {
-                m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+                m.liquidate_account_s1a_exempt_not_atomic(
+                    a,
+                    LiquidationRequestV16 { asset_index: 0 },
+                )
             })
             .unwrap();
         let a = w.asset();
@@ -2677,7 +2692,7 @@ fn sec3_how_does_reduce_only_clear_after_a_unilateral_close() {
     w.trade(2, 3, 100 * q).unwrap();
     w.header.config.band_min_leg_notional = percolator::V16PodU64::new(MIN * 3);
     w.with(0, |m, a| {
-        m.rebalance_reduce_position_not_atomic(
+        m.rebalance_reduce_position_s1a_exempt_not_atomic(
             a,
             percolator::RebalanceRequestV16 {
                 asset_index: 0,

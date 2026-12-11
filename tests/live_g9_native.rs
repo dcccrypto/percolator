@@ -173,6 +173,39 @@ fn auto_crank(h: &mut Header, m: &mut Markets, a: &mut PortfolioAccountV16Accoun
     )
 }
 
+/// The wrapper's tag-5 form with the market's bound vault LP as the matched-liquidation counterparty
+/// (A1-04, Lean 74d0e1b S1(a): a CLEAN liquidation must be matched; only a bankruptcy runs the
+/// unilateral close).
+fn auto_crank_cp(
+    h: &mut Header,
+    m: &mut Markets,
+    a: &mut PortfolioAccountV16Account,
+    cp: &mut PortfolioAccountV16Account,
+) -> Result<percolator::AutoCrankResultV16, V16Error> {
+    let now_slot = h.current_slot.get();
+    let obs: Vec<AutoCrankObservationV16> = (0..m.len())
+        .map(|i| AutoCrankObservationV16 {
+            asset_index: i,
+            effective_price: price_of(m, i),
+            funding_rate_e9: 0,
+        })
+        .collect();
+    let mut g = MarketGroupV16ViewMut::new(h, m);
+    let mut v = PortfolioV16ViewMut::new(a);
+    let mut c = PortfolioV16ViewMut::new(cp);
+    g.permissionless_auto_crank_s10_with_counterparty_not_atomic(
+        &mut v,
+        &mut c,
+        0,
+        AutoCrankWorkV16 {
+            now_slot,
+            observations: &obs,
+            resolved_close_fee_rate_per_slot: 0,
+        },
+        percolator::S10_MAX_MOVES_PER_INSTRUCTION,
+    )
+}
+
 fn cert(a: &PortfolioAccountV16Account) -> percolator::HealthCertV16 {
     a.health_cert.try_to_runtime().unwrap()
 }
@@ -207,6 +240,9 @@ struct Stats {
     recovery_declared: usize,
     insurance_scenarios: usize,
     bankrupt: usize,
+    /// A1-04: the plain crank (no counterparty) refused a clean close (S1(a)), and the exempt
+    /// close would indeed have been clean (no insurance, residual or explicit loss)
+    s1a_refused_clean: usize,
     unexpected: Vec<String>,
 }
 
@@ -214,6 +250,10 @@ struct Stats {
 /// capital, size, fee policy and insurance vary. Whenever the production certificate says
 /// below maintenance, the public auto-crank must select Liquidate and return Ok with progress,
 /// and repeated cranks must end at or above maintenance, flat, or in a declared Recovery.
+///
+/// A1-04 (Lean 74d0e1b S1(a)): the public crank is the wrapper's tag-5 form WITH the bound vault
+/// LP (here the deep counterparty `cp`). The plain crank without it refuses a clean close; that is
+/// counted (`s1a_refused_clean`) and only allowed when the close is clean.
 #[test]
 fn g9_s1_below_maintenance_is_always_liquidated_by_the_public_crank() {
     let mut st = Stats::default();
@@ -237,6 +277,10 @@ fn g9_s1_below_maintenance_is_always_liquidated_by_the_public_crank() {
     assert!(st.partial_steps > 0 && st.full_closes > 0 && st.to_healthy > 0 && st.to_flat > 0);
     assert!(st.healthy_refused > 0);
     assert!(st.insurance_scenarios > 0 && st.bankrupt > 0);
+    assert!(
+        st.s1a_refused_clean > 0,
+        "A1-04: the plain-crank S1(a) refusal was never reached"
+    );
 }
 
 fn run_s1(c: Cfg, capital: u128, units: u128, drops: u64, short_target: bool, insurance: u128, st: &mut Stats) {
@@ -277,7 +321,10 @@ fn run_s1(c: Cfg, capital: u128, units: u128, drops: u64, short_target: bool, in
         let r = {
             let mut g = MarketGroupV16ViewMut::new(&mut h, &mut m);
             let mut v = PortfolioV16ViewMut::new(&mut t);
-            g.liquidate_account_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 0 })
+            g.liquidate_account_s1a_exempt_not_atomic(
+                &mut v,
+                LiquidationRequestV16 { asset_index: 0 },
+            )
         };
         if r != Err(V16Error::NonProgress) {
             st.unexpected.push(format!("healthy account not refused NonProgress: {r:?}"));
@@ -296,6 +343,31 @@ fn run_s1(c: Cfg, capital: u128, units: u128, drops: u64, short_target: bool, in
     if insurance != 0 {
         st.insurance_scenarios += 1;
     }
+    // A1-04 converse, on a copy: the plain crank (no counterparty) may refuse ONLY a close that is
+    // clean (the S1(a)-exempt close books no insurance, residual or explicit loss); a bankrupt
+    // close it must still run.
+    {
+        let (mut h2, mut m2, mut t2) = (h, m.clone(), t);
+        if auto_crank(&mut h2, &mut m2, &mut t2) == Err(V16Error::NonProgress) {
+            let (mut h3, mut m3, mut t3) = (h, m.clone(), t);
+            let ex = {
+                let mut g = MarketGroupV16ViewMut::new(&mut h3, &mut m3);
+                let mut v = PortfolioV16ViewMut::new(&mut t3);
+                g.liquidate_account_s1a_exempt_not_atomic(
+                    &mut v,
+                    LiquidationRequestV16 { asset_index: 0 },
+                )
+            };
+            match ex {
+                Ok(o) if o.insurance_used + o.residual_booked + o.explicit_loss == 0 => {
+                    st.s1a_refused_clean += 1
+                }
+                other => st.unexpected.push(format!(
+                    "plain crank refused a non-clean close: exempt {other:?}"
+                )),
+            }
+        }
+    }
     for step in 0..16 {
         let cb = cert(&t);
         if active_legs(&t) == 0 {
@@ -307,7 +379,7 @@ fn run_s1(c: Cfg, capital: u128, units: u128, drops: u64, short_target: bool, in
             return;
         }
         let pos_before = abs_basis_total(&t);
-        let r = auto_crank(&mut h, &mut m, &mut t);
+        let r = auto_crank_cp(&mut h, &mut m, &mut t, &mut cp);
         match r {
             Ok(res) => {
                 match (res.selected, res.outcome) {
@@ -446,7 +518,7 @@ fn g9_r1_barrier_on_the_first_leg_no_longer_blocks_the_crank_when_another_leg_is
     let r = {
         let mut g = MarketGroupV16ViewMut::new(&mut h, &mut m);
         let mut v = PortfolioV16ViewMut::new(&mut t);
-        g.liquidate_account_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 1 })
+        g.liquidate_account_s1a_exempt_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 1 })
     };
     eprintln!("R1 direct liquidate asset 1: {r:?}");
     assert!(r.is_ok(), "the asset-1 leg is liquidatable: {r:?}");
@@ -556,7 +628,10 @@ fn g9_e7_native_twin_of_the_kani_fixture() {
             let r = {
                 let mut g = MarketGroupV16ViewMut::new(&mut h, &mut m);
                 let mut v = PortfolioV16ViewMut::new(&mut t);
-                g.liquidate_account_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 0 })
+                g.liquidate_account_s1a_exempt_not_atomic(
+                    &mut v,
+                    LiquidationRequestV16 { asset_index: 0 },
+                )
             };
             let c1 = cert(&t);
             eprintln!(
@@ -688,7 +763,11 @@ fn g9_livefix_r2_short_barrier_three_legs_crank_liquidates_the_riskiest_unblocke
         let mut g = MarketGroupV16ViewMut::new(&mut probe.0, &mut probe.1);
         let mut v = PortfolioV16ViewMut::new(&mut probe.2);
         assert_eq!(
-            g.liquidate_account_not_atomic(&mut v, LiquidationRequestV16 { asset_index: 0 }).map(|_| ()),
+            g.liquidate_account_s1a_exempt_not_atomic(
+                &mut v,
+                LiquidationRequestV16 { asset_index: 0 }
+            )
+            .map(|_| ()),
             Err(V16Error::LockActive),
             "a direct liquidation of the barrier leg is still refused"
         );

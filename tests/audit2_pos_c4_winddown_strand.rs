@@ -541,7 +541,10 @@ fn c4_probe_winddown_vs_keepers_only() {
 fn c4_winddown_must_not_strand_unliquidated_bankrupt_bystander() {
     let mut c = case3145();
     c.ops.truncate(93);
-    let mut a = play(&c, false).unwrap();
+    // Engine #431 (A1-04 S1(a)): the witness was recorded on a tree where a solvent unmatched
+    // liquidation at unit A was admitted; replay its liquidations / cranks through the S1(a)-exempt
+    // entries so the bystander state is reached (fixture only: the subject is tag 104).
+    let mut a = pf::play_s1a_exempt(&c, false).unwrap();
     // precondition: account 2 is bankrupt, unlocked, still holding its leg on asset 1
     assert!(
         a.accts[2].legs.iter().any(|l| l.active != 0)

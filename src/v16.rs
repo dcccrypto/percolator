@@ -1116,6 +1116,87 @@ fn liquidation_engine_close_request_q(
     }
 }
 
+/// RC24 1 (CU): `liquidation_engine_close_request_q(..) >= threshold_q` without the binary search,
+/// in the common cases, for the crank's leg selector, which runs on every classification: the
+/// same early full-close cases (at most two health evaluations), and a threshold above the
+/// proportional-margin prefix is never reached by a partial close. Only a threshold inside the
+/// prefix runs the search. `threshold_q <= 1` is always reached. Agreement is pinned by
+/// `rc24_close_request_reaches_agrees_with_the_search`.
+#[allow(clippy::too_many_arguments)]
+fn liquidation_engine_close_request_reaches(
+    config: V16Config,
+    cert: HealthCertV16,
+    capital: u128,
+    pnl: i128,
+    side: SideV16,
+    old_abs_q: u128,
+    effective_price: u64,
+    raw_target_price: u64,
+    fee_bps: u64,
+    threshold_q: u128,
+) -> V16Result<bool> {
+    if old_abs_q == 0 {
+        return Err(V16Error::InvalidLeg);
+    }
+    if threshold_q <= 1 {
+        return Ok(true);
+    }
+    if threshold_q > old_abs_q {
+        return Ok(false);
+    }
+    if cert.certified_equity < 0 || pnl < 0 {
+        return Ok(true);
+    }
+    let healthy = |close_q: u128| {
+        liquidation_partial_close_is_healthy(
+            config,
+            cert,
+            capital,
+            pnl,
+            side,
+            old_abs_q,
+            effective_price,
+            raw_target_price,
+            fee_bps,
+            close_q,
+        )
+    };
+    if !liquidation_projected_healthy_after_close(
+        config,
+        cert,
+        capital,
+        pnl,
+        side,
+        old_abs_q,
+        effective_price,
+        raw_target_price,
+        fee_bps,
+        old_abs_q,
+    )? {
+        return Ok(true);
+    }
+    let partial_hi = liquidation_partial_search_hi(config, old_abs_q, effective_price)?;
+    if partial_hi == 0 || !healthy(partial_hi)? {
+        return Ok(true);
+    }
+    if threshold_q > partial_hi {
+        return Ok(false);
+    }
+    // Inside the proportional-margin prefix the search's answer is only locally minimal (the
+    // absolute fee floor makes partial health non-monotone), so only the search itself decides.
+    Ok(liquidation_engine_close_request_q(
+        config,
+        cert,
+        capital,
+        pnl,
+        side,
+        old_abs_q,
+        effective_price,
+        raw_target_price,
+        fee_bps,
+    )? >= threshold_q)
+}
+
 #[cfg(kani)]
 pub fn kani_liquidation_projected_health_deficit_from_parts(
     certified_equity: i128,
@@ -1551,6 +1632,72 @@ impl V16Core {
         oi_eff_short_q: u128,
     ) -> u128 {
         account_effective_abs.min(oi_eff_long_q).min(oi_eff_short_q)
+    }
+
+    /// PRODUCTION KERNEL (A1-04, port of percolator-lean 74d0e1b "S1(a) bankruptcy-only ADL"):
+    /// may a UNILATERAL close of `close_q` effective quantity -- one that shrinks the opposite
+    /// side's effective OI against its unchanged raw basis, i.e. lowers that side's `A` -- run?
+    ///
+    /// Upstream Lean `handleLiquidate` adds `require (mode == 1 || shortfall > 0)`: the
+    /// proportional OI cut that derives `adl < ADL_ONE` (mode 0) is for bankruptcy only, and a
+    /// solvent liquidation must be a mode-1 takeover that leaves `oi`, raw basis and `adl`
+    /// untouched. Lean has no unilateral solvent close at all (owner closes are bilateral
+    /// trades), so `Promises.adl_only_on_own_market_bankruptcy_and_value_bounded` proves
+    /// `adlTriggered -> shortfall > 0` on every step. Here the same rule reads: a solvent close
+    /// may not take an asset OUT of unit `A`. Admitted:
+    /// - `bankrupt`: the close books a bankruptcy residual (Lean `shortfall > 0`, mode 0);
+    /// - the asset is already ADL reduce-only (either `A != ADL_ONE`): an episode a bankruptcy
+    ///   started is not entered by this close, only drained further (the owner's tag-44 exit and
+    ///   tag 104 while the asset is reduce-only; departure D2 in spec.md section 11);
+    /// - the close drains the opposite side's whole effective OI (`close_q >= opp_oi`): that is
+    ///   the full-drain side reset, not a lingering haircut (departure D3).
+    /// Everything else (a solvent close at unit `A` that would leave `0 < A < ADL_ONE` on the
+    /// opposite side) is refused; it must be matched against a counterparty instead.
+    #[inline]
+    pub(crate) fn kernel_s1a_unilateral_close_admitted(
+        bankrupt: bool,
+        a_long: u128,
+        a_short: u128,
+        opp_oi_eff_q: u128,
+        close_q: u128,
+    ) -> bool {
+        bankrupt
+            || close_q == 0
+            || a_long != ADL_ONE
+            || a_short != ADL_ONE
+            || close_q >= opp_oi_eff_q
+    }
+
+    /// PRODUCTION KERNEL (RC1, council port74d r1 HIGH 2): the `bankrupt` input of
+    /// `kernel_s1a_unilateral_close_admitted`, per leg as in Lean. Lean's `shortfall` is the closed
+    /// leg's OWN loss beyond its own pnl, the free capital and that leg's `lockedMm`
+    /// (`settleAndRefreshLeg` -> `settleFirewallLoss`); another leg's loss never makes this leg
+    /// "bankrupt". This engine carries realized losses in the account-global `pnl` with the loss
+    /// domain on record (`loss_provenance`), so the closed leg is short exactly when the account
+    /// is short after principal (`pnl < 0`, `|pnl| > capital`) AND every loss on record was
+    /// realized by the closed leg's own loss domain. A deficit realized by another domain, or by
+    /// more than one (`Unattributable`), is not this leg's shortfall: its unilateral close is
+    /// refused at unit `A` (it may still be matched). Computed on the PRE-fee state: Lean computes
+    /// `shortfall` before the liquidation fee, and the fee is capped at the available capital.
+    /// UNLOCKED account: its deficit was realized while it held a single leg (a loss beside a
+    /// second leg sets the lock), and liquidation charges it to the closed leg's domain
+    /// (`liquidation_residual_charge`), so an unattributable (no domain tag) record also counts
+    /// as this leg's own; only a record naming ANOTHER domain does not. Without this an unlocked
+    /// bankrupt single-leg account whose loss write carried no domain could never be liquidated
+    /// at unit `A`.
+    #[inline]
+    pub(crate) fn kernel_s1a_closed_leg_own_shortfall(
+        locked: bool,
+        pnl: i128,
+        capital: u128,
+        effective_provenance: LossProvenanceV16,
+        closed_leg_loss_domain: usize,
+    ) -> bool {
+        let own_record = match effective_provenance {
+            LossProvenanceV16::Domain(d) => d == closed_leg_loss_domain,
+            LossProvenanceV16::Unattributable | LossProvenanceV16::None => !locked,
+        };
+        pnl < 0 && pnl.unsigned_abs() > capital && own_record
     }
 
     /// PRODUCTION KERNEL (roadmap 3A.2 risk-reduction / S-L3, A5.dec rank): the
@@ -4126,6 +4273,32 @@ impl V16Core {
             .or(Self::first_actionable_slot(liquidatable))
     }
 
+    /// PRODUCTION KERNEL (RC1, council port74d r1 HIGH 2): `kernel_auto_crank_liquidation_slot`
+    /// restricted first to the unblocked legs whose unilateral close S1(a) admits
+    /// (`s1a_admissible`); when there is none, the unchanged selection. So a locked multi-asset
+    /// account whose deficit was realized by one leg's domain has that leg liquidated (Lean
+    /// mode 0 on the short leg) instead of the crank picking a riskier leg whose close S1(a)
+    /// refuses on every call. The result is `Some` iff some leg is liquidatable, as before.
+    pub(crate) fn kernel_auto_crank_liquidation_slot_s1a(
+        s1a_admissible: [bool; V16_MAX_PORTFOLIO_ASSETS_N],
+        unblocked: [bool; V16_MAX_PORTFOLIO_ASSETS_N],
+        liquidatable: [bool; V16_MAX_PORTFOLIO_ASSETS_N],
+        risk: [Option<u128>; V16_MAX_PORTFOLIO_ASSETS_N],
+    ) -> Option<usize> {
+        let mut preferred = [false; V16_MAX_PORTFOLIO_ASSETS_N];
+        let mut any = false;
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            preferred[slot] = s1a_admissible[slot] && unblocked[slot] && liquidatable[slot];
+            any |= preferred[slot];
+            slot += 1;
+        }
+        if any {
+            Self::kernel_auto_crank_liquidation_slot(preferred, liquidatable, risk)
+        } else {
+            Self::kernel_auto_crank_liquidation_slot(unblocked, liquidatable, risk)
+        }
+    }
 
     /// PRODUCTION KERNEL: ordinary refresh accrual and liquidation can target
     /// only a live or draining asset. Recovery uses a separate committed-state
@@ -5952,6 +6125,46 @@ pub fn kani_auto_crank_lifecycle_dispatchable(lifecycle: AssetLifecycleV16) -> b
 #[cfg(kani)]
 pub fn kani_first_actionable_slot(flags: [bool; V16_MAX_PORTFOLIO_ASSETS_N]) -> Option<usize> {
     V16Core::first_actionable_slot(flags)
+}
+
+#[cfg(kani)]
+pub fn kani_auto_crank_liquidation_slot_s1a(
+    s1a_admissible: [bool; V16_MAX_PORTFOLIO_ASSETS_N],
+    unblocked: [bool; V16_MAX_PORTFOLIO_ASSETS_N],
+    liquidatable: [bool; V16_MAX_PORTFOLIO_ASSETS_N],
+    risk: [Option<u128>; V16_MAX_PORTFOLIO_ASSETS_N],
+) -> Option<usize> {
+    V16Core::kernel_auto_crank_liquidation_slot_s1a(s1a_admissible, unblocked, liquidatable, risk)
+}
+
+/// A1-04 / RC1: the S1(a) admission kernel (Lean 74d0e1b `require (mode == 1 || shortfall > 0)`).
+#[cfg(kani)]
+pub fn kani_s1a_unilateral_close_admitted(
+    bankrupt: bool,
+    a_long: u128,
+    a_short: u128,
+    opp_oi_eff_q: u128,
+    close_q: u128,
+) -> bool {
+    V16Core::kernel_s1a_unilateral_close_admitted(bankrupt, a_long, a_short, opp_oi_eff_q, close_q)
+}
+
+/// RC1 HIGH 2: the per-leg `bankrupt` input of S1(a) (Lean per-leg `shortfall > 0`).
+#[cfg(kani)]
+pub fn kani_s1a_closed_leg_own_shortfall(
+    locked: bool,
+    pnl: i128,
+    capital: u128,
+    effective_provenance: LossProvenanceV16,
+    closed_leg_loss_domain: usize,
+) -> bool {
+    V16Core::kernel_s1a_closed_leg_own_shortfall(
+        locked,
+        pnl,
+        capital,
+        effective_provenance,
+        closed_leg_loss_domain,
+    )
 }
 
 #[cfg(kani)]
@@ -21640,13 +21853,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         now_slot: u64,
     ) -> V16Result<ActionableSummaryV16> {
         Ok(self
-            .build_actionable_summary_and_selected_assets(account, now_slot)?
+            .build_actionable_summary_and_selected_assets(account, None, now_slot)?
             .0)
     }
 
+    /// `matched_counterparty`: the crank's bound counterparty and its asset, if any (RC9 4: the
+    /// liquidation leg selector prefers a leg that counterparty can take). The summary itself
+    /// does not depend on it.
     fn build_actionable_summary_and_selected_assets(
         &self,
         account: &PortfolioV16View<'_>,
+        matched_counterparty: Option<(&PortfolioV16View<'_>, usize)>,
         now_slot: u64,
     ) -> V16Result<(
         ActionableSummaryV16,
@@ -21676,7 +21893,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         );
         let ledger = account.header.close_progress.try_to_runtime()?;
 
-        let selected_assets = self.auto_crank_selected_assets(account)?;
+        let selected_assets = self.auto_crank_selected_assets(account, matched_counterparty)?;
         let liquidatable_asset = selected_assets.2;
         let reset_obligation_asset = selected_assets.3;
         let released_obligation_asset = selected_assets.4;
@@ -21845,6 +22062,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     fn auto_crank_selected_assets(
         &self,
         account: &PortfolioV16View<'_>,
+        matched_counterparty: Option<(&PortfolioV16View<'_>, usize)>,
     ) -> V16Result<(
         Option<usize>,
         Option<usize>,
@@ -21861,12 +22079,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut refresh_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut liquidation_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut liquidation_unblocked_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
+        let mut liquidation_s1a_admissible_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
+        let mut liquidation_matched_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut liquidation_risk: [Option<u128>; V16_MAX_PORTFOLIO_ASSETS_N] =
             [None; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut reset_obligation_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut b_stale_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut recovery_refresh_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut released_obligation_asset = None;
+        // RC24 1: the account's liquidation equity (close sizing), read once and only when a leg
+        // needs it (committed state; fail-soft: unreadable means no preference).
+        let mut liquidation_equity: Option<Option<i128>> = None;
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
@@ -21914,6 +22137,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // instead of turning classification into an error.
                 if liquidation_unblocked_flags[slot] && leg.basis_pos_q != 0 {
                     if let Ok(effective_q) = V16Core::effective_abs_quantity_for_leg(asset, leg) {
+                        // RC24 1: both preferences at the engine close size (helper kept out of
+                        // line: this function's SBF frame must stay below 4096 bytes).
+                        let (admitted, matched) = self.auto_crank_leg_liquidation_preferences(
+                            account,
+                            leg,
+                            &asset,
+                            effective_q,
+                            &mut liquidation_equity,
+                            matched_counterparty,
+                        );
+                        liquidation_s1a_admissible_flags[slot] = admitted;
+                        liquidation_matched_flags[slot] = matched;
                         let capacity = V16Core::kernel_unilateral_close_capacity(
                             effective_q,
                             asset.oi_eff_long_q,
@@ -21962,7 +22197,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             ordinary_refresh_asset,
             recovery_refresh_asset,
         );
-        let liquidatable_asset = asset_of(V16Core::kernel_auto_crank_liquidation_slot(
+        // RC9 4 (council rc-port74d-r2 finding 6): when the bound counterparty can take some leg,
+        // the crank prefers those legs (the matched close moves no `A`). RC24 1: both flags are
+        // read at the engine close size. A preference only: the liquidation's preflight decides.
+        let liquidation_preferred_flags = if liquidation_matched_flags.iter().any(|f| *f) {
+            liquidation_matched_flags
+        } else {
+            liquidation_s1a_admissible_flags
+        };
+        let liquidatable_asset = asset_of(V16Core::kernel_auto_crank_liquidation_slot_s1a(
+            liquidation_preferred_flags,
             liquidation_unblocked_flags,
             liquidation_flags,
             liquidation_risk,
@@ -22014,6 +22258,41 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         self.permissionless_auto_crank_s10_not_atomic(account, work, S10_MAX_MOVES_PER_INSTRUCTION)
     }
 
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`): `permissionless_auto_crank_not_atomic`
+    /// whose Liquidate plan skips the A1-04 / Lean 74d0e1b S1(a) admission check. See
+    /// `rebalance_reduce_position_s1a_exempt_not_atomic`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn permissionless_auto_crank_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        work: AutoCrankWorkV16<'_>,
+    ) -> V16Result<AutoCrankResultV16> {
+        self.permissionless_auto_crank_inner_not_atomic(
+            account,
+            None,
+            work,
+            S10_MAX_MOVES_PER_INSTRUCTION,
+            false,
+        )
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`): `permissionless_crank_not_atomic`
+    /// whose Liquidate action skips the A1-04 / Lean 74d0e1b S1(a) admission check.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn permissionless_crank_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: PermissionlessCrankRequestV16,
+    ) -> V16Result<PermissionlessProgressOutcomeV16> {
+        self.permissionless_crank_inner_not_atomic(
+            account,
+            None,
+            request,
+            S10_MAX_MOVES_PER_INSTRUCTION,
+            false,
+        )
+    }
+
     /// `permissionless_auto_crank_not_atomic` with an explicit S10 move budget per Refresh crank
     /// (0 = the wrapper's tag-77 prelude, which has no compute to spare).
     pub fn permissionless_auto_crank_s10_not_atomic(
@@ -22022,7 +22301,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         work: AutoCrankWorkV16<'_>,
         s10_grant: u8,
     ) -> V16Result<AutoCrankResultV16> {
-        self.permissionless_auto_crank_inner_not_atomic(account, None, work, s10_grant)
+        self.permissionless_auto_crank_inner_not_atomic(account, None, work, s10_grant, true)
     }
 
     /// bigtest finding 2: `permissionless_auto_crank_s10_not_atomic` with a standing
@@ -22045,15 +22324,237 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             Some((counterparty, counterparty_asset)),
             work,
             s10_grant,
+            true,
+        )
+    }
+
+    /// RC24 1 (council rc-port74d-f finding 1): the crank selector's two liquidation preferences
+    /// for one unblocked liquidatable leg, `(s1a_admitted, matched)`, read at the size the close
+    /// will actually take (`liquidation_close_size`, the close path's own sizing, here on committed
+    /// state), not the whole leg. A whole-leg reading marked a leg admitted whose engine-sized
+    /// partial close S1(a) refuses, and missed a counterparty that covers the partial close but not
+    /// the leg, so the crank kept choosing a refused plan. The size is only compared against a
+    /// threshold (`liquidation_close_size_reaches`, no binary search) and only where it can
+    /// change the answer (CU: this runs on every classification). A sizing input unreadable where
+    /// one is needed: no preference. Read-only and fail-soft; the
+    /// liquidation decides.
+    /// `#[inline(never)]`: keeps `auto_crank_selected_assets` below the 4096-byte SBF frame.
+    #[inline(never)]
+    fn auto_crank_leg_liquidation_preferences(
+        &self,
+        account: &PortfolioV16View<'_>,
+        leg: PortfolioLegV16,
+        asset: &AssetStateV16,
+        effective_q: u128,
+        liquidation_equity: &mut Option<Option<i128>>,
+        matched_counterparty: Option<(&PortfolioV16View<'_>, usize)>,
+    ) -> (bool, bool) {
+        let asset_index = leg.asset_index as usize;
+        let own_short = match self.insurance_domain_index(asset_index, leg.side) {
+            Ok(domain) => match self.s1a_closed_leg_own_shortfall(account, domain) {
+                Ok(v) => v,
+                Err(_) => return (false, false),
+            },
+            Err(_) => return (false, false),
+        };
+        // "The engine close size reaches `q`" (`liquidation_close_size_reaches`), asked only where
+        // it can change an answer below (it costs an equity read and up to three health
+        // evaluations). `None`: a sizing input unreadable (no preference).
+        let mut inputs: Option<Option<(V16Config, HealthCertV16, i128)>> = None;
+        let mut close_reaches = |threshold_q: u128| -> Option<bool> {
+            let (config, cert, equity) = (*inputs.get_or_insert_with(|| {
+                let equity = (*liquidation_equity)
+                    .get_or_insert_with(|| self.account_liquidation_equity(account).ok())
+                    .as_ref()
+                    .copied()?;
+                let config = self.header.config.try_to_runtime_shape().ok()?;
+                let cert = account.header.health_cert.try_to_runtime().ok()?;
+                Some((config, cert, equity))
+            }))?;
+            self.liquidation_close_size_reaches(
+                account,
+                asset_index,
+                leg,
+                config,
+                config.liquidation_fee_bps,
+                cert,
+                equity,
+                threshold_q,
+            )
+            .ok()
+        };
+        // RC1 HIGH 2: a leg whose unilateral close S1(a) would admit (its own domain is short, the
+        // asset is already reduce-only, or the close drains the opposite side). Only the drain
+        // test depends on the size, and only when the whole leg would drain it.
+        let opp_oi = match leg.side {
+            SideV16::Long => asset.oi_eff_short_q,
+            SideV16::Short => asset.oi_eff_long_q,
+        };
+        let admitted = if own_short || asset.a_long != ADL_ONE || asset.a_short != ADL_ONE {
+            true
+        } else if effective_q < opp_oi {
+            false
+        } else {
+            // `kernel_s1a_unilateral_close_admitted` at unit A and no own shortfall: the close
+            // drains the opposite side (`close_q >= opp_oi`; `opp_oi == 0` admits any close).
+            close_reaches(opp_oi) == Some(true)
+        };
+        // RC9 4: a leg the crank's bound counterparty will take (Lean mode 1, the matched close):
+        // the close path's own gate (a clean unlocked close, or a locked account's leg whose own
+        // domain is not short) and the same read-only predicates the liquidation applies, at the
+        // close size. `matched_close_possible` depends on the size only through "the
+        // counterparty's leg covers it" (its domain-loss barrier test is the same for any
+        // reduction), so a counterparty that covers the whole leg covers the close.
+        let locked = matches!(decode_bool(account.header.liquidation_lock), Ok(true));
+        let clean_unlocked = !locked
+            && liquidation_uncovered_loss_after_principal(
+                account.header.pnl.get(),
+                account.header.capital.get(),
+            ) == 0;
+        let matched = match matched_counterparty {
+            Some((cp, cp_asset))
+                if (clean_unlocked || (locked && !own_short)) && cp_asset == asset_index =>
+            {
+                matches!(
+                    self.counterparty_eligible_for_matched_close(
+                        cp,
+                        cp_asset,
+                        opposite_side(leg.side),
+                    ),
+                    Ok(true)
+                ) && (matches!(
+                    self.matched_close_possible(account, cp, cp_asset, effective_q),
+                    Ok(true)
+                ) || match self.matched_counterparty_effective_q(cp, cp_asset, leg.side) {
+                    // The counterparty covers a partial close (`close_q <= cp_q < effective_q`):
+                    // the close closes something and does not reach `cp_q + 1`.
+                    Some(cp_q) if cp_q > 0 && cp_q < effective_q => {
+                        matches!(
+                            self.matched_close_possible(account, cp, cp_asset, cp_q),
+                            Ok(true)
+                        ) && close_reaches(1) == Some(true)
+                            && close_reaches(cp_q + 1) == Some(false)
+                    }
+                    _ => false,
+                })
+                    // RC14 6 (council rc-port74d-r3 note 6): the liquidation drops a counterparty
+                    // that is underwater at the mark (audit3 C2) and falls back to the unilateral
+                    // close, which S1(a) may refuse. Same equity test here. RC24 2: the crank
+                    // refreshes a stale bound counterparty before it classifies a liquidation
+                    // (`refresh_bound_counterparty_not_atomic`), so this reads the state the
+                    // liquidation will see.
+                    && matched_close_counterparty_usable(
+                        true,
+                        cp.header.capital.get(),
+                        cp.header.pnl.get(),
+                        cp.header.fee_credits.get(),
+                    )
+            }
+            _ => false,
+        };
+        (admitted, matched)
+    }
+
+    /// RC24 1: the effective size of `counterparty`'s leg on `asset_index` opposite `side`, if it
+    /// has one. Read-only.
+    fn matched_counterparty_effective_q(
+        &self,
+        counterparty: &PortfolioV16View<'_>,
+        asset_index: usize,
+        side: SideV16,
+    ) -> Option<u128> {
+        let cp_leg = Self::active_leg_for_asset(counterparty, asset_index).ok()?;
+        if !cp_leg.active || cp_leg.side != opposite_side(side) {
+            return None;
+        }
+        V16Core::effective_abs_quantity_for_leg(self.asset_state(asset_index).ok()?, cp_leg).ok()
+    }
+
+    /// RC24 2: is `account`'s health cert current at the market's epochs (a refresh now would
+    /// settle no new K/F)? Read-only.
+    fn account_cert_is_current(&self, account: &PortfolioV16View<'_>) -> V16Result<bool> {
+        Ok(V16Core::kernel_cert_is_current(
+            account.header.health_cert.try_to_runtime()?,
+            self.header.oracle_epoch.get(),
+            self.header.funding_epoch.get(),
+            self.header.risk_epoch.get(),
+            self.header.asset_set_epoch.get(),
+            account.header.active_bitmap.map(V16PodU64::get),
+        ))
+    }
+
+    /// RC24 2 (council rc-port74d-f finding 2): refresh the crank's bound counterparty ahead of
+    /// the crank, with the same refresh the liquidation applies to it (`allow_b_chunk = false`,
+    /// behind the same read-only eligibility preflight, so it cannot fail for a reason the
+    /// counterparty's own state controls). Returns whether the refresh ran. The crank with a
+    /// counterparty calls it when its plan is a liquidation and the counterparty's cert is not
+    /// current, then classifies again, so the leg selector's "usable counterparty" test reads the
+    /// state the liquidation will see (an unsettled counterparty loss is realized first, not
+    /// inside the liquidation after the selector chose it). The wrapper calls it before it
+    /// snapshots the counterparty for its refused-plan guard, so that guard compares against the
+    /// refreshed counterparty and the crank settles nothing new on it.
+    /// A permissionless refresh of a standing account: no position, fee or insurance moves.
+    pub fn refresh_bound_counterparty_not_atomic(
+        &mut self,
+        account: &PortfolioV16View<'_>,
+        counterparty: &mut PortfolioV16ViewMut<'_>,
+        bound_asset: usize,
+    ) -> V16Result<bool> {
+        if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
+            return Ok(false);
+        }
+        // Only a counterparty that could take this account's close: the account holds a leg on
+        // the bound asset and the counterparty is eligible on the opposite side (the liquidation's
+        // own preflight). Anything else is never consulted, so it is never touched.
+        let leg = match Self::active_leg_for_asset(account, bound_asset) {
+            Ok(leg) if leg.active => leg,
+            _ => return Ok(false),
+        };
+        if !self.counterparty_eligible_for_matched_close(
+            &counterparty.as_view(),
+            bound_asset,
+            opposite_side(leg.side),
+        )? {
+            return Ok(false);
+        }
+        self.refresh_account_and_certify_not_atomic(
+            counterparty,
+            None,
+            PUBLIC_B_CHUNK_ATOMS,
+            false,
+            &mut 0u8,
+        )?;
+        Ok(true)
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`):
+    /// `permissionless_auto_crank_s10_with_counterparty_not_atomic` whose Liquidate plan skips the
+    /// S1(a) admission check. See `rebalance_reduce_position_s1a_exempt_not_atomic`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn permissionless_auto_crank_s10_with_counterparty_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        counterparty: &mut PortfolioV16ViewMut<'_>,
+        counterparty_asset: usize,
+        work: AutoCrankWorkV16<'_>,
+        s10_grant: u8,
+    ) -> V16Result<AutoCrankResultV16> {
+        self.permissionless_auto_crank_inner_not_atomic(
+            account,
+            Some((counterparty, counterparty_asset)),
+            work,
+            s10_grant,
+            false,
         )
     }
 
     fn permissionless_auto_crank_inner_not_atomic(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
-        counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
+        mut counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         work: AutoCrankWorkV16<'_>,
         s10_grant: u8,
+        enforce_s1a: bool,
     ) -> V16Result<AutoCrankResultV16> {
         // A market already in Recovery has exactly one bounded public step left:
         // the value-neutral transition to Resolved, which puts terminal account
@@ -22065,7 +22566,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // Finalizing Recovery is irreversible, so any obligation this account
             // still holds must be SETTLED and released first. Resolving over it
             // would strand the leg on the far side of the transition.
-            let released_obligation_asset = self.auto_crank_selected_assets(&account.as_view())?.4;
+            let released_obligation_asset =
+                self.auto_crank_selected_assets(&account.as_view(), None)?.4;
             if let Some(asset_index) = released_obligation_asset {
                 self.validate_unconfigured_market_tail()?;
                 self.forfeit_recovery_leg_not_atomic(account, asset_index, PUBLIC_B_CHUNK_ATOMS)?;
@@ -22087,32 +22589,54 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 outcome: AutoCrankOutcomeV16::RecoveryResolved,
             });
         }
-        let (
-            summary,
-            (
-                b_stale_asset,
-                refresh_asset,
-                liquidatable_asset,
-                reset_obligation_asset,
-                released_obligation_asset,
-            ),
-        ) = self.build_actionable_summary_and_selected_assets(&account.as_view(), work.now_slot)?;
-        let recovery_reason = if summary.expired_close {
-            PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress
-        } else if summary.recovery_eligible {
-            PermissionlessRecoveryReasonV16::BandPinExpired
-        } else {
-            PermissionlessRecoveryReasonV16::ExplicitLossOrDustAuditOverflow
+        // RC24 2 (council rc-port74d-f finding 2): when the plan is a liquidation and the bound
+        // counterparty's cert is not current, refresh it (`refresh_bound_counterparty_not_atomic`)
+        // and classify again, so the leg selector's "usable counterparty" test reads the state the
+        // liquidation will see. At most one refresh and one re-classification; every other plan
+        // still never touches the counterparty. The wrapper refreshes it before the crank, so on
+        // that path the cert is current here and nothing is repeated.
+        let mut counterparty_refreshed = false;
+        let (plan, (_, _, _, _, released_obligation_asset)) = loop {
+            let (summary, selected) = {
+                let cp_view = counterparty.as_ref().map(|(cp, i)| (cp.as_view(), *i));
+                self.build_actionable_summary_and_selected_assets(
+                    &account.as_view(),
+                    cp_view.as_ref().map(|(v, i)| (v, *i)),
+                    work.now_slot,
+                )?
+            };
+            let recovery_reason = if summary.expired_close {
+                PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress
+            } else if summary.recovery_eligible {
+                PermissionlessRecoveryReasonV16::BandPinExpired
+            } else {
+                PermissionlessRecoveryReasonV16::ExplicitLossOrDustAuditOverflow
+            };
+            // PRODUCTION KERNEL: the proven plan selector (priority + totality +
+            // engine-selected asset). refresh accrues the first active leg's asset.
+            let plan = V16Core::select_auto_crank_plan(
+                summary,
+                selected.0.unwrap_or(0),
+                selected.2.unwrap_or(0),
+                V16Core::kernel_auto_crank_refresh_asset(selected.1, selected.3),
+                recovery_reason,
+            );
+            if !counterparty_refreshed && matches!(plan, AutoCrankPlanV16::Liquidate { .. }) {
+                if let Some((cp, bound_asset)) = counterparty.as_mut() {
+                    if !self.account_cert_is_current(&cp.as_view())?
+                        && self.refresh_bound_counterparty_not_atomic(
+                            &account.as_view(),
+                            cp,
+                            *bound_asset,
+                        )?
+                    {
+                        counterparty_refreshed = true;
+                        continue;
+                    }
+                }
+            }
+            break (plan, selected);
         };
-        // PRODUCTION KERNEL: the proven plan selector (priority + totality +
-        // engine-selected asset). refresh accrues the first active leg's asset.
-        let plan = V16Core::select_auto_crank_plan(
-            summary,
-            b_stale_asset.unwrap_or(0),
-            liquidatable_asset.unwrap_or(0),
-            V16Core::kernel_auto_crank_refresh_asset(refresh_asset, reset_obligation_asset),
-            recovery_reason,
-        );
 
         // Once the originating domain barrier is gone, a zero-basis leg carries
         // only a released loss obligation. Route it through the canonical
@@ -22280,6 +22804,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                         }),
                     },
                     s10_grant,
+                    enforce_s1a,
                 )?)
             }
             AutoCrankPlanV16::AdvanceClose => {
@@ -22370,7 +22895,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         request: PermissionlessCrankRequestV16,
         s10_grant: u8,
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
-        self.permissionless_crank_inner_not_atomic(account, None, request, s10_grant)
+        self.permissionless_crank_inner_not_atomic(account, None, request, s10_grant, true)
     }
 
     fn permissionless_crank_inner_not_atomic(
@@ -22379,6 +22904,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         request: PermissionlessCrankRequestV16,
         s10_grant: u8,
+        enforce_s1a: bool,
     ) -> V16Result<PermissionlessProgressOutcomeV16> {
         self.validate_unconfigured_market_tail()?;
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live
@@ -22470,9 +22996,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     // would roll the declaration back on SVM, so the account never
                     // moves. Convert it to progress -- but ONLY when this same call
                     // left a complete Recovery marker behind.
-                    if let Err(error) =
-                        self.liquidate_account_inner_not_atomic(account, counterparty, liq)
-                    {
+                    if let Err(error) = self.liquidate_account_inner_not_atomic(
+                        account,
+                        counterparty,
+                        liq,
+                        enforce_s1a,
+                    ) {
                         let mode = decode_market_mode(self.header.mode)?;
                         let reason = self.header.recovery_reason.try_to_runtime()?;
                         return V16Core::kernel_commit_declared_liquidation_recovery(
@@ -25522,6 +26051,115 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
+    /// A1-04 / Lean 74d0e1b S1(a): refuse a solvent unilateral close that would take the asset
+    /// out of unit `A` (see `kernel_s1a_unilateral_close_admitted`). `NonProgress`, the
+    /// engine's existing "nothing this call may do" refusal, so the wrapper's error mapping and
+    /// ABI are unchanged. Read-only.
+    fn require_s1a_unilateral_close_admitted(
+        &self,
+        asset_index: usize,
+        closed_side: SideV16,
+        close_q: u128,
+        bankrupt: bool,
+    ) -> V16Result<()> {
+        let asset = self.asset_state(asset_index)?;
+        let opp_oi = match opposite_side(closed_side) {
+            SideV16::Long => asset.oi_eff_long_q,
+            SideV16::Short => asset.oi_eff_short_q,
+        };
+        if V16Core::kernel_s1a_unilateral_close_admitted(
+            bankrupt,
+            asset.a_long,
+            asset.a_short,
+            opp_oi,
+            close_q,
+        ) {
+            Ok(())
+        } else {
+            Err(V16Error::NonProgress)
+        }
+    }
+
+    /// RC9 2: the late S1(a) check of a liquidation close, run after value already moved (fee,
+    /// principal, locked pre-charge). Same predicate as the preflight; a refusal here means the
+    /// preflight and the close disagree, so it is `InvalidLeg`, never `NonProgress`: the wrapper
+    /// commits a `NonProgress` crank's refresh, and must revert this one. Read-only.
+    fn require_s1a_unilateral_close_admitted_late(
+        &self,
+        asset_index: usize,
+        closed_side: SideV16,
+        close_q: u128,
+        bankrupt: bool,
+    ) -> V16Result<()> {
+        match self.require_s1a_unilateral_close_admitted(asset_index, closed_side, close_q, bankrupt) {
+            Err(V16Error::NonProgress) if s1a_fault(S1A_FAULT_LATE_CHECK_AS_NONPROGRESS) => {
+                Err(V16Error::NonProgress)
+            }
+            Err(V16Error::NonProgress) => Err(V16Error::InvalidLeg),
+            other => other,
+        }
+    }
+
+    /// RC1 HIGH 2: `kernel_s1a_closed_leg_own_shortfall` on the account's current (refreshed,
+    /// pre-fee) state. Read-only.
+    fn s1a_closed_leg_own_shortfall(
+        &self,
+        account: &PortfolioV16View<'_>,
+        closed_leg_loss_domain: usize,
+    ) -> V16Result<bool> {
+        let pnl = account.header.pnl.get();
+        Ok(V16Core::kernel_s1a_closed_leg_own_shortfall(
+            decode_bool(account.header.liquidation_lock)?,
+            pnl,
+            account.header.capital.get(),
+            effective_loss_provenance(
+                decode_loss_provenance(account.header.loss_provenance.get())?,
+                pnl,
+            ),
+            closed_leg_loss_domain,
+        ))
+    }
+
+    /// RC1 HIGH 1: would `try_reduce_position_matched(account, counterparty, asset_index,
+    /// close_q)` take the close? The exact predicate it applies before mutating anything, so the
+    /// S1(a) preflight can decide admission before the first value mutation. Read-only.
+    fn matched_close_possible(
+        &self,
+        account: &PortfolioV16View<'_>,
+        counterparty: &PortfolioV16View<'_>,
+        asset_index: usize,
+        close_q: u128,
+    ) -> V16Result<bool> {
+        if close_q == 0 {
+            return Ok(false);
+        }
+        let leg = Self::active_leg_for_asset(account, asset_index)?;
+        if !leg.active {
+            return Err(V16Error::InvalidLeg);
+        }
+        let cp_leg = match Self::active_leg_for_asset(counterparty, asset_index) {
+            Ok(l) if l.active && l.side == opposite_side(leg.side) => l,
+            _ => return Ok(false),
+        };
+        let asset = self.asset_state(asset_index)?;
+        let cp_effective_q = V16Core::effective_abs_quantity_for_leg(asset, cp_leg)?;
+        if cp_effective_q < close_q {
+            return Ok(false);
+        }
+        let close_i128 = i128::try_from(close_q).map_err(|_| V16Error::ArithmeticOverflow)?;
+        let cp_delta = match leg.side {
+            SideV16::Long => close_i128,
+            SideV16::Short => close_i128
+                .checked_neg()
+                .ok_or(V16Error::ArithmeticOverflow)?,
+        };
+        Ok(!self.position_delta_touches_pending_domain_loss_barrier(
+            counterparty,
+            asset_index,
+            cp_delta,
+        )?)
+    }
+
     fn reduce_matching_open_interest_for_unilateral_close(
         &mut self,
         asset_index: usize,
@@ -25589,7 +26227,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         request: LiquidationRequestV16,
     ) -> V16Result<LiquidationOutcomeV16> {
-        self.liquidate_account_inner_not_atomic(account, None, request)
+        self.liquidate_account_inner_not_atomic(account, None, request, true)
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`, refused on `target_os = "solana"`):
+    /// `liquidate_account_not_atomic` without the A1-04 / Lean 74d0e1b S1(a) admission check, so a
+    /// suite whose subject is liquidation arithmetic (sizing, fee, residual order, rosters) can
+    /// still run a CLEAN unmatched close as a fixture. See
+    /// `rebalance_reduce_position_s1a_exempt_not_atomic`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn liquidate_account_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: LiquidationRequestV16,
+    ) -> V16Result<LiquidationOutcomeV16> {
+        self.liquidate_account_inner_not_atomic(account, None, request, false)
     }
 
     /// bigtest-2026-11-05 finding 2: liquidation that books a NON-BANKRUPT close against a
@@ -25623,7 +26275,33 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         request: LiquidationRequestV16,
     ) -> V16Result<LiquidationOutcomeV16> {
         let bound_asset = request.asset_index;
-        self.liquidate_account_inner_not_atomic(account, Some((counterparty, bound_asset)), request)
+        self.liquidate_account_inner_not_atomic(
+            account,
+            Some((counterparty, bound_asset)),
+            request,
+            true,
+        )
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`, refused on `target_os = "solana"`):
+    /// `liquidate_account_against_counterparty_not_atomic` without the S1(a) admission check, for
+    /// suites whose subject is the matched close or the counterparty rules (audit3 C2) and that
+    /// build their state through a clean unmatched close. See
+    /// `rebalance_reduce_position_s1a_exempt_not_atomic`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn liquidate_account_against_counterparty_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        counterparty: &mut PortfolioV16ViewMut<'_>,
+        request: LiquidationRequestV16,
+    ) -> V16Result<LiquidationOutcomeV16> {
+        let bound_asset = request.asset_index;
+        self.liquidate_account_inner_not_atomic(
+            account,
+            Some((counterparty, bound_asset)),
+            request,
+            false,
+        )
     }
 
     /// bigtest finding 2: READ-ONLY preflight for the matched close. True only when the
@@ -25694,22 +26372,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         asset_index: usize,
         close_q: u128,
     ) -> V16Result<bool> {
-        if close_q == 0 {
+        if s1a_fault(S1A_FAULT_MATCHED_CLOSE_DECLINES) {
+            return Ok(false);
+        }
+        // RC1: one predicate for "can the counterparty take it", shared with the S1(a) preflight.
+        if !self.matched_close_possible(
+            &account.as_view(),
+            &counterparty.as_view(),
+            asset_index,
+            close_q,
+        )? {
             return Ok(false);
         }
         let leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
-        if !leg.active {
-            return Err(V16Error::InvalidLeg);
-        }
-        let cp_leg = match Self::active_leg_for_asset(&counterparty.as_view(), asset_index) {
-            Ok(l) if l.active && l.side == opposite_side(leg.side) => l,
-            _ => return Ok(false),
-        };
-        let asset = self.asset_state(asset_index)?;
-        let cp_effective_q = V16Core::effective_abs_quantity_for_leg(asset, cp_leg)?;
-        if cp_effective_q < close_q {
-            return Ok(false);
-        }
+        let cp_leg = Self::active_leg_for_asset(&counterparty.as_view(), asset_index)?;
         let close_i128 = i128::try_from(close_q).map_err(|_| V16Error::ArithmeticOverflow)?;
         let (delta, cp_delta) = match leg.side {
             SideV16::Long => (
@@ -25721,13 +26397,6 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 close_i128.checked_neg().ok_or(V16Error::ArithmeticOverflow)?,
             ),
         };
-        if self.position_delta_touches_pending_domain_loss_barrier(
-            &counterparty.as_view(),
-            asset_index,
-            cp_delta,
-        )? {
-            return Ok(false);
-        }
         self.apply_position_delta(account, asset_index, delta)?;
         self.apply_position_delta(counterparty, asset_index, cp_delta)?;
         self.begin_side_reset_if_effective_oi_exhausted(asset_index, leg.side)?;
@@ -25740,6 +26409,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         request: LiquidationRequestV16,
+        enforce_s1a: bool,
     ) -> V16Result<LiquidationOutcomeV16> {
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Err(V16Error::LockActive);
@@ -25821,17 +26491,99 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 counterparty = None;
             }
         }
-        let asset = self.asset_state(request.asset_index)?;
+        // RC14 7 (council rc-port74d-r3 note 7): the engine's own refused-plan guard. Everything a
+        // refused close must leave as the refreshes above left it (the group header: vault,
+        // insurance, c_tot, rent and h-lock counters; the account's and the used counterparty's
+        // capital, pnl, fee credits, lock, loss record, close progress and every active leg; every
+        // asset the account holds a leg on: A, OI, B, epochs, side modes, booked loss) is
+        // fingerprinted here. A `NonProgress` from the close below that finds any of it moved is
+        // returned as `InvalidLeg`, so no caller (the wrapper's tag 5 commits a `NonProgress`
+        // crank's refresh) can ever commit a value-moving close as a refusal. Defence in depth
+        // behind the preflight and the late check; release builds check it too.
+        let refusal_fingerprint = if s1a_fault(S1A_FAULT_NO_REFUSAL_FINGERPRINT) {
+            None
+        } else {
+            Some(self.s1a_refusal_fingerprint(
+                &account.as_view(),
+                counterparty.as_ref().map(|c| c.as_view()).as_ref(),
+            )?)
+        };
+        let result = self.liquidate_account_close_not_atomic(
+            account,
+            counterparty.as_mut().map(|c| &mut **c),
+            request,
+            enforce_s1a,
+            config,
+            fee_bps,
+            cert,
+            before_score,
+            leg_slot,
+            leg,
+        );
+        if let (Err(V16Error::NonProgress), Some(before)) = (&result, refusal_fingerprint) {
+            if self.s1a_refusal_fingerprint(
+                &account.as_view(),
+                counterparty.as_ref().map(|c| c.as_view()).as_ref(),
+            )? != before
+            {
+                return Err(V16Error::InvalidLeg);
+            }
+        }
+        result
+    }
+
+    /// RC14 7: FNV-1a 64 over the state a refused liquidation close must not move (see
+    /// `liquidate_account_inner_not_atomic`). Read-only; bounded by the active leg count.
+    fn s1a_refusal_fingerprint(
+        &self,
+        account: &PortfolioV16View<'_>,
+        counterparty: Option<&PortfolioV16View<'_>>,
+    ) -> V16Result<u64> {
+        let mut h = S1aFnv64::new();
+        h.bytes(bytemuck::bytes_of(&*self.header));
+        h.account(account)?;
+        if let Some(cp) = counterparty {
+            h.account(cp)?;
+        }
+        let bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            if active_bitmap_get(bitmap, slot) {
+                let leg = account.header.legs[slot].try_to_runtime()?;
+                let market = self
+                    .markets
+                    .get(leg.asset_index as usize)
+                    .ok_or(V16Error::InvalidLeg)?;
+                h.bytes(bytemuck::bytes_of(&market.engine.asset));
+            }
+            slot += 1;
+        }
+        Ok(h.0)
+    }
+
+    /// RC24 1: the engine-selected size of a liquidation close of `leg` (`close_q`, signed
+    /// `close_delta`), or `None` when nothing may be closed (the close refuses `NonProgress`).
+    /// The one sizing rule for the close itself (`liquidate_account_close_not_atomic`, on the
+    /// refreshed account and its cert) and for the crank's leg selector (on committed state).
+    /// FIX E3 (upstream #92): close just enough to restore maintenance health when a healthy
+    /// partial close exists, otherwise the whole leg; capped by the unilateral close capacity.
+    /// haircut-order fix B: sized against `liquidation_equity`, the same equity the trigger read
+    /// (`account_liquidation_equity`; the selector computes it once for all legs). Read-only.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidation_close_size(
+        &self,
+        account: &PortfolioV16View<'_>,
+        asset_index: usize,
+        leg: PortfolioLegV16,
+        config: V16Config,
+        fee_bps: u64,
+        cert: HealthCertV16,
+        liquidation_equity: i128,
+    ) -> V16Result<Option<(u128, i128)>> {
+        let asset = self.asset_state(asset_index)?;
         let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
-        // FIX E3 (upstream #92): liquidation size is engine-selected -- close
-        // just enough to restore maintenance health when a healthy partial
-        // close exists, otherwise close the leg fully. `.min` below is
-        // defense in depth: `liquidation_engine_close_request_q` already
-        // returns a value in `[1, account_effective_q]`.
-        // haircut-order fix B: size the close against the same equity the trigger read, so a
-        // partial close stops where the in-flight-backed account is healthy again.
         let sizing_cert = HealthCertV16 {
-            certified_equity: self.account_liquidation_equity(&account.as_view())?,
+            certified_equity: liquidation_equity,
             ..cert
         };
         let close_request_q = liquidation_engine_close_request_q(
@@ -25845,13 +26597,92 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             asset.raw_oracle_target_price,
             fee_bps,
         )?;
-        let close_budget =
-            close_request_q.min(self.unilateral_close_capacity(request.asset_index, leg)?);
+        // `.min` is defence in depth: the request is already in `[1, account_effective_q]`.
+        let close_budget = close_request_q.min(self.unilateral_close_capacity(asset_index, leg)?);
         if close_budget == 0 {
-            return Err(V16Error::NonProgress);
+            return Ok(None);
         }
-        let (close_q, close_delta) =
-            V16Core::kernel_reduce_position_delta(leg.basis_pos_q, leg.side, close_budget)?;
+        Ok(Some(V16Core::kernel_reduce_position_delta(
+            leg.basis_pos_q,
+            leg.side,
+            close_budget,
+        )?))
+    }
+
+    /// RC24 1 (CU): whether `liquidation_close_size` would close at least `threshold_q`
+    /// (`threshold_q >= 1`; `0` asks only whether it closes anything): the request reaches it
+    /// (`liquidation_engine_close_request_reaches`, no binary search) and so do the unilateral
+    /// close capacity and the leg's basis. For the crank's leg selector. Read-only.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidation_close_size_reaches(
+        &self,
+        account: &PortfolioV16View<'_>,
+        asset_index: usize,
+        leg: PortfolioLegV16,
+        config: V16Config,
+        fee_bps: u64,
+        cert: HealthCertV16,
+        liquidation_equity: i128,
+        threshold_q: u128,
+    ) -> V16Result<bool> {
+        let threshold_q = threshold_q.max(1);
+        let asset = self.asset_state(asset_index)?;
+        let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
+        if self.unilateral_close_capacity(asset_index, leg)? < threshold_q
+            || leg.basis_pos_q.unsigned_abs() < threshold_q
+        {
+            return Ok(false);
+        }
+        liquidation_engine_close_request_reaches(
+            config,
+            HealthCertV16 {
+                certified_equity: liquidation_equity,
+                ..cert
+            },
+            account.header.capital.get(),
+            account.header.pnl.get(),
+            leg.side,
+            account_effective_q,
+            asset.effective_price,
+            asset.raw_oracle_target_price,
+            fee_bps,
+            threshold_q,
+        )
+    }
+
+    /// The close of `liquidate_account_inner_not_atomic` after the account (and the used
+    /// counterparty) are refreshed and certified. Split out only so the caller can compare the
+    /// refused-plan fingerprint around it (RC14 7); the body is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidate_account_close_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        mut counterparty: Option<&mut PortfolioV16ViewMut<'_>>,
+        request: LiquidationRequestV16,
+        enforce_s1a: bool,
+        config: V16Config,
+        fee_bps: u64,
+        cert: HealthCertV16,
+        before_score: RiskScoreV16,
+        leg_slot: usize,
+        leg: PortfolioLegV16,
+    ) -> V16Result<LiquidationOutcomeV16> {
+        let asset = self.asset_state(request.asset_index)?;
+        let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
+        // RC24 1: the size comes from `liquidation_close_size`, which the crank's leg selector
+        // also uses, so the selector's matched/admitted preference is read at this exact size.
+        let Some((close_q, close_delta)) = self.liquidation_close_size(
+            &account.as_view(),
+            request.asset_index,
+            leg,
+            config,
+            fee_bps,
+            cert,
+            self.account_liquidation_equity(&account.as_view())?,
+        )?
+        else {
+            return Err(V16Error::NonProgress);
+        };
         if self.position_delta_touches_pending_domain_loss_barrier(
             &account.as_view(),
             request.asset_index,
@@ -25907,6 +26738,58 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             close_q == account_effective_q,
             active_bitmap_is_empty(remaining_active_bitmap),
         );
+        // RC1 (council port74d r1 HIGH 1 + HIGH 2), A1-04 / Lean 74d0e1b S1(a)
+        // (`require (mode == 1 || shortfall > 0)`): decide admission HERE, read-only, before the
+        // first value mutation of this close (locked pre-charge, fee, principal, insurance, B,
+        // position). A refused close then moves nothing, as a failed Lean `require` reverts the
+        // step; the wrapper's crank commits only the account's refresh and its own accrual (tag 5,
+        // wrapper #837: a refused plan that moved a position reverts). Admitted iff
+        // - the unilateral close is admitted (`kernel_s1a_unilateral_close_admitted`) with
+        //   `bankrupt` = the CLOSED LEG's own loss domain is short (Lean per-leg `shortfall > 0`,
+        //   `kernel_s1a_closed_leg_own_shortfall`), not "the account is locked"; or
+        // - the bound counterparty will take the close (Lean mode 1, the analogue of a takeover):
+        //   a clean close of an unlocked account (unchanged), or a locked account's close of a leg
+        //   whose own domain is not short (it books nothing to this market, so it may not cut this
+        //   market's `A` either).
+        // `closed_leg_own_short` replaces the old account-level `locked || residual` input below.
+        let closed_leg_own_short =
+            self.s1a_closed_leg_own_shortfall(&account.as_view(), closed_leg_loss_domain)?;
+        let pre_fee_pnl = account.header.pnl.get();
+        let pre_fee_capital = account.header.capital.get();
+        // The fee is charged from capital only (`kernel_charge_account_fee`, never on `pnl < 0`), so
+        // the residual after principal is fixed before the fee, as Lean's `shortfall` is.
+        let clean_unlocked = !locked
+            && liquidation_uncovered_loss_after_principal(pre_fee_pnl, pre_fee_capital) == 0;
+        // An unlocked close that leaves uncovered loss beside open risk declares Recovery below and
+        // never reduces a position: S1(a) does not apply to it (unchanged path).
+        let unlocked_declares_recovery = !locked
+            && uncovered_loss_remains_with_open_risk(
+                pre_fee_pnl,
+                pre_fee_capital,
+                remaining_active_bitmap,
+            );
+        let locked_not_own = enforce_s1a && locked && !closed_leg_own_short;
+        let matched_possible = match counterparty.as_ref() {
+            Some(cp) if clean_unlocked || locked_not_own => self.matched_close_possible(
+                &account.as_view(),
+                &cp.as_view(),
+                request.asset_index,
+                close_q,
+            )?,
+            _ => false,
+        };
+        if enforce_s1a
+            && !matched_possible
+            && !unlocked_declares_recovery
+            && !s1a_fault(S1A_FAULT_SKIP_PREFLIGHT)
+        {
+            self.require_s1a_unilateral_close_admitted(
+                request.asset_index,
+                leg.side,
+                close_q,
+                closed_leg_own_short,
+            )?;
+        }
         // A locked account's charge of its recorded loss domain at that leg's full close never
         // declares Recovery: if the domain cannot absorb the whole deficit in one step (or its
         // asset is no longer live-reducible), charge it as far as it can (insurance, then B on its
@@ -25967,8 +26850,42 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                         }
                     }
                 }
-                self.reduce_position(account, request.asset_index, close_q)?;
+                // RC1 HIGH 2: a locked close of a leg whose own domain is not short goes to the
+                // bound counterparty when it can take it (Lean mode 1); else it is the unilateral
+                // close the preflight above admitted (asset already reduce-only, or a full drain).
+                let matched = match counterparty.as_mut() {
+                    Some(cp) if locked_not_own && matched_possible => {
+                        self.try_reduce_position_matched(account, cp, request.asset_index, close_q)?
+                    }
+                    _ => false,
+                };
+                // RC9 2: the preflight and this path must agree. A disagreement is reported as
+                // `InvalidLeg` (never `NonProgress`), so no caller can commit a close that already
+                // moved value as if it were a refusal. Release builds check it too.
+                if matched != (locked_not_own && matched_possible) {
+                    return Err(V16Error::InvalidLeg);
+                }
+                if !matched {
+                    if enforce_s1a {
+                        // Late check, same predicate as the preflight (defence in depth). It runs
+                        // after the locked pre-charge, so it fails with `InvalidLeg`, not
+                        // `NonProgress`: a caller reverts it instead of committing it as a refusal.
+                        self.require_s1a_unilateral_close_admitted_late(
+                            request.asset_index,
+                            leg.side,
+                            close_q,
+                            closed_leg_own_short,
+                        )?;
+                    }
+                    self.reduce_position(account, request.asset_index, close_q)?;
+                }
                 self.certify_account_after_local_settlement_with_price_override(account, None)?;
+                if matched {
+                    if let Some(cp) = counterparty.as_mut() {
+                        self.certify_account_after_local_settlement_with_price_override(cp, None)?;
+                        self.validate_account_audit_scan(&cp.as_view())?;
+                    }
+                }
                 self.begin_zero_oi_residue_resets(request.asset_index)?;
                 self.validate_liquidation_progress_from_score(before_score, &account.as_view())?;
                 self.validate_shape_audit_scan()?;
@@ -26110,9 +27027,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // bigtest finding 2: a clean (non-bankrupt, unlocked) close is matched against the
         // caller-bound counterparty when it can take it, so no `A` factor moves and the asset
         // does not enter ADL reduce-only; otherwise the unilateral (quantity-ADL) close.
+        // RC1: also a locked account's close of a leg whose own domain is not short (it books
+        // nothing here: no residual after principal), when the preflight found the counterparty
+        // able to take it.
         let matched = match counterparty.as_mut() {
             Some(cp)
-                if !locked
+                if (!locked || (locked_not_own && matched_possible))
                     && gross_bankruptcy_residual == 0
                     && insurance_used == 0
                     && booked == 0
@@ -26123,6 +27043,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             _ => false,
         };
         if !matched {
+            // A1-04 / Lean 74d0e1b S1(a) (`require (mode == 1 || shortfall > 0)`): a clean
+            // (solvent) close the counterparty could not take may not lower the opposite side's
+            // `A` from unit; only a close that books a bankruptcy residual (or one already inside
+            // an ADL episode / draining the opposite side) is the mode-0 unilateral cut.
+            // RC1: admission was decided by the preflight before the fee; this late check is the
+            // same predicate on the same `A`/OI (nothing above moved them) and cannot fire unless
+            // the preflight and this path disagree.
+            // RC9 2: release-build checks, after the fee: `InvalidLeg`, never `NonProgress`, so a
+            // caller can never commit a fee-moving close as a refusal.
+            if enforce_s1a && matched_possible && gross_bankruptcy_residual == 0 {
+                return Err(V16Error::InvalidLeg);
+            }
+            if enforce_s1a {
+                self.require_s1a_unilateral_close_admitted_late(
+                    request.asset_index,
+                    leg.side,
+                    close_q,
+                    closed_leg_own_short,
+                )?;
+            }
             self.reduce_position(account, request.asset_index, close_q)?;
         }
         self.certify_account_after_local_settlement_with_price_override(account, None)?;
@@ -26163,6 +27103,30 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         account: &mut PortfolioV16ViewMut<'_>,
         request: RebalanceRequestV16,
     ) -> V16Result<RebalanceOutcomeV16> {
+        self.rebalance_reduce_position_inner_not_atomic(account, request, true)
+    }
+
+    /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`, refused on `target_os = "solana"`):
+    /// `rebalance_reduce_position_not_atomic` without the A1-04 / Lean 74d0e1b S1(a) admission
+    /// check. Suites that need an ADL state as a FIXTURE (ADL rounding, residue, certificate
+    /// epochs, lien rosters) build it with this; every other line is the production close.
+    /// Production reaches the same unilateral close for bankruptcies, inside an ADL episode and
+    /// for a full drain. S1(a) itself is pinned by `tests/a104_s1a_bankruptcy_only_adl.rs`.
+    #[cfg(feature = "s1a-exempt-test-support")]
+    pub fn rebalance_reduce_position_s1a_exempt_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: RebalanceRequestV16,
+    ) -> V16Result<RebalanceOutcomeV16> {
+        self.rebalance_reduce_position_inner_not_atomic(account, request, false)
+    }
+
+    fn rebalance_reduce_position_inner_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        request: RebalanceRequestV16,
+        enforce_s1a: bool,
+    ) -> V16Result<RebalanceOutcomeV16> {
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Err(V16Error::LockActive);
         }
@@ -26172,6 +27136,32 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::InvalidConfig);
         }
         self.require_asset_live_reducible(request.asset_index)?;
+        // RC1 (council port74d r1 HIGH 1): a refusal moves nothing. Decide S1(a) on the committed
+        // leg BEFORE the settlement below writes the account. Settlement moves no `A` and no OI,
+        // so when the committed leg is current this is the late check's decision; a leg the
+        // settlement would still change (any error here) is left to the late check.
+        if enforce_s1a {
+            if let Ok(leg) = Self::active_leg_for_asset(&account.as_view(), request.asset_index) {
+                if leg.active {
+                    if let Ok(cap) = self.unilateral_close_capacity(request.asset_index, leg) {
+                        if let Ok((q, _)) = V16Core::kernel_reduce_position_delta(
+                            leg.basis_pos_q,
+                            leg.side,
+                            request.reduce_q.min(cap),
+                        ) {
+                            if q != 0 {
+                                self.require_s1a_unilateral_close_admitted(
+                                    request.asset_index,
+                                    leg.side,
+                                    q,
+                                    false,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.settle_account_side_effects_not_atomic(account, PUBLIC_B_CHUNK_ATOMS)?;
         self.certify_account_after_local_settlement_with_price_override(account, None)?;
         let before_score = self.risk_score_unchecked(&account.as_view())?;
@@ -26193,6 +27183,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             reduce_delta,
         )? {
             return Err(V16Error::LockActive);
+        }
+        // A1-04 / Lean 74d0e1b S1(a): the owner's unilateral reduce is never a bankruptcy close
+        // (Lean has no unilateral solvent close; owner exits are bilateral trades), so at unit
+        // `A` it may not leave the opposite side haircut. Close through the matcher instead.
+        if enforce_s1a {
+            self.require_s1a_unilateral_close_admitted(
+                request.asset_index,
+                leg.side,
+                reduce_q,
+                false,
+            )?;
         }
         self.reduce_position(account, request.asset_index, reduce_q)?;
         // The entry validation and canonical reduction establish the core preconditions. The
@@ -33228,6 +34229,96 @@ pub fn kani_risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
     risk_notional_ceil(abs_pos_q, price)
 }
 
+// RC14 7: test-only fault injection for the S1(a) defence layers (preflight, late check,
+// preflight/close agreement, refused-plan fingerprint), so each layer can be driven end to end
+// with the others switched off. Every switch is off unless a test sets it on its own thread
+// (feature `s1a-exempt-test-support`, which `compile_error!`s on `target_os = "solana"`); without
+// the feature `s1a_fault` is the constant `false`.
+const S1A_FAULT_SKIP_PREFLIGHT: u8 = 1;
+const S1A_FAULT_LATE_CHECK_AS_NONPROGRESS: u8 = 2;
+const S1A_FAULT_NO_REFUSAL_FINGERPRINT: u8 = 4;
+const S1A_FAULT_MATCHED_CLOSE_DECLINES: u8 = 8;
+
+#[inline(always)]
+fn s1a_fault(flag: u8) -> bool {
+    #[cfg(feature = "s1a-exempt-test-support")]
+    {
+        s1a_fault_injection::is_on(flag)
+    }
+    #[cfg(not(feature = "s1a-exempt-test-support"))]
+    {
+        let _ = flag;
+        false
+    }
+}
+
+/// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`): per-thread switches that disable or
+/// falsify one S1(a) defence layer (RC14 7). `set` takes the OR of the constants below; `clear`
+/// switches everything back off. Tests that set a switch must clear it before they return.
+#[cfg(feature = "s1a-exempt-test-support")]
+pub mod s1a_fault_injection {
+    /// Skip the read-only S1(a) preflight of a liquidation close.
+    pub const SKIP_PREFLIGHT: u8 = super::S1A_FAULT_SKIP_PREFLIGHT;
+    /// The late S1(a) check refuses with `NonProgress` instead of `InvalidLeg` (the r1 bug shape).
+    pub const LATE_CHECK_AS_NONPROGRESS: u8 = super::S1A_FAULT_LATE_CHECK_AS_NONPROGRESS;
+    /// Do not compare the refused-plan fingerprint.
+    pub const NO_REFUSAL_FINGERPRINT: u8 = super::S1A_FAULT_NO_REFUSAL_FINGERPRINT;
+    /// The matched close declines although its preflight said it would take the close.
+    pub const MATCHED_CLOSE_DECLINES: u8 = super::S1A_FAULT_MATCHED_CLOSE_DECLINES;
+
+    std::thread_local! {
+        static FAULTS: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+    }
+
+    pub fn set(flags: u8) {
+        FAULTS.with(|f| f.set(flags));
+    }
+
+    pub fn clear() {
+        set(0);
+    }
+
+    pub(crate) fn is_on(flag: u8) -> bool {
+        FAULTS.with(|f| f.get() & flag != 0)
+    }
+}
+
+/// RC14 7: FNV-1a 64 for `s1a_refusal_fingerprint` (change detection inside one call, not a
+/// commitment: the inputs are engine state, never attacker-chosen preimages).
+struct S1aFnv64(u64);
+
+impl S1aFnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        for x in b {
+            self.0 = (self.0 ^ u64::from(*x)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn account(&mut self, a: &PortfolioV16View<'_>) -> V16Result<()> {
+        let h = &*a.header;
+        self.bytes(bytemuck::bytes_of(&h.capital));
+        self.bytes(bytemuck::bytes_of(&h.pnl));
+        self.bytes(bytemuck::bytes_of(&h.fee_credits));
+        self.bytes(bytemuck::bytes_of(&h.liquidation_lock));
+        self.bytes(bytemuck::bytes_of(&h.loss_provenance));
+        self.bytes(bytemuck::bytes_of(&h.close_progress));
+        self.bytes(bytemuck::bytes_of(&h.active_bitmap));
+        let bitmap = h.active_bitmap.map(V16PodU64::get);
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            if active_bitmap_get(bitmap, slot) {
+                self.bytes(bytemuck::bytes_of(&h.legs[slot]));
+            }
+            slot += 1;
+        }
+        Ok(())
+    }
+}
+
 /// audit3 C2: may the liquidation's matched close use this counterparty? Only when its refresh
 /// certified it AND its equity at the mark is computable and nonnegative. A bankrupt (or
 /// uncomputable) counterparty falls back to the unilateral close. Pure and infallible, a Kani
@@ -36092,5 +37183,87 @@ mod rent_not_kf_cohort_tests {
                 "an older K/F epoch is not current"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rc24_close_request_reaches_tests {
+    use super::*;
+
+    /// RC24 1 (CU): the selector's one-evaluation threshold test agrees with the close path's
+    /// binary search on every threshold, over a grid of sizes, equities, margins and fees
+    /// (including the absolute maintenance floor and the full-close cases).
+    #[test]
+    fn rc24_close_request_reaches_agrees_with_the_search() {
+        let mut compared = 0u64;
+        let mut partial = 0u64;
+        for &(mm_bps, min_mm) in &[(1_000u64, 80u128), (500, 0), (1_000, 500), (250, 7)] {
+            for &(fee_bps, fee_cap) in &[(0u64, 0u128), (800, 1_000), (50, 30)] {
+                let mut config = V16Config::public_user_fund(1, 0, 1);
+                config.maintenance_margin_bps = mm_bps;
+                config.initial_margin_bps = mm_bps;
+                config.min_nonzero_mm_req = min_mm;
+                config.min_nonzero_im_req = min_mm + 1;
+                config.liquidation_fee_bps = fee_bps;
+                config.liquidation_fee_cap = fee_cap.max(config.min_liquidation_abs);
+                config.max_price_move_bps_per_slot = 1;
+                for &old_abs_q in &[1u128, 2, 37, 1_000, 4_096] {
+                    for &price in &[POS_SCALE as u64, (POS_SCALE / 3) as u64] {
+                        let maintenance = (old_abs_q * mm_bps as u128 / 10_000).max(min_mm);
+                        for equity in [-5i128, 0, 1, 10, 40, 79, 99, 150, 400] {
+                            for &(capital, pnl) in &[(400u128, 0i128), (10, 0), (400, -3)] {
+                                let cert = HealthCertV16 {
+                                    certified_equity: equity,
+                                    certified_maintenance_req: maintenance,
+                                    certified_liq_deficit: maintenance
+                                        .saturating_sub(equity.max(0) as u128),
+                                    valid: true,
+                                    ..HealthCertV16::default()
+                                };
+                                for side in [SideV16::Long, SideV16::Short] {
+                                    let Ok(request) = liquidation_engine_close_request_q(
+                                        config, cert, capital, pnl, side, old_abs_q, price, price,
+                                        fee_bps,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if request < old_abs_q {
+                                        partial += 1;
+                                    }
+                                    for threshold_q in 0..=old_abs_q.min(300) + 1 {
+                                        let reaches = liquidation_engine_close_request_reaches(
+                                            config,
+                                            cert,
+                                            capital,
+                                            pnl,
+                                            side,
+                                            old_abs_q,
+                                            price,
+                                            price,
+                                            fee_bps,
+                                            threshold_q,
+                                        )
+                                        .expect(
+                                            "the threshold test reads only what the search read",
+                                        );
+                                        assert_eq!(
+                                            reaches,
+                                            request >= threshold_q,
+                                            "mm {mm_bps}/{min_mm} fee {fee_bps}/{fee_cap} q {old_abs_q} price {price} equity {equity} capital {capital} pnl {pnl} {side:?} request {request} threshold {threshold_q}"
+                                        );
+                                        compared += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "grid compared {compared}");
+        assert!(
+            partial > 50,
+            "grid reached the partial search {partial} times"
+        );
     }
 }

@@ -187,7 +187,7 @@ fn crank_atomic(
     let out = {
         let mut m = MarketGroupV16ViewMut::new(header, markets);
         let mut v = PortfolioV16ViewMut::new(who);
-        m.permissionless_crank_not_atomic(&mut v, req)
+        m.permissionless_crank_s1a_exempt_not_atomic(&mut v, req)
     };
     match out {
         Ok(_) => Ok(()),

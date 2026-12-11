@@ -162,7 +162,7 @@ impl W {
     }
     fn liquidate(&mut self, a: &mut PortfolioAccountV16Account, i: usize) -> Result<LiquidationOutcomeV16, V16Error> {
         self.view()
-            .liquidate_account_not_atomic(&mut PortfolioV16ViewMut::new(a), LiquidationRequestV16 { asset_index: i })
+            .liquidate_account_s1a_exempt_not_atomic(&mut PortfolioV16ViewMut::new(a), LiquidationRequestV16 { asset_index: i })
     }
     fn insurance_into(&mut self, domain: usize, amt: u128) {
         self.view().deposit_domain_insurance_not_atomic(domain, amt).unwrap();

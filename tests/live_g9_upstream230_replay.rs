@@ -197,15 +197,18 @@ impl World {
 
     fn liquidate(&mut self, i: usize, asset: usize) -> V16Result<()> {
         self.on(i, |m, a| {
-            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: asset })
-                .map(|_| ())
+            m.liquidate_account_s1a_exempt_not_atomic(
+                a,
+                LiquidationRequestV16 { asset_index: asset },
+            )
+            .map(|_| ())
         })
     }
 
     /// Owner-authorised unilateral reduction.
     fn reduce(&mut self, i: usize, asset: usize, units: u128) -> V16Result<()> {
         self.on(i, |m, a| {
-            m.rebalance_reduce_position_not_atomic(
+            m.rebalance_reduce_position_s1a_exempt_not_atomic(
                 a,
                 RebalanceRequestV16 {
                     asset_index: asset,
@@ -243,6 +246,33 @@ impl World {
                 funding_rate_e9: 0,
             }];
             m.permissionless_auto_crank_not_atomic(
+                a,
+                AutoCrankWorkV16 {
+                    now_slot,
+                    observations: &observations,
+                    resolved_close_fee_rate_per_slot: 0,
+                },
+            )
+        })
+    }
+
+    /// `crank` through the S1(a)-exempt auto-crank (feature `s1a-exempt-test-support`): for the
+    /// lien / expiry liveness cases below, whose liquidation is a CLEAN unmatched close (A1-04,
+    /// Lean 74d0e1b: production refuses it unless the bound vault LP takes it).
+    fn crank_s1a_exempt(
+        &mut self,
+        i: usize,
+        now_slot: u64,
+        asset: usize,
+        price: u64,
+    ) -> V16Result<AutoCrankResultV16> {
+        self.on(i, |m, a| {
+            let observations = [AutoCrankObservationV16 {
+                asset_index: asset,
+                effective_price: price,
+                funding_rate_e9: 0,
+            }];
+            m.permissionless_auto_crank_s1a_exempt_not_atomic(
                 a,
                 AutoCrankWorkV16 {
                     now_slot,
@@ -596,7 +626,7 @@ fn g9_livefix_l2_mirrored_losing_long_is_liquidated_by_the_public_crank() {
     // L (long, 10 x 75: equity 350 < maintenance 375) through the public crank only
     let mut liquidated = false;
     for step in 0..6 {
-        let r = w.crank(1, now, 0, 75);
+        let r = w.crank_s1a_exempt(1, now, 0, 75);
         eprintln!("L2 step {step}: {:?}", r.as_ref().map(|x| (x.selected, x.outcome)));
         let r = r.unwrap_or_else(|e| panic!("public crank refused the losing long: {e:?}"));
         if matches!(r.selected, AutoCrankPlanV16::Liquidate { .. }) {
@@ -644,7 +674,7 @@ fn g9_livefix_l3_lapsed_bucket_without_lien_needs_the_permissionless_expiry() {
     assert_eq!(w.bucket(1).status, BackingBucketStatusV16::Expired, "no lien: Expired, not Impaired");
     let mut progressed = false;
     for step in 0..6 {
-        let r = w.crank(1, now, 0, 121);
+        let r = w.crank_s1a_exempt(1, now, 0, 121);
         eprintln!("L3 step {step}: {:?}", r.as_ref().map(|x| (x.selected, x.outcome)));
         let r = r.unwrap_or_else(|e| panic!("public crank refused the losing short after expiry: {e:?}"));
         if matches!(r.selected, AutoCrankPlanV16::Liquidate { .. }) {

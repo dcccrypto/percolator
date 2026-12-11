@@ -273,7 +273,10 @@ fn two_episode_world_activated(market_slots: u32, activated: u32) -> World {
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut sv = PortfolioV16ViewMut::new(&mut short_thin);
         market
-            .liquidate_account_not_atomic(&mut sv, LiquidationRequestV16 { asset_index: 0 })
+            .liquidate_account_s1a_exempt_not_atomic(
+                &mut sv,
+                LiquidationRequestV16 { asset_index: 0 },
+            )
             .expect("permissionless liquidation (wrapper tag 5, action Liquidate)");
     }
     for l in longs.iter_mut() {
@@ -450,7 +453,7 @@ fn adl_world() -> (Header, Markets, PortfolioAccountV16Account, PortfolioAccount
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut v = PortfolioV16ViewMut::new(&mut l1);
         market
-            .rebalance_reduce_position_not_atomic(
+            .rebalance_reduce_position_s1a_exempt_not_atomic(
                 &mut v,
                 RebalanceRequestV16 {
                     asset_index: 0,
@@ -683,7 +686,7 @@ fn l2_wind_down_refuses_an_account_with_a_liquidation_deficit() {
         let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
         let mut v = PortfolioV16ViewMut::new(&mut l2);
         market
-            .rebalance_reduce_position_not_atomic(
+            .rebalance_reduce_position_s1a_exempt_not_atomic(
                 &mut v,
                 RebalanceRequestV16 {
                     asset_index: 0,
@@ -737,7 +740,7 @@ fn adl_shape_replay(n_long: usize, n_short: usize, a_long_target: f64, a_short_t
         let mut market = MarketGroupV16ViewMut::new(header, markets);
         let mut v = PortfolioV16ViewMut::new(a);
         market
-            .rebalance_reduce_position_not_atomic(
+            .rebalance_reduce_position_s1a_exempt_not_atomic(
                 &mut v,
                 RebalanceRequestV16 {
                     asset_index: 0,
@@ -903,7 +906,7 @@ proptest! {
             let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
             let mut v = PortfolioV16ViewMut::new(&mut accts[long_idx[0]]);
             market
-                .rebalance_reduce_position_not_atomic(&mut v, RebalanceRequestV16 { asset_index: 0, reduce_q: reduce })
+                .rebalance_reduce_position_s1a_exempt_not_atomic(&mut v, RebalanceRequestV16 { asset_index: 0, reduce_q: reduce })
                 .unwrap();
         }
         // Price path.

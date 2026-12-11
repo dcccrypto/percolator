@@ -205,15 +205,18 @@ impl World {
 
     fn liquidate(&mut self, i: usize, asset: usize) -> V16Result<()> {
         self.on(i, |m, a| {
-            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: asset })
-                .map(|_| ())
+            m.liquidate_account_s1a_exempt_not_atomic(
+                a,
+                LiquidationRequestV16 { asset_index: asset },
+            )
+            .map(|_| ())
         })
     }
 
     /// Owner-authorised unilateral reduction.
     fn reduce(&mut self, i: usize, asset: usize, units: u128) -> V16Result<()> {
         self.on(i, |m, a| {
-            m.rebalance_reduce_position_not_atomic(
+            m.rebalance_reduce_position_s1a_exempt_not_atomic(
                 a,
                 RebalanceRequestV16 {
                     asset_index: asset,

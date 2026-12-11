@@ -187,7 +187,7 @@ impl W {
         for i in 0..self.n {
             any |= self
                 .view()
-                .liquidate_account_not_atomic(
+                .liquidate_account_s1a_exempt_not_atomic(
                     &mut PortfolioV16ViewMut::new(a),
                     LiquidationRequestV16 { asset_index: i },
                 )
