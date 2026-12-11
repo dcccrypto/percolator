@@ -2031,9 +2031,9 @@ value mutation of the close (locked pre-charge, fee, principal, insurance, B, po
 is first refreshed (Lean settles the leg before its `require`); a refused liquidation leaves exactly that refresh
 (and, when a counterparty was offered and eligible, the counterparty's refresh), which any keeper may run, and nothing else: no fee, principal, insurance, B, position, `A` or OI (tests compare
 the whole state with a copy taken before the call, refreshed on the copy, never restored). The tag-5 crank plans
-`Liquidate` only on a refreshed account, so there the refusal changes no byte; the wrapper (percolator-prog#837)
-additionally reverts the crank if a refused Liquidate plan moved the account's capital, pnl, fee credits, legs or
-insurance. The late check stays as a hard check on the same predicate (defence in depth) plus a `debug_assert`.
+`Liquidate` on a certified account; the wrapper (percolator-prog#837) COMMITS the refresh a refused plan leaves
+(reverting it would keep the account K/F-stale and the asset loss-stale, refusing every open: A1-04 again) and
+reverts the crank only if a refused plan moved a position. The late check stays as a hard check on the same predicate (defence in depth) plus a `debug_assert`.
 Tag 44 decides S1(a) on the committed leg before its settlement writes the account (settlement moves no `A` or
 OI); the late check stays. Its refusal is also an instruction error, so the wrapper reverts that transaction.
 

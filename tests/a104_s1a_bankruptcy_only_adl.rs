@@ -949,8 +949,16 @@ proptest! {
 /// open, run tag 44, liquidate (matched and unilateral), hit bankruptcies and S1(a) refusals.
 #[test]
 fn a104_prop_coverage_is_not_vacuous() {
-    use proptest::test_runner::TestRunner;
-    let mut runner = TestRunner::new(prop_config());
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+    // Deterministic seed and a larger case count: the coverage floor must not depend on the CI
+    // run's random seed (run 48673905450 reached no fee-charging liquidation with a fresh seed).
+    let mut runner = TestRunner::new_with_rng(
+        ProptestConfig {
+            cases: 1024,
+            ..prop_config()
+        },
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
     let st = std::cell::RefCell::new(Stats::default());
     runner
         .run(&proptest::collection::vec(op_strategy(), 1..40), |ops| {

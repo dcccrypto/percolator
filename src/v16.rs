@@ -26221,8 +26221,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // (`require (mode == 1 || shortfall > 0)`): decide admission HERE, read-only, before the
         // first value mutation of this close (locked pre-charge, fee, principal, insurance, B,
         // position). A refused close then moves nothing, as a failed Lean `require` reverts the
-        // step; the wrapper's crank commits only its own accrual (tag 5, `Err(NonProgress) if
-        // market_accrual_performed`). Admitted iff
+        // step; the wrapper's crank commits only the account's refresh and its own accrual (tag 5,
+        // wrapper #837: a refused plan that moved a position reverts). Admitted iff
         // - the unilateral close is admitted (`kernel_s1a_unilateral_close_admitted`) with
         //   `bankrupt` = the CLOSED LEG's own loss domain is short (Lean per-leg `shortfall > 0`,
         //   `kernel_s1a_closed_leg_own_shortfall`), not "the account is locked"; or
