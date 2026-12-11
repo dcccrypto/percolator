@@ -36912,8 +36912,8 @@ mod rc24_close_request_reaches_tests {
                                 };
                                 for side in [SideV16::Long, SideV16::Short] {
                                     let Ok(request) = liquidation_engine_close_request_q(
-                                        config, cert, capital, pnl, side, old_abs_q, price,
-                                        price, fee_bps,
+                                        config, cert, capital, pnl, side, old_abs_q, price, price,
+                                        fee_bps,
                                     ) else {
                                         continue;
                                     };
@@ -36933,7 +36933,9 @@ mod rc24_close_request_reaches_tests {
                                             fee_bps,
                                             threshold_q,
                                         )
-                                        .expect("the threshold test reads only what the search read");
+                                        .expect(
+                                            "the threshold test reads only what the search read",
+                                        );
                                         assert_eq!(
                                             reaches,
                                             request >= threshold_q,
@@ -36949,6 +36951,9 @@ mod rc24_close_request_reaches_tests {
             }
         }
         assert!(compared > 10_000, "grid compared {compared}");
-        assert!(partial > 50, "grid reached the partial search {partial} times");
+        assert!(
+            partial > 50,
+            "grid reached the partial search {partial} times"
+        );
     }
 }
