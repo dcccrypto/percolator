@@ -22071,6 +22071,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                                         ),
                                         Ok(true)
                                     )
+                                    // RC14 6 (council rc-port74d-r3 note 6): the liquidation drops
+                                    // a counterparty that is underwater at the mark (audit3 C2) and
+                                    // falls back to the unilateral close, which S1(a) may refuse.
+                                    // Apply the same equity test on committed state, so an
+                                    // underwater LP cannot pin the crank on a leg it will not take
+                                    // and starve an admissible leg elsewhere.
+                                    && matched_close_counterparty_usable(
+                                        true,
+                                        cp.header.capital.get(),
+                                        cp.header.pnl.get(),
+                                        cp.header.fee_credits.get(),
+                                    )
                                 {
                                     liquidation_matched_flags[slot] = true;
                                 }
@@ -25807,6 +25819,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         bankrupt: bool,
     ) -> V16Result<()> {
         match self.require_s1a_unilateral_close_admitted(asset_index, closed_side, close_q, bankrupt) {
+            Err(V16Error::NonProgress) if s1a_fault(S1A_FAULT_LATE_CHECK_AS_NONPROGRESS) => {
+                Err(V16Error::NonProgress)
+            }
             Err(V16Error::NonProgress) => Err(V16Error::InvalidLeg),
             other => other,
         }
@@ -26084,6 +26099,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         asset_index: usize,
         close_q: u128,
     ) -> V16Result<bool> {
+        if s1a_fault(S1A_FAULT_MATCHED_CLOSE_DECLINES) {
+            return Ok(false);
+        }
         // RC1: one predicate for "can the counterparty take it", shared with the S1(a) preflight.
         if !self.matched_close_possible(
             &account.as_view(),
@@ -26200,6 +26218,93 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 counterparty = None;
             }
         }
+        // RC14 7 (council rc-port74d-r3 note 7): the engine's own refused-plan guard. Everything a
+        // refused close must leave as the refreshes above left it (the group header: vault,
+        // insurance, c_tot, rent and h-lock counters; the account's and the used counterparty's
+        // capital, pnl, fee credits, lock, loss record, close progress and every active leg; every
+        // asset the account holds a leg on: A, OI, B, epochs, side modes, booked loss) is
+        // fingerprinted here. A `NonProgress` from the close below that finds any of it moved is
+        // returned as `InvalidLeg`, so no caller (the wrapper's tag 5 commits a `NonProgress`
+        // crank's refresh) can ever commit a value-moving close as a refusal. Defence in depth
+        // behind the preflight and the late check; release builds check it too.
+        let refusal_fingerprint = if s1a_fault(S1A_FAULT_NO_REFUSAL_FINGERPRINT) {
+            None
+        } else {
+            Some(self.s1a_refusal_fingerprint(
+                &account.as_view(),
+                counterparty.as_ref().map(|c| c.as_view()).as_ref(),
+            )?)
+        };
+        let result = self.liquidate_account_close_not_atomic(
+            account,
+            counterparty.as_mut().map(|c| &mut **c),
+            request,
+            enforce_s1a,
+            config,
+            fee_bps,
+            cert,
+            before_score,
+            leg_slot,
+            leg,
+        );
+        if let (Err(V16Error::NonProgress), Some(before)) = (&result, refusal_fingerprint) {
+            if self.s1a_refusal_fingerprint(
+                &account.as_view(),
+                counterparty.as_ref().map(|c| c.as_view()).as_ref(),
+            )? != before
+            {
+                return Err(V16Error::InvalidLeg);
+            }
+        }
+        result
+    }
+
+    /// RC14 7: FNV-1a 64 over the state a refused liquidation close must not move (see
+    /// `liquidate_account_inner_not_atomic`). Read-only; bounded by the active leg count.
+    fn s1a_refusal_fingerprint(
+        &self,
+        account: &PortfolioV16View<'_>,
+        counterparty: Option<&PortfolioV16View<'_>>,
+    ) -> V16Result<u64> {
+        let mut h = S1aFnv64::new();
+        h.bytes(bytemuck::bytes_of(&*self.header));
+        h.account(account)?;
+        if let Some(cp) = counterparty {
+            h.account(cp)?;
+        }
+        let bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            if active_bitmap_get(bitmap, slot) {
+                let leg = account.header.legs[slot].try_to_runtime()?;
+                let market = self
+                    .markets
+                    .get(leg.asset_index as usize)
+                    .ok_or(V16Error::InvalidLeg)?;
+                h.bytes(bytemuck::bytes_of(&market.engine.asset));
+            }
+            slot += 1;
+        }
+        Ok(h.0)
+    }
+
+    /// The close of `liquidate_account_inner_not_atomic` after the account (and the used
+    /// counterparty) are refreshed and certified. Split out only so the caller can compare the
+    /// refused-plan fingerprint around it (RC14 7); the body is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidate_account_close_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        mut counterparty: Option<&mut PortfolioV16ViewMut<'_>>,
+        request: LiquidationRequestV16,
+        enforce_s1a: bool,
+        config: V16Config,
+        fee_bps: u64,
+        cert: HealthCertV16,
+        before_score: RiskScoreV16,
+        leg_slot: usize,
+        leg: PortfolioLegV16,
+    ) -> V16Result<LiquidationOutcomeV16> {
         let asset = self.asset_state(request.asset_index)?;
         let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
         // FIX E3 (upstream #92): liquidation size is engine-selected -- close
@@ -26326,7 +26431,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             )?,
             _ => false,
         };
-        if enforce_s1a && !matched_possible && !unlocked_declares_recovery {
+        if enforce_s1a
+            && !matched_possible
+            && !unlocked_declares_recovery
+            && !s1a_fault(S1A_FAULT_SKIP_PREFLIGHT)
+        {
             self.require_s1a_unilateral_close_admitted(
                 request.asset_index,
                 leg.side,
@@ -33491,6 +33600,96 @@ fn risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
 #[cfg(kani)]
 pub fn kani_risk_notional_ceil(abs_pos_q: u128, price: u64) -> V16Result<u128> {
     risk_notional_ceil(abs_pos_q, price)
+}
+
+// RC14 7: test-only fault injection for the S1(a) defence layers (preflight, late check,
+// preflight/close agreement, refused-plan fingerprint), so each layer can be driven end to end
+// with the others switched off. Every switch is off unless a test sets it on its own thread
+// (feature `s1a-exempt-test-support`, which `compile_error!`s on `target_os = "solana"`); without
+// the feature `s1a_fault` is the constant `false`.
+const S1A_FAULT_SKIP_PREFLIGHT: u8 = 1;
+const S1A_FAULT_LATE_CHECK_AS_NONPROGRESS: u8 = 2;
+const S1A_FAULT_NO_REFUSAL_FINGERPRINT: u8 = 4;
+const S1A_FAULT_MATCHED_CLOSE_DECLINES: u8 = 8;
+
+#[inline(always)]
+fn s1a_fault(flag: u8) -> bool {
+    #[cfg(feature = "s1a-exempt-test-support")]
+    {
+        s1a_fault_injection::is_on(flag)
+    }
+    #[cfg(not(feature = "s1a-exempt-test-support"))]
+    {
+        let _ = flag;
+        false
+    }
+}
+
+/// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`): per-thread switches that disable or
+/// falsify one S1(a) defence layer (RC14 7). `set` takes the OR of the constants below; `clear`
+/// switches everything back off. Tests that set a switch must clear it before they return.
+#[cfg(feature = "s1a-exempt-test-support")]
+pub mod s1a_fault_injection {
+    /// Skip the read-only S1(a) preflight of a liquidation close.
+    pub const SKIP_PREFLIGHT: u8 = super::S1A_FAULT_SKIP_PREFLIGHT;
+    /// The late S1(a) check refuses with `NonProgress` instead of `InvalidLeg` (the r1 bug shape).
+    pub const LATE_CHECK_AS_NONPROGRESS: u8 = super::S1A_FAULT_LATE_CHECK_AS_NONPROGRESS;
+    /// Do not compare the refused-plan fingerprint.
+    pub const NO_REFUSAL_FINGERPRINT: u8 = super::S1A_FAULT_NO_REFUSAL_FINGERPRINT;
+    /// The matched close declines although its preflight said it would take the close.
+    pub const MATCHED_CLOSE_DECLINES: u8 = super::S1A_FAULT_MATCHED_CLOSE_DECLINES;
+
+    std::thread_local! {
+        static FAULTS: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+    }
+
+    pub fn set(flags: u8) {
+        FAULTS.with(|f| f.set(flags));
+    }
+
+    pub fn clear() {
+        set(0);
+    }
+
+    pub(crate) fn is_on(flag: u8) -> bool {
+        FAULTS.with(|f| f.get() & flag != 0)
+    }
+}
+
+/// RC14 7: FNV-1a 64 for `s1a_refusal_fingerprint` (change detection inside one call, not a
+/// commitment: the inputs are engine state, never attacker-chosen preimages).
+struct S1aFnv64(u64);
+
+impl S1aFnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        for x in b {
+            self.0 = (self.0 ^ u64::from(*x)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn account(&mut self, a: &PortfolioV16View<'_>) -> V16Result<()> {
+        let h = &*a.header;
+        self.bytes(bytemuck::bytes_of(&h.capital));
+        self.bytes(bytemuck::bytes_of(&h.pnl));
+        self.bytes(bytemuck::bytes_of(&h.fee_credits));
+        self.bytes(bytemuck::bytes_of(&h.liquidation_lock));
+        self.bytes(bytemuck::bytes_of(&h.loss_provenance));
+        self.bytes(bytemuck::bytes_of(&h.close_progress));
+        self.bytes(bytemuck::bytes_of(&h.active_bitmap));
+        let bitmap = h.active_bitmap.map(V16PodU64::get);
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            if active_bitmap_get(bitmap, slot) {
+                self.bytes(bytemuck::bytes_of(&h.legs[slot]));
+            }
+            slot += 1;
+        }
+        Ok(())
+    }
 }
 
 /// audit3 C2: may the liquidation's matched close use this counterparty? Only when its refresh

@@ -9,6 +9,10 @@
 
 extern crate alloc;
 
+// RC14 7: `s1a_fault_injection` keeps its switches per test thread.
+#[cfg(feature = "s1a-exempt-test-support")]
+extern crate std;
+
 #[cfg(kani)]
 extern crate kani;
 
@@ -17,6 +21,10 @@ extern crate kani;
 compile_error!(
     "feature `s1a-exempt-test-support` is test support only; never build a program with it"
 );
+
+// RC14 7: test-only S1(a) fault switches (feature `s1a-exempt-test-support`).
+#[cfg(all(not(kani), feature = "s1a-exempt-test-support"))]
+pub use v16::s1a_fault_injection;
 
 pub const POS_SCALE: u128 = 1_000_000;
 pub const ADL_ONE: u128 = 1_000_000_000_000_000;

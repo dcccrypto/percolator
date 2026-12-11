@@ -902,3 +902,292 @@ fn rc9_crank_prefers_the_leg_the_bound_counterparty_can_take() {
         );
     }
 }
+
+// =============================================================================================
+// RC14 6 (council rc-port74d-r3 note 6): the crank's "matched" preference also requires the
+// bound counterparty to be usable (`matched_close_counterparty_usable`: equity >= 0 at the mark)
+// =============================================================================================
+
+fn equity(a: &Acct) -> i128 {
+    a.capital.get() as i128 + a.pnl.get() - a.fee_credits.get().unsigned_abs() as i128
+}
+
+/// Account 0 long asset 0 (vs 1) and long asset 1 (vs 2); account 3 long asset 1 (vs 2). Asset 0
+/// falls (account 0's loss is asset 0's), asset 1 rises until account 2 (single short leg on asset
+/// 1, the bound counterparty) is underwater. Returns once account 0 is locked and short on asset
+/// 0's domain and account 2 has negative equity, both refreshed.
+fn underwater_cp_world(dep0: u128, dep2: u128) -> Option<W2> {
+    let q = POS_SCALE;
+    let mut w = W2::new(
+        band_cfg(2),
+        &[dep0, 50_000_000, dep2, 50_000_000, 50_000_000, 50_000_000],
+        2,
+    );
+    w.trade(0, 0, 1, q).ok()?;
+    w.trade(1, 0, 2, q).ok()?;
+    w.trade(1, 3, 2, q).ok()?;
+    w.refresh(0).ok()?;
+    for _ in 0..80 {
+        w.now += 1;
+        w.step_price(0, 1);
+        w.step_price(1, P0 * 2);
+        let _ = w.refresh(0);
+        let _ = w.refresh(2);
+        let a = &w.accounts[0];
+        let cp = &w.accounts[2];
+        if a.liquidation_lock != 0
+            && a.pnl.get() < 0
+            && a.pnl.get().unsigned_abs() > a.capital.get()
+            && cp.liquidation_lock == 0
+            && equity(cp) < 0
+        {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// RED on 8122d571: the bound counterparty (account 2, bound to asset 1) is underwater, so the
+/// liquidation drops it and falls back to the unilateral close of account 0's asset-1 leg, which
+/// S1(a) refuses (asset 1 has no own loss). The selector still marked that leg "matched" and chose
+/// it on every crank, starving account 0's admissible bankrupt asset-0 leg. With the fix the crank
+/// liquidates the asset-0 leg and never refuses.
+#[test]
+fn rc14_crank_skips_an_underwater_bound_counterparty() {
+    let mut found = None;
+    'dep: for dep0 in [260_000u128, 200_000, 300_000, 400_000, 500_000] {
+        for dep2 in [250_000u128, 300_000, 400_000, 500_000] {
+            if let Some(w) = underwater_cp_world(dep0, dep2) {
+                found = Some(w);
+                break 'dep;
+            }
+        }
+    }
+    let mut w = found.expect("fixture: account 0 locked and short, bound counterparty underwater");
+    println!(
+        "acct0 cap {} pnl {} lock {}; cp equity {}",
+        w.accounts[0].capital.get(),
+        w.accounts[0].pnl.get(),
+        w.accounts[0].liquidation_lock,
+        equity(&w.accounts[2])
+    );
+    let (q0_before, q1_before) = (w.leg_q(0, 0), w.leg_q(0, 1));
+    assert!(q0_before > 0 && q1_before > 0, "vacuity: two long legs");
+    assert!(
+        w.leg_q(2, 1) < 0,
+        "vacuity: the counterparty holds the opposite asset-1 leg"
+    );
+    {
+        // vacuity: the matched close of the asset-1 leg is refused (cp unusable -> unilateral ->
+        // S1(a) refuses), while the unilateral close of the asset-0 leg is admitted.
+        let mut p = w.clone();
+        let r1 = p.with2(0, 2, |m, a, c| {
+            m.liquidate_account_against_counterparty_not_atomic(
+                a,
+                c,
+                LiquidationRequestV16 { asset_index: 1 },
+            )
+        });
+        let mut p = w.clone();
+        let r0 = p.with(0, |m, a| {
+            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 0 })
+        });
+        println!("direct a1 vs underwater cp {r1:?}; a0 unilateral {r0:?}");
+        assert_eq!(
+            r1.map(|_| ()),
+            Err(V16Error::NonProgress),
+            "vacuity: the asset-1 leg cannot be taken by the underwater counterparty"
+        );
+        assert!(
+            r0.is_ok_and(|o| o.closed_q > 0),
+            "vacuity: the asset-0 leg is admissible"
+        );
+    }
+    let mut refused = 0;
+    let mut liquidated = None;
+    for _ in 0..4 {
+        let before = w.bytes();
+        match w.auto_crank_cp(0, 2, 1) {
+            Ok(r) => {
+                if let AutoCrankPlanV16::Liquidate { asset_index } = r.selected {
+                    liquidated = Some(asset_index);
+                    break;
+                }
+            }
+            Err(e) => {
+                println!("crank refused: {e:?}");
+                assert!(w.bytes() == before, "a refused crank moved state");
+                refused += 1;
+                if refused >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "liquidated {liquidated:?}, refused {refused}; legs a0 {q0_before}->{} a1 {q1_before}->{}",
+        w.leg_q(0, 0),
+        w.leg_q(0, 1)
+    );
+    assert_eq!(
+        refused, 0,
+        "the crank chose the leg the underwater counterparty cannot take"
+    );
+    assert_eq!(
+        liquidated,
+        Some(0),
+        "the bankrupt asset-0 leg is liquidated"
+    );
+    assert!(w.leg_q(0, 0) < q0_before, "the asset-0 leg was reduced");
+    assert_eq!(w.leg_q(0, 1), q1_before, "the asset-1 leg is untouched");
+    let a1 = w.asset(1);
+    assert_eq!(
+        (a1.a_long, a1.a_short),
+        (ADL_ONE, ADL_ONE),
+        "asset 1 stays at unit A"
+    );
+}
+
+// =============================================================================================
+// RC14 7 (council rc-port74d-r3 note 7): every S1(a) defence layer driven alone, end to end.
+// Prover's mutant M1 (late check back to `NonProgress`, both agreement checks off) left all 30
+// S1(a) tests green because the preflight refuses first. Here the preflight (or the matched
+// close) is switched off with the test-only `s1a_fault_injection`, so the layer under test is the
+// only thing between a fee-moving close and a committed "refusal".
+// =============================================================================================
+
+use percolator::s1a_fault_injection as fault;
+
+/// Sets the switches for this thread and clears them on drop (also on panic).
+struct Faults;
+
+impl Faults {
+    fn set(flags: u8) -> Self {
+        fault::set(flags);
+        Faults
+    }
+}
+
+impl Drop for Faults {
+    fn drop(&mut self) {
+        fault::clear();
+    }
+}
+
+/// Late check alone (clean unlocked path): the close charged the fee, then the late check refuses
+/// it with `InvalidLeg`, never `NonProgress`. RED under M1.
+#[test]
+fn rc14_late_check_alone_fails_invalid_leg_after_the_fee() {
+    let mut w = World::new().to_solvent_liquidatable();
+    let _ = refresh1(&mut w.h, &mut w.m, &mut w.trader);
+    let cap0 = w.trader.capital.get();
+    let ins0 = w.h.insurance.get();
+    let r = {
+        let _f = Faults::set(fault::SKIP_PREFLIGHT | fault::NO_REFUSAL_FINGERPRINT);
+        liquidate1(&mut w.h, &mut w.m, &mut w.trader, None)
+    };
+    println!(
+        "late check alone: {r:?}; capital {cap0}->{} insurance {ins0}->{}",
+        w.trader.capital.get(),
+        w.h.insurance.get()
+    );
+    assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
+    assert!(
+        w.trader.capital.get() < cap0 && w.h.insurance.get() > ins0,
+        "vacuity: the fee moved before the late check"
+    );
+}
+
+/// Late check alone (locked path, a leg without own loss): `InvalidLeg`. RED under M1.
+#[test]
+fn rc14_late_check_alone_fails_invalid_leg_on_the_locked_path() {
+    let mut w = latched_world();
+    let r = {
+        let _f = Faults::set(fault::SKIP_PREFLIGHT | fault::NO_REFUSAL_FINGERPRINT);
+        w.with(0, |m, a| {
+            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 1 })
+        })
+    };
+    println!(
+        "locked late check alone: {:?}",
+        r.as_ref().map(|o| o.closed_q)
+    );
+    assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
+}
+
+/// The refused-plan fingerprint alone: preflight skipped and the late check falsified to
+/// `NonProgress` after the fee (the r1 bug shape). The fingerprint turns it into `InvalidLeg`.
+/// Control: without the fingerprint the same call is a `NonProgress` that moved the fee, which a
+/// caller would commit as a refusal.
+#[test]
+fn rc14_refusal_fingerprint_alone_turns_a_value_moving_refusal_into_invalid_leg() {
+    let base = World::new().to_solvent_liquidatable();
+    let mut w = base.clone();
+    let _ = refresh1(&mut w.h, &mut w.m, &mut w.trader);
+    let mut ctl = w.clone();
+    let r = {
+        let _f = Faults::set(fault::SKIP_PREFLIGHT | fault::LATE_CHECK_AS_NONPROGRESS);
+        liquidate1(&mut w.h, &mut w.m, &mut w.trader, None)
+    };
+    let cap0 = ctl.trader.capital.get();
+    let rc = {
+        let _f = Faults::set(
+            fault::SKIP_PREFLIGHT
+                | fault::LATE_CHECK_AS_NONPROGRESS
+                | fault::NO_REFUSAL_FINGERPRINT,
+        );
+        liquidate1(&mut ctl.h, &mut ctl.m, &mut ctl.trader, None)
+    };
+    println!(
+        "fingerprint on: {r:?}; off (control): {rc:?}, capital {cap0}->{}",
+        ctl.trader.capital.get()
+    );
+    assert_eq!(
+        rc.map(|_| ()),
+        Err(V16Error::NonProgress),
+        "control: the falsified late check refuses"
+    );
+    assert!(
+        ctl.trader.capital.get() < cap0,
+        "control: that refusal moved the fee"
+    );
+    assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
+}
+
+/// Agreement check alone (clean path): the preflight said the bound counterparty takes the close,
+/// the matched close declined after the fee: `InvalidLeg`. RED under M1.
+#[test]
+fn rc14_agreement_check_alone_fails_invalid_leg_on_the_clean_path() {
+    let mut w = World::new().to_solvent_liquidatable();
+    let r = {
+        let _f = Faults::set(fault::MATCHED_CLOSE_DECLINES | fault::NO_REFUSAL_FINGERPRINT);
+        liquidate1(&mut w.h, &mut w.m, &mut w.trader, Some(&mut w.lp))
+    };
+    println!(
+        "clean agreement alone: {:?}",
+        r.as_ref().map(|o| o.closed_q)
+    );
+    assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
+}
+
+/// Agreement check alone (locked path, a leg without own loss, counterparty holds the opposite
+/// leg): the matched close declined: `InvalidLeg`. RED under M1.
+#[test]
+fn rc14_agreement_check_alone_fails_invalid_leg_on_the_locked_path() {
+    let mut w = latched_world();
+    let r = {
+        let _f = Faults::set(fault::MATCHED_CLOSE_DECLINES | fault::NO_REFUSAL_FINGERPRINT);
+        w.with2(0, 2, |m, a, cp| {
+            m.liquidate_account_against_counterparty_not_atomic(
+                a,
+                cp,
+                LiquidationRequestV16 { asset_index: 1 },
+            )
+        })
+    };
+    println!(
+        "locked agreement alone: {:?}",
+        r.as_ref().map(|o| o.closed_q)
+    );
+    assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
+}

@@ -8,12 +8,14 @@ use percolator::v16::{
 };
 use percolator::{LossProvenanceV16, ADL_ONE, V16_MAX_PORTFOLIO_ASSETS_N as N};
 
-/// Lean 74d0e1b `require (mode == 1 || shortfall > 0)` as this engine reads it: a unilateral close
-/// is admitted exactly when it is bankrupt, empty, inside an ADL episode (either `A` below unit),
-/// or drains the opposite side. In particular a solvent partial close at unit `A` is refused,
+/// Lean 74d0e1b `require (mode == 1 || shortfall > 0)` plus this engine's departures S1a-2 (inside
+/// an ADL episode) and S1a-3 (full drain), spec 11.2: a unilateral close is admitted exactly when
+/// it is bankrupt, empty, inside an ADL episode (either `A` below unit), or drains the opposite
+/// side. Lean alone would admit only the bankrupt case (RC14 8: the old name said "exactly the lean
+/// rule"). In particular a solvent partial close at unit `A` is refused,
 /// so no admitted solvent close can leave `0 < opp OI` with the opposite side's `A` cut.
 #[kani::proof]
-fn proof_a104_s1a_admission_is_exactly_the_lean_rule() {
+fn proof_a104_s1a_admission_is_the_lean_rule_plus_departures_s1a_2_and_3() {
     let bankrupt: bool = kani::any();
     let a_long: u128 = kani::any();
     let a_short: u128 = kani::any();
