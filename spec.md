@@ -1981,7 +1981,8 @@ account and no fresh oracle. Departures, each deliberate:
    while asset 0's insurance / B paid the dead leg's shortfall, 64,909 in `r2d`). If the dead leg's own
    K/F net is a loss, every leg is settled the ordinary way, this one included (any crank may do that, so
    the result equals refresh-then-forfeit bucket for bucket, `r2p`). If it is a gain, every OTHER leg is
-   settled and the dead leg's gain is then forfeited as before (`r2f`). Lean has no separate owner
+   settled and the dead leg's gain is then forfeited (`r2f`), except the part the account needs (item 6).
+   Lean has no separate owner
    forfeit (its only dead-leg exit, Op 13, covers every leg); Toly's Rust `forfeit_recovery_leg_not_atomic`
    (av/master) settles only the dead leg and has the gap. A single-leg forfeit is unchanged. Only in market
    mode Live (as tag 130); in market-wide Recovery the next step is Resolve, whose close settles every leg.
@@ -1990,13 +1991,28 @@ account and no fresh oracle. Departures, each deliberate:
    counted at that asset's next accrual. If such a move is a gain for the owner, the exit can charge
    asset 0 up to that unaccrued gain more than an exit after accrual would (council percolator421
    finding 2: boring_57's own shape, 64,909 vs 0 / 14,909). The bound is the per-slot price-move cap times
-   the slots since that asset's last accrual times the leg's size. Keepers should accrue every asset
-   before an exit; the engine does not require it, because requiring it is the #34 gap (a dead or slow
-   oracle on one asset would block another asset's exit). Spec-compliant alternative: refuse unless every
-   other asset was accrued in this slot.
-Pinned by `tests/r2_cross_margin_dead_leg_clear.rs` (r2a-r2f) and `tests/r2_dead_leg_exit_multi.rs`
-(r2g two lapsed buckets for both exits; r2p proptest: a stale exit charges asset 0 exactly what the honest
-order expire / refresh / exit charges, for tag 43 and tag 130).
+   the slots since that asset's last accrual times the leg's size. The engine does not require
+   accrual, because requiring it is the #34 gap (a dead or slow oracle on one asset would block another
+   asset's exit). The wrapper closes most of it (RC7, percolator-prog#828): before tag 43 and tag 130 it
+   accrues every other asset the portfolio holds a leg in to the current slot, as one crank observation
+   does, best effort (never a refusal). Still open: an asset whose target needs an oracle account the
+   exit does not carry (a Hybrid feed before soft-stale), and an asset whose catch-up exceeds one call's
+   accrual cap. Spec-compliant alternative: refuse unless every other asset was accrued in this slot.
+6. Fork departure for safety (RC7, council rc-eng421-r2 finding 1): when the dead leg's K/F net is a gain,
+   tag 43 forfeits only the part the account does not need. The part covering its own deficit (negative
+   PnL principal cannot pay, plus the leg's pending B loss) is credited the ordinary way
+   (`forfeit_gain_needed_for_own_deficit`). Before, a bankrupt owner's forfeit dropped the whole gain and
+   the deficit it would have covered went to other users (case 2d': 64,909 on asset 1's B_short vs 0 in
+   the honest order); the forfeit cost the owner nothing. A solvent account still forfeits the whole
+   gain. Applies to every forfeit (single-leg too: the same hole through the leg's own B loss). Toly's
+   Rust `forfeit_recovery_leg_not_atomic` (av/master afdadeca src/v16.rs:25326) forfeits the whole gain;
+   a user-story issue is drafted for Khubair, not filed. Spec-compliant alternative: none that keeps
+   other users whole.
+Pinned by `tests/r2_cross_margin_dead_leg_clear.rs` (r2a-r2f), `tests/r2_dead_leg_exit_multi.rs` (r2g two
+lapsed buckets for both exits; r2p proptest: a stale exit charges every asset's insurance budgets and B
+indices, and every other account, exactly what the honest order expire / refresh / exit charges, for tag 43
+and tag 130; a tag-43 gain forfeit never leaves L a larger deficit) and `tests/r2_forfeit_own_deficit.rs`
+(r2o: the council's 2-/3-asset cases incl. 2d', red on 68286c06).
 
 **D15. No `K_SCALE`.** Upstream divides settlement by `POS_SCALE·K_SCALE` to stop post-ADL rounding
 bleed (`d6d9c11`, boring_52). Our K is exact (`price_delta·A`, `ADL_ONE = 1e15`) and each settlement
