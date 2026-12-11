@@ -1993,11 +1993,16 @@ account and no fresh oracle. Departures, each deliberate:
    finding 2: boring_57's own shape, 64,909 vs 0 / 14,909). The bound is the per-slot price-move cap times
    the slots since that asset's last accrual times the leg's size. The engine does not require
    accrual, because requiring it is the #34 gap (a dead or slow oracle on one asset would block another
-   asset's exit). The wrapper closes most of it (RC7, percolator-prog#828): before tag 43 and tag 130 it
-   accrues every other asset the portfolio holds a leg in to the current slot, as one crank observation
-   does, best effort (never a refusal). Still open: an asset whose target needs an oracle account the
-   exit does not carry (a Hybrid feed before soft-stale), and an asset whose catch-up exceeds one call's
-   accrual cap. Spec-compliant alternative: refuse unless every other asset was accrued in this slot.
+   asset's exit). The wrapper closes most of it (RC7 + RC15-3, percolator-prog#828): before tag 43 and
+   tag 130 it accrues every other asset the portfolio holds a leg in to the current slot, as crank
+   observations do, up to 4 capped passes per asset, and it never refuses (an accrual error restores
+   that asset's bytes and moves on). Per oracle mode: EWMA_MARK / AUTH_MARK (keeper-pushed) and a
+   Hybrid feed past soft-stale accrue from the stored target; a Hybrid feed before soft-stale accrues
+   from its oracle accounts when the caller appends them (trailing accounts, found by the first feed
+   key) and is skipped otherwise; a plain external feed is skipped (a crank without its oracle would
+   only re-stamp the stored price). Still open: a skipped asset, and a gap longer than 4 x
+   `max_accrual_dt_slots`. Worst-case CU at 16 held assets is printed by #828 CI. Spec-compliant
+   alternative: refuse unless every other asset was accrued in this slot.
 6. Fork departure for safety (RC7, council rc-eng421-r2 finding 1): when the dead leg's K/F net is a gain,
    tag 43 forfeits only the part the account does not need. The part covering its own deficit (negative
    PnL principal cannot pay, plus the leg's pending B loss) is credited the ordinary way
