@@ -1191,3 +1191,338 @@ fn rc14_agreement_check_alone_fails_invalid_leg_on_the_locked_path() {
     );
     assert_eq!(r.map(|_| ()), Err(V16Error::InvalidLeg));
 }
+
+// ============ RC24 (council rc-port74d-f findings 1 and 2) ============
+
+/// Council rc-port74d-f Risk PoC fixture (`seats/risk/risk_poc_selector_full_size.rs`). Account 0
+/// is long 2 units of asset 0 (1 vs the bound LP, account 1; 1 vs account 3) and long 2 units of
+/// asset 1 (vs account 2). Asset 0 falls until account 0 is liquidatable and still solvent. The
+/// LP's opposite leg (1 unit) is smaller than account 0's whole asset-0 leg (2 units) but covers
+/// the engine-sized partial close.
+fn rc24_selector_world() -> W2 {
+    let q = POS_SCALE;
+    for dep in [
+        500_000u128,
+        600_000,
+        700_000,
+        800_000,
+        900_000,
+        1_000_000,
+        1_200_000,
+        1_500_000,
+        2_000_000,
+    ] {
+        let mut w = W2::new(
+            band_cfg(2),
+            &[dep, 100_000_000, 100_000_000, 100_000_000],
+            2,
+        );
+        let t0 = w.trade(0, 0, 1, 2 * q);
+        w.now += 1;
+        w.step_price(0, P0);
+        w.step_price(1, P0);
+        for i in 0..4 {
+            let _ = w.refresh(i);
+        }
+        let t1 = w.trade(0, 1, 3, q);
+        for i in 0..4 {
+            let _ = w.refresh(i);
+        }
+        let t2 = w.trade(1, 0, 2, 2 * q);
+        if t0.is_err() || t1.is_err() || t2.is_err() {
+            continue;
+        }
+        let _ = w.refresh(0);
+        for _ in 0..80 {
+            w.now += 1;
+            w.step_price(0, 1);
+            w.step_price(1, P0);
+            for i in 1..4 {
+                let _ = w.refresh(i);
+            }
+            let mut probe = w.clone();
+            let _ = probe.refresh(0);
+            let summary = {
+                let now = probe.header.current_slot.get();
+                let g = MarketGroupV16ViewMut::new(&mut probe.header, &mut probe.markets);
+                let v = PortfolioV16ViewMut::new(&mut probe.accounts[0]);
+                g.build_actionable_summary_at_slot(&v.as_view(), now)
+            };
+            let Ok(s) = summary else { continue };
+            if s.liquidatable {
+                let a = &probe.accounts[0];
+                if a.pnl.get() >= 0 || a.pnl.get().unsigned_abs() <= a.capital.get() {
+                    return w;
+                }
+                break;
+            }
+        }
+    }
+    panic!("fixture: account 0 solvent and liquidatable");
+}
+
+/// RC24 1 (council rc-port74d-f finding 1, Risk PoC). RED on 9460c40b: the crank's matched
+/// preference tested the LP against account 0's WHOLE asset-0 leg (2 units > the LP's 1), so it
+/// preferred the asset-1 leg by its whole-leg S1(a) reading, and S1(a) refused that leg's
+/// engine-sized partial close on every crank (3 refusals, capital eroding later). Green: the flag
+/// is read at the close size, the LP takes the partial asset-0 close on the first crank.
+#[test]
+fn rc24_crank_sizes_the_matched_preference_at_the_close_size() {
+    let w = rc24_selector_world();
+    // Preconditions of the shape: the LP leg is smaller than the whole leg, and the LP takes the
+    // engine-sized close when asked directly.
+    assert!(w.leg_q(1, 0).unsigned_abs() < w.leg_q(0, 0).unsigned_abs());
+    let mut p = w.clone();
+    let direct = p.with2(0, 1, |m, a, c| {
+        m.liquidate_account_against_counterparty_not_atomic(
+            a,
+            c,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
+    });
+    let direct_q = direct
+        .as_ref()
+        .map(|o| o.closed_q)
+        .expect("direct matched close");
+    assert!(direct_q > 0 && direct_q < w.leg_q(0, 0).unsigned_abs());
+    let a_before = (w.asset(1).a_long, w.asset(1).a_short);
+    let mut w = w;
+    let mut refused = 0;
+    let mut liquidated = None;
+    for _ in 0..4 {
+        match w.auto_crank_cp(0, 1, 0) {
+            Ok(r) => {
+                if let AutoCrankPlanV16::Liquidate { asset_index } = r.selected {
+                    liquidated = Some(asset_index);
+                    break;
+                }
+            }
+            Err(e) => {
+                println!("rc24-1 crank refused: {e:?}");
+                refused += 1;
+            }
+        }
+    }
+    println!(
+        "rc24-1: liquidated {liquidated:?} refused {refused}; a0 {} a1 {}; LP a0 {}",
+        w.leg_q(0, 0),
+        w.leg_q(0, 1),
+        w.leg_q(1, 0)
+    );
+    assert_eq!(refused, 0, "the crank chose a plan S1(a) refuses");
+    assert_eq!(
+        liquidated,
+        Some(0),
+        "the LP's matched partial close on asset 0"
+    );
+    assert_eq!(
+        (w.asset(1).a_long, w.asset(1).a_short),
+        a_before,
+        "asset 1 stays at unit A"
+    );
+    assert_eq!(w.asset(0).a_long, ADL_ONE);
+    assert_eq!(w.asset(0).a_short, ADL_ONE);
+}
+
+/// Is some liquidation of account 0 admitted right now: the matched close against the LP
+/// (account 1) on asset 0, or a unilateral close of either leg? Probed on copies.
+fn rc24_some_close_admitted(w: &W2) -> bool {
+    let mut p = w.clone();
+    let matched = p.with2(0, 1, |m, a, c| {
+        m.liquidate_account_against_counterparty_not_atomic(
+            a,
+            c,
+            LiquidationRequestV16 { asset_index: 0 },
+        )
+    });
+    if matches!(matched, Ok(ref o) if o.closed_q > 0) {
+        return true;
+    }
+    (0..2).any(|ai| {
+        let mut p = w.clone();
+        let r = p.with(0, |m, a| {
+            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: ai })
+        });
+        matches!(r, Ok(ref o) if o.closed_q > 0)
+    })
+}
+
+/// RC24 1 invariant: on the Risk shape, with the price moving and the keeper refreshing then
+/// cranking, a crank never returns a refusal while some leg's close is admitted (matched or
+/// unilateral, probed directly at that state), and never the same refusal twice in a row on
+/// unchanged state then either. When NO close is admitted anywhere (the LP's leg is used up and
+/// the account is solvent at unit A), S1(a) refuses by design (Lean `require`); those cranks are
+/// counted, not failed. RED on 9460c40b (the first state has the matched close admitted and the
+/// crank refuses).
+#[test]
+fn rc24_crank_never_refuses_while_a_close_is_admitted() {
+    let mut w = rc24_selector_world();
+    let (mut progressed, mut refused_none_admitted) = (0, 0);
+    for step in 0..60 {
+        if w.leg_q(0, 0) == 0 && w.leg_q(0, 1) == 0 {
+            break;
+        }
+        if step > 0 {
+            w.now += 1;
+            w.step_price(0, 1);
+            w.step_price(1, P0);
+            for i in 1..4 {
+                let _ = w.refresh(i);
+            }
+        }
+        let _ = w.refresh(0);
+        let admitted = rc24_some_close_admitted(&w);
+        let r = w.auto_crank_cp(0, 1, 0);
+        if matches!(r, Ok(ref x) if matches!(x.selected, AutoCrankPlanV16::NoAction)) {
+            break;
+        }
+        println!(
+            "rc24-1 invariant step {step}: admitted {admitted} -> {:?}; a0 {} a1 {} LP a0 {}",
+            r.as_ref().map(|x| x.selected),
+            w.leg_q(0, 0),
+            w.leg_q(0, 1),
+            w.leg_q(1, 0)
+        );
+        match r {
+            Ok(x) => {
+                if matches!(x.selected, AutoCrankPlanV16::Liquidate { .. }) {
+                    progressed += 1;
+                }
+            }
+            Err(V16Error::NonProgress) => {
+                assert!(!admitted, "step {step}: refused while a close was admitted");
+                refused_none_admitted += 1;
+            }
+            Err(e) => panic!("step {step}: {e:?}"),
+        }
+    }
+    println!(
+        "rc24-1 invariant: {progressed} liquidations, {refused_none_admitted} refusals with no close admitted"
+    );
+    assert!(progressed > 0);
+}
+
+/// Council rc-port74d-f Attacker PoC fixture (`seats/attacker/poc-stale-lp-refresh.patch`). As
+/// `underwater_cp_world`, but the bound counterparty (account 2, single short leg on asset 1) is
+/// NOT refreshed while asset 1 rises: on committed state its equity is >= 0, its own refresh
+/// realizes the loss and leaves it underwater.
+fn rc24_stale_underwater_cp_world() -> W2 {
+    let q = POS_SCALE;
+    for dep0 in [260_000u128, 200_000, 300_000, 400_000, 500_000] {
+        for dep2 in [250_000u128, 300_000, 400_000, 500_000, 600_000, 800_000] {
+            let mut w = W2::new(
+                band_cfg(2),
+                &[dep0, 50_000_000, dep2, 50_000_000, 50_000_000, 50_000_000],
+                2,
+            );
+            if w.trade(0, 0, 1, q).is_err()
+                || w.trade(1, 0, 2, q).is_err()
+                || w.trade(1, 3, 2, q).is_err()
+                || w.refresh(0).is_err()
+            {
+                continue;
+            }
+            let mut phase2 = false;
+            for _ in 0..400 {
+                w.now += 1;
+                if !phase2 {
+                    w.step_price(0, 1);
+                    w.step_price(1, P0);
+                } else {
+                    w.step_price(0, w.asset(0).effective_price);
+                    w.step_price(1, P0 * 3);
+                }
+                let _ = w.refresh(0);
+                if !phase2 {
+                    let _ = w.refresh(2);
+                }
+                let a = &w.accounts[0];
+                let locked = a.liquidation_lock != 0 && a.pnl.get() < 0;
+                if !phase2 && locked && w.asset(0).effective_price < P0 / 2 {
+                    phase2 = true;
+                } else if phase2 && locked && equity(&w.accounts[2]) >= 0 {
+                    let mut p = w.clone();
+                    let _ = p.refresh(2);
+                    if equity(&p.accounts[2]) < 0 && p.accounts[2].liquidation_lock == 0 {
+                        return w;
+                    }
+                }
+            }
+        }
+    }
+    panic!("fixture: stale bound counterparty that its refresh puts underwater");
+}
+
+/// RC24 2 (council rc-port74d-f finding 2, Attacker PoC). RED on 9460c40b: the selector read the
+/// stale LP as usable and chose the asset-1 leg; the liquidation's own LP refresh realized the
+/// loss, dropped the LP, and S1(a) refused the unilateral close (`NonProgress`) on every crank,
+/// with the LP's capital moved, so the wrapper's guard reverted tag 5 each time. Green: the crank
+/// refreshes the bound LP first, the selector sees it underwater and liquidates the admissible
+/// asset-0 leg (account 0's own loss domain).
+#[test]
+fn rc24_crank_refreshes_the_bound_counterparty_before_it_classifies() {
+    let mut w = rc24_stale_underwater_cp_world();
+    assert!(
+        equity(&w.accounts[2]) >= 0,
+        "committed LP equity reads usable"
+    );
+    // The LP's refresh can leave the target to refresh first (one crank), then the liquidation.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let r = w.auto_crank_cp(0, 2, 1);
+        println!(
+            "rc24-2: {:?}; LP equity now {}; legs a0 {} a1 {}",
+            r.as_ref().map(|x| x.selected),
+            equity(&w.accounts[2]),
+            w.leg_q(0, 0),
+            w.leg_q(0, 1)
+        );
+        assert!(r.is_ok(), "a refused crank: {r:?}");
+        let sel = r.unwrap().selected;
+        seen.push(sel);
+        if matches!(sel, AutoCrankPlanV16::Liquidate { .. }) {
+            break;
+        }
+    }
+    assert_eq!(
+        seen.last(),
+        Some(&AutoCrankPlanV16::Liquidate { asset_index: 0 }),
+        "expected the admissible asset-0 liquidation: {seen:?}"
+    );
+    assert!(
+        equity(&w.accounts[2]) < 0,
+        "the LP's refresh is part of this crank"
+    );
+}
+
+/// RC24 2, wrapper order: `refresh_bound_counterparty_not_atomic` first (the wrapper then
+/// snapshots the LP), then the crank. The crank's own refresh of the LP moves nothing more (LP
+/// bytes identical), so a refused plan leaves the LP exactly as the wrapper snapshotted it.
+#[test]
+fn rc24_bound_counterparty_refresh_then_crank_moves_the_counterparty_no_further() {
+    let mut w = rc24_stale_underwater_cp_world();
+    let ran = w.with(2, |m, c| m.refresh_bound_counterparty_not_atomic(c, 1));
+    assert_eq!(ran, Ok(true));
+    assert!(equity(&w.accounts[2]) < 0);
+    let lp_after_refresh = bytemuck::bytes_of(&w.accounts[2]).to_vec();
+    let again = w.with(2, |m, c| m.refresh_bound_counterparty_not_atomic(c, 1));
+    assert_eq!(again, Ok(true));
+    assert_eq!(
+        bytemuck::bytes_of(&w.accounts[2]).to_vec(),
+        lp_after_refresh,
+        "idempotent"
+    );
+    let r = w.auto_crank_cp(0, 2, 1);
+    println!("rc24-2 wrapper order: {:?}", r.as_ref().map(|x| x.selected));
+    assert!(r.is_ok(), "{r:?}");
+    // The LP took no part in the asset-0 close: its bytes are as the wrapper snapshotted them.
+    assert_eq!(
+        bytemuck::bytes_of(&w.accounts[2]).to_vec(),
+        lp_after_refresh
+    );
+    // Wrong asset or no leg there: nothing to refresh.
+    assert_eq!(
+        w.with(2, |m, c| m.refresh_bound_counterparty_not_atomic(c, 0)),
+        Ok(false)
+    );
+}

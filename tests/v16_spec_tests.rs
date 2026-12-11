@@ -20577,6 +20577,16 @@ fn issue176_selected_liquidation(asset0_first: bool) -> AutoCrankPlanV16 {
     market.full_account_refresh_not_atomic(&mut lp).unwrap();
     let summary = market.build_actionable_summary(&lp.as_view()).unwrap();
     assert!(summary.liquidatable, "setup must make the LP liquidatable");
+    // RC24 1: in production S1(a) refuses the larger leg's engine-sized (partial) close: it would
+    // cut asset 0's `A` at unit A without draining the opposite side. A refused close moves
+    // nothing (RC1), so this probe leaves the fixture as it was.
+    assert_eq!(
+        market
+            .liquidate_account_not_atomic(&mut lp, LiquidationRequestV16 { asset_index: 0 })
+            .map(|_| ()),
+        Err(V16Error::NonProgress),
+        "asset 0's partial close is refused at unit A"
+    );
     market
         // production refuses it (Lean 74d0e1b S1(a)), so it runs on the S1(a)-exempt crank.
         // A1-04: a CLEAN unmatched liquidation is this test's fixture, not its subject;
@@ -20597,10 +20607,15 @@ fn issue176_liquidation_selects_same_leg_for_any_slot_order() {
     let a = issue176_selected_liquidation(true);
     let b = issue176_selected_liquidation(false);
     assert_eq!(a, b, "slot order must not choose the liquidated leg");
+    // RC24 1 (council rc-port74d-f finding 1): the selector prefers a leg whose ENGINE-SIZED close
+    // S1(a) admits (asset 1: its whole 1-unit close drains the opposite side) over the riskier
+    // leg whose partial close S1(a) refuses (asset 0, probed above). Riskiest-first (#176) still
+    // orders legs inside the preferred set (`kernel_auto_crank_liquidation_slot_s1a`). Before
+    // RC24 1 the selector read asset 0's WHOLE leg (a full drain, "admitted") and chose it.
     assert_eq!(
         a,
-        AutoCrankPlanV16::Liquidate { asset_index: 0 },
-        "the larger-notional leg is liquidated first"
+        AutoCrankPlanV16::Liquidate { asset_index: 1 },
+        "the leg whose engine-sized close S1(a) admits"
     );
 }
 

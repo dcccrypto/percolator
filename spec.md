@@ -2012,8 +2012,8 @@ record, so a liquidation close is "bankrupt" for S1(a) exactly when the account 
 on record is the closed leg's own domain (`kernel_s1a_closed_leg_own_shortfall`). An UNLOCKED account's deficit
 was realized while it held one leg (a loss beside a second leg sets the lock) and liquidation charges it to the
 closed leg's domain, so for an unlocked account an untagged record also counts as the closed leg's own; a record
-naming another domain never does. Departure: Lean's firewall is per leg (`lockedMm`); here the capital that
-absorbs the loss first is the account's whole capital. Being locked is not enough: a
+naming another domain never does. Departure S1a-8 (below): Lean's firewall is per leg (`lockedMm`); here the
+capital that absorbs the loss first is the account's whole capital. Being locked is not enough: a
 locked multi-asset account's close of a leg whose market had no loss of its own is refused at unit `A` (or taken
 by the bound counterparty, Lean mode 1); it never cuts that market's `A`. A deficit on record as
 `Unattributable` on a LOCKED account (more than one domain) is no leg's own shortfall, so its unilateral closes are refused at unit
@@ -2039,9 +2039,19 @@ counterparty can take only if the counterparty is also usable (`matched_close_co
 >= 0 at the mark, read on committed state); the close drops an underwater counterparty and falls back to the
 unilateral close, so without this an underwater bound LP pinned the crank on a leg S1(a) refuses and starved an
 admissible bankrupt leg on another asset (`rc14_crank_skips_an_underwater_bound_counterparty`, RED on 8122d571).
-The unilateral preference is read on
-the committed leg's full size, so a full-size drain reads as admitted while the engine-sized partial close is
-refused; a matched close moves no `A` at any size, so it goes first.
+RC24 1 (council rc-port74d-f finding 1): both preferences are read at the size the close will actually take
+(`liquidation_close_size`, the close path's own sizing, on committed state), not the whole leg, and the matched
+one also applies the close path's gate (a clean unlocked close, or a locked close of a leg whose own domain is not
+short). A whole-leg reading marked a leg admitted whose partial close S1(a) refuses (a full drain at full size)
+and missed a counterparty whose leg covers the partial close but not the whole leg, so the crank kept choosing a
+refused plan (`rc24_crank_sizes_the_matched_preference_at_the_close_size`, `rc24_crank_never_refuses_while_a_close_is_admitted`,
+both RED on 9460c40b; `v16_spec_tests::issue176_*` now expects the admitted smaller leg). When no close is admitted
+anywhere (solvent at unit `A`, no counterparty able to take it), the crank still refuses: that is S1(a). RC24 2
+(finding 2): when the crank's plan is a liquidation and the bound counterparty's cert is not current, the crank
+refreshes it (`refresh_bound_counterparty_not_atomic`) and classifies again, so the usable test reads the state the
+liquidation sees; an unsettled counterparty loss no longer makes the crank choose a leg the close then refuses
+(`rc24_crank_refreshes_the_bound_counterparty_before_it_classifies`, RED on 9460c40b). Other plans never touch it.
+The wrapper calls the same refresh before it snapshots the counterparty for its tag-5 guard (S1a-6).
 
 **A refusal moves nothing (RC1, council port74d r1 HIGH 1).** Admission is decided read-only before the first
 value mutation of the close (locked pre-charge, fee, principal, insurance, B, position), from the same inputs
@@ -2147,6 +2157,9 @@ So tag 5 commits it, guarded twice (RC9 2, RC14 7):
   OI, B, epochs, side modes and booked-loss fields, the market vault, and the fee credits of the target and the
   counterparty are unchanged, and insurance, `c_tot` and the two capitals moved only by the rent the refreshes
   settled (target capital drop + counterparty capital drop = insurance gain = unrouted rent gain = `c_tot` drop).
+  RC24 2: the wrapper first refreshes the bound counterparty (`refresh_bound_counterparty_not_atomic`) and only
+  then snapshots it, so an unsettled counterparty loss realized by that refresh is not read as a refused plan
+  moving money (it reverted every crank until someone refreshed the LP).
 Each layer is driven alone with test-only fault switches (`s1a_fault_injection`, feature
 `s1a-exempt-test-support`): engine `a104_s1a_rc1_atomic_per_leg::rc14_*` (late check, both agreement checks, the
 fingerprint; red under the council's mutant M1 and under a fingerprint-off mutant), wrapper
@@ -2156,7 +2169,10 @@ with a nonzero liquidation fee.
 
 **S1a-7. Any bankrupt cut below unit `A` arms a bounded wind-down episode (wrapper, percolator-prog#837 RC9 1;
 lead RC14 1; Needs Khubair, recommendation: accept).** `ADL_WIND_DOWN_A_THRESHOLD_BPS` is 10 000 (was 9 900),
-so the first bankrupt cut that leaves `A < ADL_ONE` arms the D24 episode. Lean: `writeOffShortfall` latches
+so any bankrupt cut that leaves `A < ADL_ONE` arms the D24 episode. The episode is armed (its clock starts) at
+the first tag-104 crank of the asset after the cut, not by the cut itself. The trigger is `A` below unit, not an
+uncovered loss: a bankrupt close whose residual insurance covers in full still cuts `A` (the unilateral close
+removes opposite effective OI) and arms the episode too. Lean: `writeOffShortfall` latches
 `deficitMode` on any bankrupt shortfall (d5d3ee7 Program.lean:602-606; 74d0e1b :544); at 74d0e1b opens are then
 refused with no bound; at d5d3ee7 anyone may `StartWindDown` while `deficitMode != 0` (:1968-1974), after the exit
 window every leg is cleared at the mark and the market resolves terminally. Here: opens are refused
@@ -2166,6 +2182,16 @@ account is refused), a side goes flat, it resets and the market reopens. Same tr
 market lives on). Cost: one small bankruptcy (about one minimum leg's margin) force-closes the whole asset book
 once per episode; griefing, no value extracted beyond the mark (council rc-port74d-r3 owner check). Upgrade note:
 assets already at `0.99 <= A < 1` when this threshold lands arm at once (release checklist).
+
+**S1a-8. Loss absorption is account-global, not per leg (RC1; numbered RC24 3).** Lean's firewall burns a leg's
+loss against that leg's own pnl, the free capital and only that leg's `lockedMm` (`settleFirewallLoss`, D9 in the
+table above). Here every realized loss lands in the account-global `pnl` with its loss domain on record and is
+absorbed by the account's whole capital (cross-margin). S1(a)'s per-leg `shortfall` is therefore emulated from the
+record (`kernel_s1a_closed_leg_own_shortfall`: short after principal AND the record names the closed leg's own
+domain). Effects: a leg can be "short" only once the whole capital is gone (later than Lean, where only its
+`lockedMm` stands behind it), and a locked account whose deficit was realized on another domain, or on more than
+one, has no own-short leg (its unilateral closes wait for a counterparty, an episode or a drain; cost stated above).
+With S1a-1 to S1a-8 the departures of this port from Lean 74d0e1b S1(a) are complete.
 
 **Test support.** Suites that need an ADL state only as a fixture call `*_s1a_exempt_not_atomic` (feature
 `s1a-exempt-test-support`, enabled only by this crate's self dev-dependency; `compile_error!` on

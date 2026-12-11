@@ -21976,6 +21976,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut b_stale_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut recovery_refresh_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut released_obligation_asset = None;
+        // RC24 1: the close-size inputs, read once and only when a leg needs them (committed
+        // state; fail-soft: an unreadable input means no preference).
+        let mut close_sizing: Option<Option<(V16Config, HealthCertV16, i128)>> = None;
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
@@ -22023,6 +22026,39 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 // instead of turning classification into an error.
                 if liquidation_unblocked_flags[slot] && leg.basis_pos_q != 0 {
                     if let Ok(effective_q) = V16Core::effective_abs_quantity_for_leg(asset, leg) {
+                        // RC24 1 (council rc-port74d-f finding 1): both preferences below are read
+                        // at the size the close will actually take (`liquidation_close_size`, the
+                        // close path's own sizing, here on committed state), not the whole leg. A
+                        // whole-leg reading marks a leg "admitted" whose engine-sized partial close
+                        // S1(a) refuses, and misses a counterparty that covers the partial close
+                        // but not the leg, so the crank kept choosing a refused plan. No size
+                        // (nothing closable, or a sizing input unreadable): no preference.
+                        let inputs = *close_sizing.get_or_insert_with(|| {
+                            match (
+                                self.header.config.try_to_runtime_shape(),
+                                account.header.health_cert.try_to_runtime(),
+                                self.account_liquidation_equity(account),
+                            ) {
+                                (Ok(config), Ok(cert), Ok(equity)) => Some((config, cert, equity)),
+                                _ => None,
+                            }
+                        });
+                        let sized_close_q = match inputs {
+                            Some((config, cert, equity)) => self
+                                .liquidation_close_size(
+                                    account,
+                                    leg.asset_index as usize,
+                                    leg,
+                                    config,
+                                    config.liquidation_fee_bps,
+                                    cert,
+                                    equity,
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|(q, _)| q),
+                            None => None,
+                        };
                         // RC1 HIGH 2: prefer a leg whose unilateral close S1(a) would admit (its
                         // own domain is short, the asset is already reduce-only, or it drains the
                         // opposite side), so a locked account's own-loss leg is liquidated before
@@ -22032,60 +22068,71 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                             SideV16::Long => asset.oi_eff_short_q,
                             SideV16::Short => asset.oi_eff_long_q,
                         };
-                        if let Ok(domain) =
-                            self.insurance_domain_index(leg.asset_index as usize, leg.side)
+                        let own_short = match self
+                            .insurance_domain_index(leg.asset_index as usize, leg.side)
                         {
-                            if let Ok(own_short) =
-                                self.s1a_closed_leg_own_shortfall(account, domain)
-                            {
-                                liquidation_s1a_admissible_flags[slot] =
-                                    V16Core::kernel_s1a_unilateral_close_admitted(
-                                        own_short,
-                                        asset.a_long,
-                                        asset.a_short,
-                                        opp_oi,
-                                        effective_q,
-                                    );
-                            }
+                            Ok(domain) => self.s1a_closed_leg_own_shortfall(account, domain).ok(),
+                            Err(_) => None,
+                        };
+                        if let (Some(own_short), Some(close_q)) = (own_short, sized_close_q) {
+                            liquidation_s1a_admissible_flags[slot] =
+                                V16Core::kernel_s1a_unilateral_close_admitted(
+                                    own_short,
+                                    asset.a_long,
+                                    asset.a_short,
+                                    opp_oi,
+                                    close_q,
+                                );
                         }
-                        // RC9 4: a leg the crank's bound counterparty can take whole (Lean mode 1,
-                        // the matched close). Full leg size: a partial close needs less. Same
-                        // read-only predicates the liquidation applies; fail-soft.
+                        // RC9 4: a leg the crank's bound counterparty will take (Lean mode 1, the
+                        // matched close): the close path's own gate (a clean unlocked close, or a
+                        // locked account's leg whose own domain is not short) and the same
+                        // read-only predicates the liquidation applies, at the close size. Fail-soft.
+                        let matched_gate = match own_short {
+                            Some(own_short) => {
+                                let locked = matches!(
+                                    decode_bool(account.header.liquidation_lock),
+                                    Ok(true)
+                                );
+                                let clean_unlocked = !locked
+                                    && liquidation_uncovered_loss_after_principal(
+                                        account.header.pnl.get(),
+                                        account.header.capital.get(),
+                                    ) == 0;
+                                clean_unlocked || (locked && !own_short)
+                            }
+                            None => false,
+                        };
+                        if let (true, Some(close_q), Some((cp, cp_asset))) =
+                            (matched_gate, sized_close_q, matched_counterparty)
                         {
-                            if let Some((cp, cp_asset)) = matched_counterparty {
-                                if cp_asset == leg.asset_index as usize
-                                    && matches!(
-                                        self.counterparty_eligible_for_matched_close(
-                                            cp,
-                                            cp_asset,
-                                            opposite_side(leg.side),
-                                        ),
-                                        Ok(true)
-                                    )
-                                    && matches!(
-                                        self.matched_close_possible(
-                                            account,
-                                            cp,
-                                            cp_asset,
-                                            effective_q,
-                                        ),
-                                        Ok(true)
-                                    )
-                                    // RC14 6 (council rc-port74d-r3 note 6): the liquidation drops
-                                    // a counterparty that is underwater at the mark (audit3 C2) and
-                                    // falls back to the unilateral close, which S1(a) may refuse.
-                                    // Apply the same equity test on committed state, so an
-                                    // underwater LP cannot pin the crank on a leg it will not take
-                                    // and starve an admissible leg elsewhere.
-                                    && matched_close_counterparty_usable(
-                                        true,
-                                        cp.header.capital.get(),
-                                        cp.header.pnl.get(),
-                                        cp.header.fee_credits.get(),
-                                    )
-                                {
-                                    liquidation_matched_flags[slot] = true;
-                                }
+                            if cp_asset == leg.asset_index as usize
+                                && matches!(
+                                    self.counterparty_eligible_for_matched_close(
+                                        cp,
+                                        cp_asset,
+                                        opposite_side(leg.side),
+                                    ),
+                                    Ok(true)
+                                )
+                                && matches!(
+                                    self.matched_close_possible(account, cp, cp_asset, close_q),
+                                    Ok(true)
+                                )
+                                // RC14 6 (council rc-port74d-r3 note 6): the liquidation drops a
+                                // counterparty that is underwater at the mark (audit3 C2) and falls
+                                // back to the unilateral close, which S1(a) may refuse. Same equity
+                                // test here. RC24 2: the crank refreshes the bound counterparty
+                                // before this classification (`refresh_bound_counterparty_not_atomic`),
+                                // so this reads the state the liquidation will see.
+                                && matched_close_counterparty_usable(
+                                    true,
+                                    cp.header.capital.get(),
+                                    cp.header.pnl.get(),
+                                    cp.header.fee_credits.get(),
+                                )
+                            {
+                                liquidation_matched_flags[slot] = true;
                             }
                         }
                         let capacity = V16Core::kernel_unilateral_close_capacity(
@@ -22137,10 +22184,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             recovery_refresh_asset,
         );
         // RC9 4 (council rc-port74d-r2 finding 6): when the bound counterparty can take some leg,
-        // the crank prefers those legs. The unilateral flag above is computed on the committed
-        // leg's full size, so a leg whose full close would drain the opposite side reads as
-        // admitted while the engine-sized partial close is refused on every call; the matched
-        // close moves no `A` at any size. A preference only: the liquidation's preflight decides.
+        // the crank prefers those legs (the matched close moves no `A`). RC24 1: both flags are
+        // read at the engine close size. A preference only: the liquidation's preflight decides.
         let liquidation_preferred_flags = if liquidation_matched_flags.iter().any(|f| *f) {
             liquidation_matched_flags
         } else {
@@ -22269,6 +22314,59 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         )
     }
 
+    /// RC24 2: is `account`'s health cert current at the market's epochs (a refresh now would
+    /// settle no new K/F)? Read-only.
+    fn account_cert_is_current(&self, account: &PortfolioV16View<'_>) -> V16Result<bool> {
+        Ok(V16Core::kernel_cert_is_current(
+            account.header.health_cert.try_to_runtime()?,
+            self.header.oracle_epoch.get(),
+            self.header.funding_epoch.get(),
+            self.header.risk_epoch.get(),
+            self.header.asset_set_epoch.get(),
+            account.header.active_bitmap.map(V16PodU64::get),
+        ))
+    }
+
+    /// RC24 2 (council rc-port74d-f finding 2): refresh the crank's bound counterparty ahead of
+    /// the crank, with the same refresh the liquidation applies to it (`allow_b_chunk = false`,
+    /// behind the same read-only eligibility preflight, so it cannot fail for a reason the
+    /// counterparty's own state controls). Returns whether the refresh ran. The crank with a
+    /// counterparty calls it when its plan is a liquidation and the counterparty's cert is not
+    /// current, then classifies again, so the leg selector's "usable counterparty" test reads the
+    /// state the liquidation will see (an unsettled counterparty loss is realized first, not
+    /// inside the liquidation after the selector chose it). The wrapper calls it before it
+    /// snapshots the counterparty for its refused-plan guard, so that guard compares against the
+    /// refreshed counterparty and the crank settles nothing new on it.
+    /// A permissionless refresh of a standing account: no position, fee or insurance moves.
+    pub fn refresh_bound_counterparty_not_atomic(
+        &mut self,
+        counterparty: &mut PortfolioV16ViewMut<'_>,
+        bound_asset: usize,
+    ) -> V16Result<bool> {
+        if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
+            return Ok(false);
+        }
+        let cp_leg = match Self::active_leg_for_asset(&counterparty.as_view(), bound_asset) {
+            Ok(leg) if leg.active => leg,
+            _ => return Ok(false),
+        };
+        if !self.counterparty_eligible_for_matched_close(
+            &counterparty.as_view(),
+            bound_asset,
+            cp_leg.side,
+        )? {
+            return Ok(false);
+        }
+        self.refresh_account_and_certify_not_atomic(
+            counterparty,
+            None,
+            PUBLIC_B_CHUNK_ATOMS,
+            false,
+            &mut 0u8,
+        )?;
+        Ok(true)
+    }
+
     /// TEST SUPPORT ONLY (feature `s1a-exempt-test-support`):
     /// `permissionless_auto_crank_s10_with_counterparty_not_atomic` whose Liquidate plan skips the
     /// S1(a) admission check. See `rebalance_reduce_position_s1a_exempt_not_atomic`.
@@ -22293,7 +22391,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     fn permissionless_auto_crank_inner_not_atomic(
         &mut self,
         account: &mut PortfolioV16ViewMut<'_>,
-        counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
+        mut counterparty: Option<(&mut PortfolioV16ViewMut<'_>, usize)>,
         work: AutoCrankWorkV16<'_>,
         s10_grant: u8,
         enforce_s1a: bool,
@@ -22331,39 +22429,50 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 outcome: AutoCrankOutcomeV16::RecoveryResolved,
             });
         }
-        let (
-            summary,
-            (
-                b_stale_asset,
-                refresh_asset,
-                liquidatable_asset,
-                reset_obligation_asset,
-                released_obligation_asset,
-            ),
-        ) = {
-            let cp_view = counterparty.as_ref().map(|(cp, i)| (cp.as_view(), *i));
-            self.build_actionable_summary_and_selected_assets(
-                &account.as_view(),
-                cp_view.as_ref().map(|(v, i)| (v, *i)),
-                work.now_slot,
-            )?
+        // RC24 2 (council rc-port74d-f finding 2): when the plan is a liquidation and the bound
+        // counterparty's cert is not current, refresh it (`refresh_bound_counterparty_not_atomic`)
+        // and classify again, so the leg selector's "usable counterparty" test reads the state the
+        // liquidation will see. At most one refresh and one re-classification; every other plan
+        // still never touches the counterparty. The wrapper refreshes it before the crank, so on
+        // that path the cert is current here and nothing is repeated.
+        let mut counterparty_refreshed = false;
+        let (plan, (_, _, _, _, released_obligation_asset)) = loop {
+            let (summary, selected) = {
+                let cp_view = counterparty.as_ref().map(|(cp, i)| (cp.as_view(), *i));
+                self.build_actionable_summary_and_selected_assets(
+                    &account.as_view(),
+                    cp_view.as_ref().map(|(v, i)| (v, *i)),
+                    work.now_slot,
+                )?
+            };
+            let recovery_reason = if summary.expired_close {
+                PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress
+            } else if summary.recovery_eligible {
+                PermissionlessRecoveryReasonV16::BandPinExpired
+            } else {
+                PermissionlessRecoveryReasonV16::ExplicitLossOrDustAuditOverflow
+            };
+            // PRODUCTION KERNEL: the proven plan selector (priority + totality +
+            // engine-selected asset). refresh accrues the first active leg's asset.
+            let plan = V16Core::select_auto_crank_plan(
+                summary,
+                selected.0.unwrap_or(0),
+                selected.2.unwrap_or(0),
+                V16Core::kernel_auto_crank_refresh_asset(selected.1, selected.3),
+                recovery_reason,
+            );
+            if !counterparty_refreshed && matches!(plan, AutoCrankPlanV16::Liquidate { .. }) {
+                if let Some((cp, bound_asset)) = counterparty.as_mut() {
+                    if !self.account_cert_is_current(&cp.as_view())?
+                        && self.refresh_bound_counterparty_not_atomic(cp, *bound_asset)?
+                    {
+                        counterparty_refreshed = true;
+                        continue;
+                    }
+                }
+            }
+            break (plan, selected);
         };
-        let recovery_reason = if summary.expired_close {
-            PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress
-        } else if summary.recovery_eligible {
-            PermissionlessRecoveryReasonV16::BandPinExpired
-        } else {
-            PermissionlessRecoveryReasonV16::ExplicitLossOrDustAuditOverflow
-        };
-        // PRODUCTION KERNEL: the proven plan selector (priority + totality +
-        // engine-selected asset). refresh accrues the first active leg's asset.
-        let plan = V16Core::select_auto_crank_plan(
-            summary,
-            b_stale_asset.unwrap_or(0),
-            liquidatable_asset.unwrap_or(0),
-            V16Core::kernel_auto_crank_refresh_asset(refresh_asset, reset_obligation_asset),
-            recovery_reason,
-        );
 
         // Once the originating domain barrier is gone, a zero-basis leg carries
         // only a released loss obligation. Route it through the canonical
@@ -26288,6 +26397,54 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(h.0)
     }
 
+    /// RC24 1: the engine-selected size of a liquidation close of `leg` (`close_q`, signed
+    /// `close_delta`), or `None` when nothing may be closed (the close refuses `NonProgress`).
+    /// The one sizing rule for the close itself (`liquidate_account_close_not_atomic`, on the
+    /// refreshed account and its cert) and for the crank's leg selector (on committed state).
+    /// FIX E3 (upstream #92): close just enough to restore maintenance health when a healthy
+    /// partial close exists, otherwise the whole leg; capped by the unilateral close capacity.
+    /// haircut-order fix B: sized against `liquidation_equity`, the same equity the trigger read
+    /// (`account_liquidation_equity`; the selector computes it once for all legs). Read-only.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidation_close_size(
+        &self,
+        account: &PortfolioV16View<'_>,
+        asset_index: usize,
+        leg: PortfolioLegV16,
+        config: V16Config,
+        fee_bps: u64,
+        cert: HealthCertV16,
+        liquidation_equity: i128,
+    ) -> V16Result<Option<(u128, i128)>> {
+        let asset = self.asset_state(asset_index)?;
+        let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
+        let sizing_cert = HealthCertV16 {
+            certified_equity: liquidation_equity,
+            ..cert
+        };
+        let close_request_q = liquidation_engine_close_request_q(
+            config,
+            sizing_cert,
+            account.header.capital.get(),
+            account.header.pnl.get(),
+            leg.side,
+            account_effective_q,
+            asset.effective_price,
+            asset.raw_oracle_target_price,
+            fee_bps,
+        )?;
+        // `.min` is defence in depth: the request is already in `[1, account_effective_q]`.
+        let close_budget = close_request_q.min(self.unilateral_close_capacity(asset_index, leg)?);
+        if close_budget == 0 {
+            return Ok(None);
+        }
+        Ok(Some(V16Core::kernel_reduce_position_delta(
+            leg.basis_pos_q,
+            leg.side,
+            close_budget,
+        )?))
+    }
+
     /// The close of `liquidate_account_inner_not_atomic` after the account (and the used
     /// counterparty) are refreshed and certified. Split out only so the caller can compare the
     /// refused-plan fingerprint around it (RC14 7); the body is unchanged.
@@ -26307,35 +26464,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     ) -> V16Result<LiquidationOutcomeV16> {
         let asset = self.asset_state(request.asset_index)?;
         let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
-        // FIX E3 (upstream #92): liquidation size is engine-selected -- close
-        // just enough to restore maintenance health when a healthy partial
-        // close exists, otherwise close the leg fully. `.min` below is
-        // defense in depth: `liquidation_engine_close_request_q` already
-        // returns a value in `[1, account_effective_q]`.
-        // haircut-order fix B: size the close against the same equity the trigger read, so a
-        // partial close stops where the in-flight-backed account is healthy again.
-        let sizing_cert = HealthCertV16 {
-            certified_equity: self.account_liquidation_equity(&account.as_view())?,
-            ..cert
-        };
-        let close_request_q = liquidation_engine_close_request_q(
+        // RC24 1: the size comes from `liquidation_close_size`, which the crank's leg selector
+        // also uses, so the selector's matched/admitted preference is read at this exact size.
+        let Some((close_q, close_delta)) = self.liquidation_close_size(
+            &account.as_view(),
+            request.asset_index,
+            leg,
             config,
-            sizing_cert,
-            account.header.capital.get(),
-            account.header.pnl.get(),
-            leg.side,
-            account_effective_q,
-            asset.effective_price,
-            asset.raw_oracle_target_price,
             fee_bps,
-        )?;
-        let close_budget =
-            close_request_q.min(self.unilateral_close_capacity(request.asset_index, leg)?);
-        if close_budget == 0 {
+            cert,
+            self.account_liquidation_equity(&account.as_view())?,
+        )?
+        else {
             return Err(V16Error::NonProgress);
-        }
-        let (close_q, close_delta) =
-            V16Core::kernel_reduce_position_delta(leg.basis_pos_q, leg.side, close_budget)?;
+        };
         if self.position_delta_touches_pending_domain_loss_barrier(
             &account.as_view(),
             request.asset_index,
