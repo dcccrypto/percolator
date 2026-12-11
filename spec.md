@@ -2008,6 +2008,21 @@ account and no fresh oracle. Departures, each deliberate:
    Rust `forfeit_recovery_leg_not_atomic` (av/master afdadeca src/v16.rs:25326) forfeits the whole gain;
    a user-story issue is drafted for Khubair, not filed. Spec-compliant alternative: none that keeps
    other users whole.
+7. Every other leg is settled FULLY before the exit, pending B included (RC15-1, council rc-eng421-r3c,
+   two vetoes). With K/F only, another leg's pending B loss (social loss from a bankrupt counterparty)
+   sat outside the account's PnL, so item 6 kept nothing and that B later landed on other users (risk
+   k=14: 35,456 booked on others vs 0 in the honest order; attacker B-only: L -11,309..-49,998). Tag 43
+   and tag 130 now run the SettleB crank's own step on every other leg (one chunk of the caller's B
+   budget per leg); an unfinished chunk returns progress with the dead leg untouched and the next call
+   continues. Matches Toly 08abab6 (every leg current before the clear). Pinned by
+   `r3c_risk_other_leg_pending_b_loss`, `att_r3c_b_only_bankrupt` and `r2q_*` (red on b96750f7), and `r2p_*`
+   now draws a bankrupt short on a LIVE leg. The prelude's exhausted-side normalization (a legacy residue on
+   another leg is moved into the reset epoch first, as the refresh crank does) is pinned by `r4_m4_*`
+   (kills mutant M4).
+   Owner-only residual (attacker note 6, A1-38): a gain credited onto negative PnL is cut at the deficit
+   (the A1-38 gain wipe, fixed by percolator#429, not here). A stale tag 43 can therefore lose a different
+   gain of the owner's than the honest order; nobody else is charged (`att_r3c_note6_*`). With #429 merged
+   the strict comparison passes (`att_r3c_other_leg_pending_b_not_counted_as_own_deficit`, ignored here).
 Pinned by `tests/r2_cross_margin_dead_leg_clear.rs` (r2a-r2f), `tests/r2_dead_leg_exit_multi.rs` (r2g two
 lapsed buckets for both exits; r2p proptest: a stale exit charges every asset's insurance budgets and B
 indices, and every other account, exactly what the honest order expire / refresh / exit charges, for tag 43

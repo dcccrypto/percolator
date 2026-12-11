@@ -32031,6 +32031,39 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(())
     }
 
+    /// RC15-1: settle the pending B loss of every active leg except `asset_index`'s, one chunk of
+    /// `b_loss_atom_budget` per leg, exactly as the SettleB crank does after its K/F step.
+    /// Returns (B loss settled, finished); `finished == false` means a chunk is still pending.
+    fn settle_other_legs_b_before_forfeit_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+        b_loss_atom_budget: u128,
+    ) -> V16Result<(u128, bool)> {
+        let mut settled = 0u128;
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            let leg = account.header.legs[slot].try_to_runtime()?;
+            slot += 1;
+            if !leg.active || leg.asset_index as usize == asset_index {
+                continue;
+            }
+            let other = leg.asset_index as usize;
+            if self.b_target_for_leg(other, leg)? <= leg.b_snap {
+                continue;
+            }
+            self.mark_leg_b_stale(account, other)?;
+            let chunk = self.settle_account_b_chunk(account, other, b_loss_atom_budget)?;
+            settled = settled
+                .checked_add(chunk.loss)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            if chunk.remaining_after != 0 {
+                return Ok((settled, false));
+            }
+        }
+        Ok((settled, true))
+    }
+
     /// Shared body of the owner forfeit (tag 43) and the permissionless close at mark (tag 130).
     /// Returns the forfeit outcome and, for `CloseAtMark`, the K/F net the ordinary settlement
     /// applied (0 for `Forfeit`).
@@ -32098,6 +32131,41 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 self.settle_account_kf_effects_except_slot_not_atomic(
                     account, true, &mut 0u8, skip,
                 )?;
+                // RC15-1 (council rc-eng421-r3c, 2 vetoes): settle every OTHER leg fully, B
+                // included, before the forfeit below reads the account's own deficit. With K/F
+                // only, another leg's pending B loss (social loss from a bankrupt counterparty)
+                // was still outside the account's PnL, so `forfeit_gain_needed_for_own_deficit`
+                // kept nothing and that B loss later landed on other users. This is the SettleB
+                // crank's own step (chunked, caller's budget); an unfinished chunk returns
+                // progress with the dead leg untouched, and the next tag 43 continues (Toly
+                // 08abab6 settles every leg before the clear).
+                let b_settled = self.settle_other_legs_b_before_forfeit_not_atomic(
+                    account,
+                    asset_index,
+                    b_loss_atom_budget,
+                )?;
+                forfeit_presettled_loss = forfeit_presettled_loss
+                    .checked_add(b_settled.0)
+                    .ok_or(V16Error::ArithmeticOverflow)?;
+                if !b_settled.1 {
+                    self.validate_shape()?;
+                    account.validate_with_market(&self.as_view())?;
+                    return Ok((
+                        DeadLegForfeitOutcomeV16 {
+                            detached: false,
+                            positive_pnl_forfeited: 0,
+                            loss_settled: forfeit_presettled_loss,
+                            support_consumed: 0,
+                            junior_face_burned: 0,
+                            principal_used: 0,
+                            insurance_used: 0,
+                            residual_booked: 0,
+                            explicit_loss: 0,
+                            other_domain_charged: 0,
+                        },
+                        kf_net_settled,
+                    ));
+                }
                 leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
             }
         }
@@ -32140,6 +32208,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
             kf_net_settled = prepared.net;
             self.settle_account_kf_effects_not_atomic(account, true, &mut 0u8)?;
+            // RC15-1: the other legs' pending B too, as tag 43 does (same helper, same chunking).
+            let b_settled = self.settle_other_legs_b_before_forfeit_not_atomic(
+                account,
+                asset_index,
+                b_loss_atom_budget,
+            )?;
+            if !b_settled.1 {
+                self.validate_shape()?;
+                account.validate_with_market(&self.as_view())?;
+                return Ok((
+                    DeadLegForfeitOutcomeV16 {
+                        detached: false,
+                        positive_pnl_forfeited: 0,
+                        loss_settled: kf_net_settled.min(0).unsigned_abs(),
+                        support_consumed: 0,
+                        junior_face_burned: 0,
+                        principal_used: 0,
+                        insurance_used: 0,
+                        residual_booked: 0,
+                        explicit_loss: 0,
+                        other_domain_charged: 0,
+                    },
+                    kf_net_settled,
+                ));
+            }
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
