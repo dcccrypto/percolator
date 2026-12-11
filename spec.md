@@ -1976,7 +1976,8 @@ account and no fresh oracle. Departures, each deliberate:
    removes a branch.
 3. Lapsed backing buckets the settle reads are expired in the same call, all of them (bounded by the
    account's source-domain cap). Upstream's engine expires one bucket per call (c09d4575) to bound CU; here
-   one call is needed for the exit to stay one call. Worst-case CU must be measured before deploy.
+   one call is needed for the exit to stay one call. Measured (item 5): 3 lapsed buckets expired in the
+   exit, with pending B on 3 legs, is 350,347 CU (tag 130).
 4. Tag 43 (owner forfeit, `RecoveryLegExitV16::Forfeit`) with another open leg settles the account first
    (council percolator421 HIGH: before, the owner could forfeit first and keep a stale other-asset gain
    while asset 0's insurance / B paid the dead leg's shortfall, 64,909 in `r2d`). If the dead leg's own
@@ -2017,8 +2018,12 @@ account and no fresh oracle. Departures, each deliberate:
    only re-stamp the stored price). On tag 43 the skip is caller-selectable: the owner
    chooses whether to append a pre-soft-stale Hybrid feed's oracle accounts (tag 130 likewise for its
    caller). Still open: a skipped asset, and a gap longer than 4 x `max_accrual_dt_slots`. Worst-case CU
-   at 4 held assets (the wrapper's cap, `WRAPPER_MAX_PORTFOLIO_ASSETS`) is printed by #828 CI. Spec-compliant
-   alternative: refuse unless every other asset was accrued in this slot.
+   at 4 held assets (the wrapper's cap, `WRAPPER_MAX_PORTFOLIO_ASSETS`) is printed by #828 CI
+   (`[r4-cu]`, local LiteSVM at this head): 3 other assets 4 slots behind: tag 130 238,940 / tag 43
+   234,721; plus pending B on all 3 other legs (a bankrupt short liquidated on each): 336,867 / 331,338;
+   plus 3 lapsed backing buckets that the exit itself expires (RC23-4): 350,347 / 344,818. One call each,
+   about 4x under 1.4M. Spec-compliant alternative: refuse unless every other asset was accrued in this
+   slot.
 6. Fork departure for safety (RC7, council rc-eng421-r2 finding 1): when the dead leg's K/F net is a gain,
    tag 43 forfeits only the part the account does not need. The part covering its own deficit (negative
    PnL principal cannot pay, plus the leg's pending B loss) is credited the ordinary way
