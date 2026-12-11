@@ -1501,11 +1501,15 @@ fn rc24_crank_refreshes_the_bound_counterparty_before_it_classifies() {
 #[test]
 fn rc24_bound_counterparty_refresh_then_crank_moves_the_counterparty_no_further() {
     let mut w = rc24_stale_underwater_cp_world();
-    let ran = w.with(2, |m, c| m.refresh_bound_counterparty_not_atomic(c, 1));
+    let ran = w.with2(0, 2, |m, a, c| {
+        m.refresh_bound_counterparty_not_atomic(&a.as_view(), c, 1)
+    });
     assert_eq!(ran, Ok(true));
     assert!(equity(&w.accounts[2]) < 0);
     let lp_after_refresh = bytemuck::bytes_of(&w.accounts[2]).to_vec();
-    let again = w.with(2, |m, c| m.refresh_bound_counterparty_not_atomic(c, 1));
+    let again = w.with2(0, 2, |m, a, c| {
+        m.refresh_bound_counterparty_not_atomic(&a.as_view(), c, 1)
+    });
     assert_eq!(again, Ok(true));
     assert_eq!(
         bytemuck::bytes_of(&w.accounts[2]).to_vec(),
@@ -1520,9 +1524,24 @@ fn rc24_bound_counterparty_refresh_then_crank_moves_the_counterparty_no_further(
         bytemuck::bytes_of(&w.accounts[2]).to_vec(),
         lp_after_refresh
     );
-    // Wrong asset or no leg there: nothing to refresh.
+    // Not a possible counterparty of the account: the LP holds no asset-0 leg, and account 1
+    // holds no asset-1 leg. Nothing is refreshed.
+    let lp_now = bytemuck::bytes_of(&w.accounts[2]).to_vec();
     assert_eq!(
-        w.with(2, |m, c| m.refresh_bound_counterparty_not_atomic(c, 0)),
+        w.with2(0, 2, |m, a, c| m.refresh_bound_counterparty_not_atomic(
+            &a.as_view(),
+            c,
+            0
+        )),
         Ok(false)
     );
+    assert_eq!(
+        w.with2(1, 2, |m, a, c| m.refresh_bound_counterparty_not_atomic(
+            &a.as_view(),
+            c,
+            1
+        )),
+        Ok(false)
+    );
+    assert_eq!(bytemuck::bytes_of(&w.accounts[2]).to_vec(), lp_now);
 }

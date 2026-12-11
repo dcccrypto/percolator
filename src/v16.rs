@@ -22340,20 +22340,24 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// A permissionless refresh of a standing account: no position, fee or insurance moves.
     pub fn refresh_bound_counterparty_not_atomic(
         &mut self,
+        account: &PortfolioV16View<'_>,
         counterparty: &mut PortfolioV16ViewMut<'_>,
         bound_asset: usize,
     ) -> V16Result<bool> {
         if decode_market_mode(self.header.mode)? != MarketModeV16::Live {
             return Ok(false);
         }
-        let cp_leg = match Self::active_leg_for_asset(&counterparty.as_view(), bound_asset) {
+        // Only a counterparty that could take this account's close: the account holds a leg on
+        // the bound asset and the counterparty is eligible on the opposite side (the liquidation's
+        // own preflight). Anything else is never consulted, so it is never touched.
+        let leg = match Self::active_leg_for_asset(account, bound_asset) {
             Ok(leg) if leg.active => leg,
             _ => return Ok(false),
         };
         if !self.counterparty_eligible_for_matched_close(
             &counterparty.as_view(),
             bound_asset,
-            cp_leg.side,
+            opposite_side(leg.side),
         )? {
             return Ok(false);
         }
@@ -22464,7 +22468,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             if !counterparty_refreshed && matches!(plan, AutoCrankPlanV16::Liquidate { .. }) {
                 if let Some((cp, bound_asset)) = counterparty.as_mut() {
                     if !self.account_cert_is_current(&cp.as_view())?
-                        && self.refresh_bound_counterparty_not_atomic(cp, *bound_asset)?
+                        && self.refresh_bound_counterparty_not_atomic(
+                            &account.as_view(),
+                            cp,
+                            *bound_asset,
+                        )?
                     {
                         counterparty_refreshed = true;
                         continue;
