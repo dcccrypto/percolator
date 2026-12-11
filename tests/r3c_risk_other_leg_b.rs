@@ -13,10 +13,9 @@
 //! carries pending B loss; red on b96750f7 (k=13: 5,743 booked on others; k=14: 35,456), green
 //! once tag 43 settles every other leg's B before the forfeit.
 use percolator::{
-    LiquidationRequestV16, PermissionlessCrankActionV16, PermissionlessCrankRequestV16,
-    PermissionlessProgressOutcomeV16,
-    AssetLifecycleV16, AssetStateV16, EngineAssetSlotV16Account, Market,
-    MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, PortfolioAccountV16Account,
+    AssetLifecycleV16, AssetStateV16, EngineAssetSlotV16Account, LiquidationRequestV16, Market,
+    MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, PermissionlessCrankActionV16,
+    PermissionlessCrankRequestV16, PermissionlessProgressOutcomeV16, PortfolioAccountV16Account,
     PortfolioV16ViewMut, ProvenanceHeaderV16, ProvenanceHeaderV16Account, TradeRequestV16,
     V16Config, V16Error,
 };
@@ -38,8 +37,16 @@ struct Book {
 
 impl Book {
     /// L long `q` on each of n assets against short S_a = account a+1. ins[a] into (a, Short).
-    fn new(n: usize, l_dep: u128, ins: &[u128]) -> Self { Self::new2(n, l_dep, ins, &vec![RICH; n], None) }
-    fn new2(n: usize, l_dep: u128, ins: &[u128], sdep: &[u128], x: Option<(usize, u128, i128)>) -> Self {
+    fn new(n: usize, l_dep: u128, ins: &[u128]) -> Self {
+        Self::new2(n, l_dep, ins, &vec![RICH; n], None)
+    }
+    fn new2(
+        n: usize,
+        l_dep: u128,
+        ins: &[u128],
+        sdep: &[u128],
+        x: Option<(usize, u128, i128)>,
+    ) -> Self {
         let mut cfg = V16Config::public_user_fund_with_market_slots(n as u16, n as u32, 0, 10);
         cfg.initial_margin_bps = 1_000;
         cfg.maintenance_margin_bps = 1_000;
@@ -220,7 +227,6 @@ impl Book {
     }
 }
 
-
 impl Book {
     fn st(&self) -> String {
         let s = self.state();
@@ -246,15 +252,26 @@ impl Book {
                 PermissionlessProgressOutcomeV16::AccountCurrent => return Ok(()),
                 PermissionlessProgressOutcomeV16::AccountBChunk(_) => continue,
                 PermissionlessProgressOutcomeV16::SourceBackingExpired { .. } => continue,
-                o => { println!("   crank {i} -> {o:?}"); return Ok(()); }
+                o => {
+                    println!("   crank {i} -> {o:?}");
+                    return Ok(());
+                }
             }
         }
         Err(V16Error::NonProgress)
     }
     fn liq(&mut self, i: usize, asset: usize) -> String {
-        format!("{:?}", self.tx(i, |m, a| m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: asset })))
+        format!(
+            "{:?}",
+            self.tx(i, |m, a| m.liquidate_account_not_atomic(
+                a,
+                LiquidationRequestV16 { asset_index: asset }
+            ))
+        )
     }
-    fn eq(&self, i: usize) -> i128 { self.accounts[i].capital.get() as i128 + self.accounts[i].pnl.get() }
+    fn eq(&self, i: usize) -> i128 {
+        self.accounts[i].capital.get() as i128 + self.accounts[i].pnl.get()
+    }
 }
 
 /// Break 1: the OTHER leg carries a pending B loss (social loss from a bankrupt short on asset 1).
@@ -264,7 +281,9 @@ impl Book {
 fn r3c_risk_other_leg_pending_b_loss() {
     let mut bad = vec![];
     for k in [6usize, 10, 12, 13, 14, 15] {
-        if let Err(e) = std::panic::catch_unwind(|| case_b(k)) { bad.push((k, e.downcast_ref::<String>().cloned())); }
+        if let Err(e) = std::panic::catch_unwind(|| case_b(k)) {
+            bad.push((k, e.downcast_ref::<String>().cloned()));
+        }
     }
     println!("RESULT B bad={bad:?}");
     assert!(bad.is_empty());
@@ -272,16 +291,36 @@ fn r3c_risk_other_leg_pending_b_loss() {
 fn case_b(k: usize) {
     println!("==== case B k={k}");
     // L long 1000 on asset 0 (vs S0 rich), long 1000 on asset 1 vs S1 rich, + long 1000 vs X (small).
-    let mut b = Book::new2(2, 300_000, &[0, 0], &[RICH, RICH], Some((1, 100_000, 1_000)));
-    for _ in 0..3 { b.step(1, true); }
-    for a in 1..=2 { b.refresh(a).unwrap(); }
+    let mut b = Book::new2(
+        2,
+        300_000,
+        &[0, 0],
+        &[RICH, RICH],
+        Some((1, 100_000, 1_000)),
+    );
+    for _ in 0..3 {
+        b.step(1, true);
+    }
+    for a in 1..=2 {
+        b.refresh(a).unwrap();
+    }
     b.refresh(3).ok();
-    println!(" X before liq: cap {} pnl {}", b.accounts[3].capital.get(), b.accounts[3].pnl.get());
+    println!(
+        " X before liq: cap {} pnl {}",
+        b.accounts[3].capital.get(),
+        b.accounts[3].pnl.get()
+    );
     println!(" liq X -> {}", b.liq(3, 1));
     println!(" after liq: {}", b.st());
-    for _ in 0..k { b.step(1, false); }
-    for _ in 0..3 { b.step(0, true); }
-    for a in 1..=2 { println!(" refresh S{a} {:?}", b.refresh(a)); }
+    for _ in 0..k {
+        b.step(1, false);
+    }
+    for _ in 0..3 {
+        b.step(0, true);
+    }
+    for a in 1..=2 {
+        println!(" refresh S{a} {:?}", b.refresh(a));
+    }
     b.recover(0);
     let mut stale = b.clone();
     let mut honest = b.clone();
@@ -295,24 +334,44 @@ fn case_b(k: usize) {
     println!(" L equity stale {} honest {}", stale.eq(L), honest.eq(L));
     // RC15-1: after the forfeit and a keeper settle, every charge (budgets, insurance, every B
     // index) and every OTHER account is equal in both orders, and L has no deficit left over.
-    stale.conservation("stale"); honest.conservation("honest");
+    stale.conservation("stale");
+    honest.conservation("honest");
     let (s, h) = (stale.state(), honest.state());
-    assert!(stale.accounts[L].pnl.get().min(0) >= honest.accounts[L].pnl.get().min(0),
-        "RC7 gap: stale L deficit {} vs honest {}", stale.accounts[L].pnl.get(), honest.accounts[L].pnl.get());
-    assert_eq!((&s.0, s.1, &s.2, &s.3[1..]), (&h.0, h.1, &h.2, &h.3[1..]), "charges differ after forfeit");
+    assert!(
+        stale.accounts[L].pnl.get().min(0) >= honest.accounts[L].pnl.get().min(0),
+        "RC7 gap: stale L deficit {} vs honest {}",
+        stale.accounts[L].pnl.get(),
+        honest.accounts[L].pnl.get()
+    );
+    assert_eq!(
+        (&s.0, s.1, &s.2, &s.3[1..]),
+        (&h.0, h.1, &h.2, &h.3[1..]),
+        "charges differ after forfeit"
+    );
     // a keeper liquidates L's asset-1 leg in both worlds: who pays L's deficit?
     let stale_liq = stale.liq(L, 1);
     println!(" stale liq L a1 -> {stale_liq}");
     println!(" honest liq L a1 -> {}", honest.liq(L, 1));
-    println!(" after liq stale  {}\n after liq honest {}", stale.st(), honest.st());
-    stale.conservation("stale"); honest.conservation("honest");
+    println!(
+        " after liq stale  {}\n after liq honest {}",
+        stale.st(),
+        honest.st()
+    );
+    stale.conservation("stale");
+    honest.conservation("honest");
     let (s, h) = (stale.state(), honest.state());
     // In the stale order the owner forfeited the dead-leg gain it did not need (its own choice),
     // so L sits at 0 equity and its asset-1 leg is liquidatable; that liquidation books nothing
     // (its side then empties and resets B, which no account holds). Nobody else pays.
-    assert!(!stale_liq.contains("residual_booked: ") || stale_liq.contains("residual_booked: 0,"),
-        "stale liquidation of L booked a residual: {stale_liq}");
-    assert_eq!((&s.0, s.1, &s.3[1..]), (&h.0, h.1, &h.3[1..]), "charges differ after liquidation");
+    assert!(
+        !stale_liq.contains("residual_booked: ") || stale_liq.contains("residual_booked: 0,"),
+        "stale liquidation of L booked a residual: {stale_liq}"
+    );
+    assert_eq!(
+        (&s.0, s.1, &s.3[1..]),
+        (&h.0, h.1, &h.3[1..]),
+        "charges differ after liquidation"
+    );
 }
 
 /// Break 2: the dead leg's gain is only partly backed (its counterparty S0 is bankrupt), so a
@@ -321,7 +380,9 @@ fn case_b(k: usize) {
 fn r3c_risk_haircut_source_domain() {
     let mut bad = vec![];
     for k in [3usize, 4, 5, 6, 7] {
-        if let Err(e) = std::panic::catch_unwind(|| case_h(k)) { bad.push((k, e.downcast_ref::<String>().cloned())); }
+        if let Err(e) = std::panic::catch_unwind(|| case_h(k)) {
+            bad.push((k, e.downcast_ref::<String>().cloned()));
+        }
     }
     println!("RESULT H bad={bad:?}");
     assert!(bad.is_empty());
@@ -329,9 +390,15 @@ fn r3c_risk_haircut_source_domain() {
 fn case_h(k: usize) {
     println!("==== case H k={k}");
     let mut b = Book::new2(2, 200_000, &[0, 0], &[100_000, RICH], None);
-    for _ in 0..k { b.step(1, false); }
-    for _ in 0..3 { b.step(0, true); }
-    for a in 1..=2 { println!(" refresh S{a} {:?}", b.refresh(a)); }
+    for _ in 0..k {
+        b.step(1, false);
+    }
+    for _ in 0..3 {
+        b.step(0, true);
+    }
+    for a in 1..=2 {
+        println!(" refresh S{a} {:?}", b.refresh(a));
+    }
     b.recover(0);
     let mut stale = b.clone();
     let mut honest = b.clone();
@@ -340,10 +407,15 @@ fn case_h(k: usize) {
     println!(" honest forfeit -> {:?}", honest.forfeit(0));
     println!(" stale  {}\n honest {}", stale.st(), honest.st());
     println!(" L equity stale {} honest {}", stale.eq(L), honest.eq(L));
-    stale.conservation("stale"); honest.conservation("honest");
+    stale.conservation("stale");
+    honest.conservation("honest");
     let (s, h) = (stale.state(), honest.state());
-    assert!(stale.accounts[L].pnl.get().min(0) >= honest.accounts[L].pnl.get().min(0),
-        "haircut gap: stale L pnl {} vs honest {}", stale.accounts[L].pnl.get(), honest.accounts[L].pnl.get());
+    assert!(
+        stale.accounts[L].pnl.get().min(0) >= honest.accounts[L].pnl.get().min(0),
+        "haircut gap: stale L pnl {} vs honest {}",
+        stale.accounts[L].pnl.get(),
+        honest.accounts[L].pnl.get()
+    );
     assert_eq!((s.0, s.1, s.2), (h.0, h.1, h.2), "charges differ");
 }
 
@@ -351,10 +423,18 @@ fn case_h(k: usize) {
 #[test]
 fn r3c_risk_three_asset_partial() {
     let mut b = Book::new2(3, 300_000, &[0, 0, 0], &[RICH; 3], None);
-    for _ in 0..3 { b.step(1, false); }
-    for _ in 0..2 { b.step(2, false); }
-    for _ in 0..6 { b.step(0, true); }
-    for a in 1..=3 { b.refresh(a).unwrap(); }
+    for _ in 0..3 {
+        b.step(1, false);
+    }
+    for _ in 0..2 {
+        b.step(2, false);
+    }
+    for _ in 0..6 {
+        b.step(0, true);
+    }
+    for a in 1..=3 {
+        b.refresh(a).unwrap();
+    }
     b.recover(0);
     let mut stale = b.clone();
     let mut honest = b.clone();
@@ -362,7 +442,8 @@ fn r3c_risk_three_asset_partial() {
     honest.refresh(L).unwrap();
     println!(" honest forfeit -> {:?}", honest.forfeit(0));
     println!(" stale  {}\n honest {}", stale.st(), honest.st());
-    stale.conservation("stale"); honest.conservation("honest");
+    stale.conservation("stale");
+    honest.conservation("honest");
     let (s, h) = (stale.state(), honest.state());
     assert_eq!((s.0, s.1, s.2, &s.3[1..]), (h.0, h.1, h.2, &h.3[1..]));
     assert!(stale.eq(L) <= honest.eq(L));

@@ -108,7 +108,17 @@ impl Book {
             for i in 0..=N {
                 b.refresh(i).unwrap();
             }
-            let st = format!("{:?} {:?}", b.header.loss_stale_active, (0..N).map(|i| (b.asset(i).slot_last, b.asset(i).stale_account_count_long, b.asset(i).stale_account_count_short)).collect::<Vec<_>>());
+            let st = format!(
+                "{:?} {:?}",
+                b.header.loss_stale_active,
+                (0..N)
+                    .map(|i| (
+                        b.asset(i).slot_last,
+                        b.asset(i).stale_account_count_long,
+                        b.asset(i).stale_account_count_short
+                    ))
+                    .collect::<Vec<_>>()
+            );
             let r = {
                 let px = b.p[1];
                 let mut m = MarketGroupV16ViewMut::new(&mut b.header, &mut b.markets);
@@ -116,7 +126,12 @@ impl Book {
                 m.execute_trade_with_fee_loss_stale_scoped_not_atomic(
                     &mut PortfolioV16ViewMut::new(&mut l[Y]),
                     &mut PortfolioV16ViewMut::new(&mut r[0]),
-                    TradeRequestV16 { asset_index: 1, size_q: 1_000, exec_price: px, fee_bps: 0 },
+                    TradeRequestV16 {
+                        asset_index: 1,
+                        size_q: 1_000,
+                        exec_price: px,
+                        fee_bps: 0,
+                    },
                     true,
                 )
             };
@@ -235,7 +250,9 @@ impl Book {
                     asset_index: asset,
                     effective_price: px,
                     funding_rate_e9: 0,
-                    action: percolator::PermissionlessCrankActionV16::SettleB { asset_index: asset },
+                    action: percolator::PermissionlessCrankActionV16::SettleB {
+                        asset_index: asset,
+                    },
                 },
             )
             .map(|_| ())
@@ -243,17 +260,21 @@ impl Book {
     }
     /// Any active leg of account `i` whose B snapshot is behind its side's B index.
     fn pending_b(&self, i: usize) -> bool {
-        self.accounts[i].legs.iter().map(|l| l.try_to_runtime().unwrap()).any(|l| {
-            if !l.active {
-                return false;
-            }
-            let s = self.asset(l.asset_index as usize);
-            let target = match l.side {
-                percolator::SideV16::Long => s.b_long_num,
-                percolator::SideV16::Short => s.b_short_num,
-            };
-            target > l.b_snap
-        })
+        self.accounts[i]
+            .legs
+            .iter()
+            .map(|l| l.try_to_runtime().unwrap())
+            .any(|l| {
+                if !l.active {
+                    return false;
+                }
+                let s = self.asset(l.asset_index as usize);
+                let target = match l.side {
+                    percolator::SideV16::Long => s.b_long_num,
+                    percolator::SideV16::Short => s.b_short_num,
+                };
+                target > l.b_snap
+            })
     }
     fn expire_all(&mut self) {
         let now = self.header.current_slot.get();
@@ -362,7 +383,10 @@ fn build(s: Shape) -> Book {
                 )
             })
             .unwrap();
-        assert!(liq.residual_booked != 0, "X must leave a B residual: {liq:?}");
+        assert!(
+            liq.residual_booked != 0,
+            "X must leave a B residual: {liq:?}"
+        );
         assert!(b.asset(1).b_long_num != 0, "B on asset 1 long side");
         for _ in 0..3 {
             b.step(1, false);
@@ -426,7 +450,10 @@ fn stale_equals_honest(s: Shape, exit: Exit) -> usize {
         .unwrap_or_else(|e| panic!("{label}: stale exit must succeed in ONE call: {e:?}"));
     if s.b_victim {
         // a keeper settles L afterwards in the stale world too (B already settled by the exit)
-        assert!(!stale.pending_b(L), "{label}: stale exit left L's other-leg B unsettled");
+        assert!(
+            !stale.pending_b(L),
+            "{label}: stale exit left L's other-leg B unsettled"
+        );
     }
     let s1 = stale.charge_state();
     assert!(!stale.has_leg(L, 0), "{label}: dead leg left: {os}");
@@ -559,14 +586,16 @@ fn shape() -> impl Strategy<Value = Shape> {
         any::<bool>(),
         any::<bool>(),
     )
-        .prop_map(|(l_dep, ins0, m0, m1, m2, idle, other_in_recovery, b_victim)| Shape {
-            l_dep,
-            ins0,
-            moves: [m0, m1, m2],
-            idle,
-            other_in_recovery,
-            b_victim,
-        })
+        .prop_map(
+            |(l_dep, ins0, m0, m1, m2, idle, other_in_recovery, b_victim)| Shape {
+                l_dep,
+                ins0,
+                moves: [m0, m1, m2],
+                idle,
+                other_in_recovery,
+                b_victim,
+            },
+        )
 }
 
 proptest! {
@@ -639,7 +668,9 @@ fn exhausted_residue_case(exit: Exit) -> (Book, Book) {
     asset.a_long = 1;
     asset.a_short = 1;
     b.markets[1].engine.asset = percolator::AssetStateV16Account::from_runtime(&asset);
-    b.m().validate_shape().expect("residue fixture must be a valid shape");
+    b.m()
+        .validate_shape()
+        .expect("residue fixture must be a valid shape");
     let mut honest = b.clone();
     let _ = honest.refresh(L);
     honest.exit(exit).expect("honest exit");
@@ -655,7 +686,10 @@ fn exhausted_residue(exit: Exit) {
         percolator::SideModeV16::ResetPending,
         "{exit:?}: the exit did not move the exhausted residue into the reset epoch"
     );
-    assert_eq!(honest.asset(1).mode_long, percolator::SideModeV16::ResetPending);
+    assert_eq!(
+        honest.asset(1).mode_long,
+        percolator::SideModeV16::ResetPending
+    );
     // the exit leaves L's reset leg for the keeper's next refresh to detach (the refresh crank
     // detaches in the same call); after that refresh both orders hold the same book
     let _ = stale.refresh(L);
@@ -665,11 +699,22 @@ fn exhausted_residue(exit: Exit) {
         (h1.mode_long, h1.stored_pos_count_long),
         "{exit:?}: asset-1 long side differs from the honest order"
     );
-    assert_eq!(stale.has_leg(L, 1), honest.has_leg(L, 1), "{exit:?}: L's asset-1 leg");
-    assert_eq!(stale.charge_state(), honest.charge_state(), "{exit:?}: charges differ");
+    assert_eq!(
+        stale.has_leg(L, 1),
+        honest.has_leg(L, 1),
+        "{exit:?}: L's asset-1 leg"
+    );
+    assert_eq!(
+        stale.charge_state(),
+        honest.charge_state(),
+        "{exit:?}: charges differ"
+    );
     assert_eq!(
         (stale.accounts[L].capital.get(), stale.accounts[L].pnl.get()),
-        (honest.accounts[L].capital.get(), honest.accounts[L].pnl.get()),
+        (
+            honest.accounts[L].capital.get(),
+            honest.accounts[L].pnl.get()
+        ),
         "{exit:?}: L differs"
     );
 }
