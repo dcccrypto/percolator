@@ -67,8 +67,6 @@ pub use v16::*;
 #[cfg(all(not(kani), feature = "x1-diff"))]
 pub use v16::x1_diff_stats;
 #[cfg(not(kani))]
-pub use v16::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN;
-#[cfg(not(kani))]
 pub use v16::{
     adjust_slot_provider_principal, S10_MAX_MOVES_PER_INSTRUCTION, S10_MIN_MOVE_ATOMS, S10_PROTECT_FULL_PROVIDER_PRINCIPAL,
     active_bitmap_count_ones, active_bitmap_empty, active_bitmap_get, active_bitmap_is_empty,
@@ -187,3 +185,7 @@ pub use v16::mul_div_cancelled_factor_for_test;
 // PositionSlotMapV16::from_account vs. its pre-change loop (differential test only).
 #[cfg(all(not(kani), feature = "fuzz"))]
 pub use v16::position_slot_map_from_account_vs_reference_for_test;
+
+// RC25-1: tag 43 in market Resolved with another active leg is refused with this value.
+#[cfg(not(kani))]
+pub use v16::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN;
