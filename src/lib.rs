@@ -199,3 +199,7 @@ pub use v16::mul_div_cancelled_factor_for_test;
 // PositionSlotMapV16::from_account vs. its pre-change loop (differential test only).
 #[cfg(all(not(kani), feature = "fuzz"))]
 pub use v16::position_slot_map_from_account_vs_reference_for_test;
+
+// RC25-1: tag 43 in market Resolved with another active leg is refused with this value.
+#[cfg(not(kani))]
+pub use v16::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN;

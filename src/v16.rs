@@ -328,6 +328,15 @@ pub enum V16Error {
 
 pub type V16Result<T> = core::result::Result<T, V16Error>;
 
+/// RC25-1 (council rc-eng421-fc): owner forfeit (tag 43) in market Resolved on an account that
+/// holds another active leg. Resolved legs settle only through CloseResolved, which settles every
+/// leg together; a forfeit of one dead leg there would leave the account's gain on the other asset
+/// outside the dead leg's shortfall (charged to insurance or the opposite side). Use CloseResolved.
+/// A single-leg forfeit in Resolved is unchanged. It is an existing variant on purpose: `V16Error`
+/// is matched exhaustively by wrappers (including pinned base builds), so a new variant would break
+/// them; the wrapper checks this case before the call and returns its own code (Custom 164).
+pub const V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN: V16Error = V16Error::InvalidLeg;
+
 #[inline]
 pub const fn active_bitmap_empty() -> V16ActiveBitmap {
     V16_EMPTY_ACTIVE_BITMAP
@@ -20005,10 +20014,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         normalize_exhausted_sides: bool,
         s10_budget: &mut u8,
     ) -> V16Result<()> {
+        self.settle_account_kf_effects_except_slot_not_atomic(
+            account,
+            normalize_exhausted_sides,
+            s10_budget,
+            None,
+        )
+    }
+
+    /// `settle_account_kf_effects_not_atomic` over every active leg except `skip_slot` (the owner
+    /// forfeit of a dead leg settles all OTHER legs here and handles the dead leg itself, whose
+    /// gain it forfeits instead of crediting). `None` is the plain settlement of every leg.
+    fn settle_account_kf_effects_except_slot_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        normalize_exhausted_sides: bool,
+        s10_budget: &mut u8,
+        skip_slot: Option<usize>,
+    ) -> V16Result<()> {
         // The composing refresh/crank paths validate bitmap-to-leg consistency. Flat
         // accounts have no K/F work, and skipping a second full leg scan preserves
         // headroom for their bounded source-domain admission checks.
-        let active_bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        let mut active_bitmap = account.header.active_bitmap.map(V16PodU64::get);
+        if let Some(skip) = skip_slot {
+            active_bitmap = active_bitmap_with_cleared(active_bitmap, skip)?;
+        }
         let active_leg_count = active_bitmap_count_ones(active_bitmap);
         if active_leg_count == 0 {
             return Ok(());
@@ -20034,7 +20064,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut slot = 0usize;
         while slot < V16_MAX_PORTFOLIO_ASSETS_N {
             let leg = account.header.legs[slot].try_to_runtime()?;
-            if !leg.active {
+            if !leg.active || skip_slot == Some(slot) {
                 slot += 1;
                 continue;
             }
@@ -32554,7 +32584,39 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 0,
             )?;
         } else {
-            positive_pnl_forfeited = net as u128;
+            // RC7 (council rc-eng421-r2 finding 1): forfeit only the gain the account does not
+            // need. The part that covers the account's own deficit (what principal cannot pay
+            // of its negative PnL plus this leg's pending B loss) is credited the ordinary way,
+            // so a bankrupt owner's forfeit never moves that deficit onto other users. A solvent
+            // account forfeits the whole gain, as before. Toly's forfeit has the same gap
+            // (spec D14 item 6).
+            let gain = net as u128;
+            let keep = self
+                .forfeit_gain_needed_for_own_deficit(&account.as_view(), asset_index, leg)?
+                .min(gain);
+            if keep != 0 {
+                let source_domain =
+                    self.insurance_domain_index(asset_index, opposite_side(leg.side))?;
+                let claims_before = self
+                    .source_credit_for_domain(source_domain)?
+                    .positive_claim_bound_num;
+                self.apply_signed_kf_delta_to_pnl(
+                    account,
+                    i128::try_from(keep).map_err(|_| V16Error::ArithmeticOverflow)?,
+                    Some(source_domain),
+                )?;
+                let claims_after = self
+                    .source_credit_for_domain(source_domain)?
+                    .positive_claim_bound_num;
+                let credited = i128::try_from(claims_after.saturating_sub(claims_before))
+                    .map_err(|_| V16Error::ArithmeticOverflow)?;
+                self.add_kf_pending_credit(source_domain, credited)?;
+                for side in [SideV16::Long, SideV16::Short] {
+                    let domain = self.insurance_domain_index(asset_index, side)?;
+                    self.clamp_kf_pending_credit_to_claims(domain)?;
+                }
+            }
+            positive_pnl_forfeited = gain - keep;
         }
 
         Self::record_account_funding_flow(account, leg.side, f_delta)?;
@@ -32589,6 +32651,34 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             support_consumed,
             junior_face_burned,
         ))
+    }
+
+    /// RC7: how much of a forfeited K/F gain the account itself needs: the part of its negative
+    /// PnL that principal cannot pay, plus the forfeited leg's whole pending B loss (settled right
+    /// after the forfeit), net of any positive PnL. 0 for a solvent account.
+    fn forfeit_gain_needed_for_own_deficit(
+        &self,
+        account: &PortfolioV16View<'_>,
+        asset_index: usize,
+        leg: PortfolioLegV16,
+    ) -> V16Result<u128> {
+        let target = self.b_target_for_leg(asset_index, leg)?;
+        let b_loss = if target > leg.b_snap {
+            leg.loss_weight
+                .checked_mul(target - leg.b_snap)
+                .and_then(|v| v.checked_add(leg.b_rem))
+                .map_or(u128::MAX, |num| num / SOCIAL_LOSS_DEN)
+        } else {
+            0
+        };
+        let pnl = account.header.pnl.get();
+        let owed = b_loss.saturating_add(pnl.min(0).unsigned_abs());
+        let covered = account
+            .header
+            .capital
+            .get()
+            .saturating_add(pnl.max(0).unsigned_abs());
+        Ok(owed.saturating_sub(covered))
     }
 
     /// Whole atoms of new loss-created backing that existing claimants of
@@ -32930,6 +33020,60 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok((outcome, kf_net_settled))
     }
 
+    /// Commit every lapsed source-backing expiry the account's settlement would read (its source
+    /// roster and each leg's latent favorable domain), as the refresh crank does before it settles
+    /// (permissionless; wrapper tag 89 `ExpireBackingBucket`). Each expiry moves one Fresh bucket
+    /// out of Fresh, so the loop ends; the cap is the scan's own domain bound.
+    fn commit_lapsed_source_backing_for_account_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+    ) -> V16Result<()> {
+        let mut expiries = 0usize;
+        while self
+            .expire_first_lapsed_source_backing_for_account_not_atomic(&account.as_view())?
+            .is_some()
+        {
+            expiries += 1;
+            if expiries > PORTFOLIO_SOURCE_DOMAIN_CAP + V16_MAX_PORTFOLIO_ASSETS_N {
+                return Err(V16Error::NonProgress);
+            }
+        }
+        Ok(())
+    }
+
+    /// RC15-1: settle the pending B loss of every active leg except `asset_index`'s, one chunk of
+    /// `b_loss_atom_budget` per leg, exactly as the SettleB crank does after its K/F step.
+    /// Returns (B loss settled, finished); `finished == false` means a chunk is still pending.
+    fn settle_other_legs_b_before_forfeit_not_atomic(
+        &mut self,
+        account: &mut PortfolioV16ViewMut<'_>,
+        asset_index: usize,
+        b_loss_atom_budget: u128,
+    ) -> V16Result<(u128, bool)> {
+        let mut settled = 0u128;
+        let mut slot = 0usize;
+        while slot < V16_MAX_PORTFOLIO_ASSETS_N {
+            let leg = account.header.legs[slot].try_to_runtime()?;
+            slot += 1;
+            if !leg.active || leg.asset_index as usize == asset_index {
+                continue;
+            }
+            let other = leg.asset_index as usize;
+            if self.b_target_for_leg(other, leg)? <= leg.b_snap {
+                continue;
+            }
+            self.mark_leg_b_stale(account, other)?;
+            let chunk = self.settle_account_b_chunk(account, other, b_loss_atom_budget)?;
+            settled = settled
+                .checked_add(chunk.loss)
+                .ok_or(V16Error::ArithmeticOverflow)?;
+            if chunk.remaining_after != 0 {
+                return Ok((settled, false));
+            }
+        }
+        Ok((settled, true))
+    }
+
     /// Shared body of the owner forfeit (tag 43) and the permissionless close at mark (tag 130).
     /// Returns the forfeit outcome and, for `CloseAtMark`, the K/F net the ordinary settlement
     /// applied (0 for `Forfeit`).
@@ -32955,17 +33099,177 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Err(V16Error::LockActive);
         }
         let mut kf_net_settled = 0i128;
+        // Tag 43 with another open leg: the dead leg's own K/F loss settled the ordinary way
+        // together with every other leg (see below); added to the outcome's `loss_settled`.
+        let mut forfeit_presettled_loss = 0u128;
+        // RC25-1 (council rc-eng421-fc, attacker veto; replaces RC23-1). In market Resolved,
+        // tag 43 is refused for an account with any other active leg, before any mutation.
+        // RC23-1 skipped the other-leg settle there, so a dead leg's loss beyond capital was
+        // charged to the dead asset's insurance (or B on the opposite side) while the owner kept
+        // the other-asset gain, which CloseResolved then paid in full. CloseResolved settles
+        // every leg together, so it is the exit there and the refusal removes none. A single-leg
+        // tag 43 in Resolved is unchanged; Live and market Recovery keep the settle below.
+        if exit == RecoveryLegExitV16::Forfeit
+            && decode_market_mode(self.header.mode)? == MarketModeV16::Resolved
+        {
+            let dead_slot =
+                Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+            if active_bitmap_count_ones(active_bitmap_with_cleared(
+                account.header.active_bitmap.map(V16PodU64::get),
+                dead_slot,
+            )?) != 0
+            {
+                return Err(V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN);
+            }
+        }
+        if exit == RecoveryLegExitV16::Forfeit
+            && decode_market_mode(self.header.mode)? != MarketModeV16::Resolved
+        {
+            // Council percolator421 HIGH (tag 43): the owner forfeit settled nothing but this leg,
+            // so an unsettled gain on ANOTHER asset still sat outside the waterfall below: the
+            // dead leg's shortfall was charged to this asset's insurance / B index and the owner
+            // kept the gain (the same selective bankruptcy tag 130 closes below; Toly's engine
+            // `forfeit_recovery_leg_not_atomic` has the same gap, Lean has no owner forfeit and
+            // its Op 13 covers every leg). With another open leg, settle the account first the
+            // way the refresh crank and tag 130 do (lapsed backing committed first):
+            // - dead leg's K/F net <= 0: EVERY leg, this one included. Settling a loss is what
+            //   any crank may do at any time, so the result equals the honest order (refresh,
+            //   then forfeit) exactly, backing buckets included;
+            // - dead leg's K/F net > 0: every OTHER leg; this leg's gain is then forfeited below
+            //   (the owner's choice), except the part the account needs to cover its own
+            //   deficit (RC7, `forfeit_gain_needed_for_own_deficit`), so it charges nobody.
+            // A single-leg forfeit is unchanged. RC20-1 (council rc-eng421-f): this runs in market
+            // Live AND market-wide Recovery. It used to be Live-only on the grounds that Resolve
+            // settles every leg next, but the forfeit below spends insurance first, so in
+            // Recovery the dead leg's shortfall was charged to insurance while the owner kept an
+            // unsettled gain on another asset. Settling here is what a refresh crank does in
+            // market Recovery for K/F, so the K/F result equals the honest order (with pending B
+            // the crank returns LockActive and refresh BStale there; the result still equals Live).
+            // Not reached in market Resolved: RC25-1 above refuses tag 43 there when another leg
+            // is open (CloseResolved, `settle_resolved_account_kf_not_atomic`, is the exit).
+            let dead_slot =
+                Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+            let other_legs = active_bitmap_count_ones(active_bitmap_with_cleared(
+                account.header.active_bitmap.map(V16PodU64::get),
+                dead_slot,
+            )?);
+            if other_legs != 0 {
+                self.commit_lapsed_source_backing_for_account_not_atomic(account)?;
+                let dead_slot =
+                    Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+                let (_, prepared) =
+                    self.prepare_account_kf_settlement_entry(account, dead_slot, true)?;
+                let skip = if prepared.net > 0 {
+                    Some(dead_slot)
+                } else {
+                    forfeit_presettled_loss = prepared.net.unsigned_abs();
+                    None
+                };
+                self.settle_account_kf_effects_except_slot_not_atomic(
+                    account, true, &mut 0u8, skip,
+                )?;
+                // RC15-1 (council rc-eng421-r3c, 2 vetoes): settle every OTHER leg fully, B
+                // included, before the forfeit below reads the account's own deficit. With K/F
+                // only, another leg's pending B loss (social loss from a bankrupt counterparty)
+                // was still outside the account's PnL, so `forfeit_gain_needed_for_own_deficit`
+                // kept nothing and that B loss later landed on other users. This is the SettleB
+                // crank's own step (chunked, caller's budget); an unfinished chunk returns
+                // progress with the dead leg untouched, and the next tag 43 continues (Toly
+                // 08abab6 settles every leg before the clear).
+                let b_settled = self.settle_other_legs_b_before_forfeit_not_atomic(
+                    account,
+                    asset_index,
+                    b_loss_atom_budget,
+                )?;
+                forfeit_presettled_loss = forfeit_presettled_loss
+                    .checked_add(b_settled.0)
+                    .ok_or(V16Error::ArithmeticOverflow)?;
+                if !b_settled.1 {
+                    self.validate_shape()?;
+                    account.validate_with_market(&self.as_view())?;
+                    return Ok((
+                        DeadLegForfeitOutcomeV16 {
+                            detached: false,
+                            positive_pnl_forfeited: 0,
+                            loss_settled: forfeit_presettled_loss,
+                            support_consumed: 0,
+                            junior_face_burned: 0,
+                            principal_used: 0,
+                            insurance_used: 0,
+                            residual_booked: 0,
+                            explicit_loss: 0,
+                            other_domain_charged: 0,
+                        },
+                        kf_net_settled,
+                    ));
+                }
+                leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
+            }
+        }
         if exit == RecoveryLegExitV16::CloseAtMark {
-            // Ordinary K/F (and rent) settlement of THIS leg only, as a crank would do it:
-            // a gain becomes a source-attributed claim, a loss is netted/realized. After this the
-            // leg is K/F-current, so the forfeit step below has nothing left to drop.
-            self.reconcile_account_impaired_counterparty_liens_not_atomic(account)?;
+            // Ordinary K/F (and rent) settlement, as a crank would do it: a gain becomes a
+            // source-attributed claim, a loss is netted/realized. After this the leg is
+            // K/F-current, so the forfeit step below has nothing left to drop.
+            //
+            // R2 (Toly 08abab6 fix #25.2, `handleClearDeadLeg` + `checkAllLegsFreshLoop`): EVERY
+            // open leg of the account is settled here, not only this one. Settling this leg
+            // alone let an unsettled gain on another asset sit out the waterfall below: the dead
+            // leg's shortfall was charged to this asset's insurance / B index and the owner
+            // realized the other gain afterwards ("selective bankruptcy", boring_57; pinned by
+            // tests/r2_cross_margin_dead_leg_clear.rs). Upstream instead REQUIRES the other legs
+            // to be refreshed in the same slot with their markets passed, which percolator-lean
+            // #34 shows can block the clear; all our assets live in this market account, so we
+            // settle them in place and the clear never needs another account, a same-slot
+            // refresh or a fresh oracle. This is the refresh crank's own settlement
+            // (`settle_account_kf_effects_not_atomic`, no oracle / B-current / freshness gate;
+            // its one lapsed-backing gate is cleared just below). A loss realized on another
+            // asset together with this one is recorded by the usual provenance rule and is then
+            // not this leg's to charge (`recovery_leg_exit_residual_charge`).
+            //
+            // Lapsed backing first (fix421): settling another leg's gain against this leg's loss
+            // reads that gain's counterparty backing bucket, and a bucket past its expiry slot
+            // that nobody has expired yet refuses `Stale` (`validate_source_domain_ledger_current`).
+            // The refresh crank commits that expiry before it settles (permissionless; wrapper
+            // tag 89 `ExpireBackingBucket` does the same), so commit it here for every lapsed
+            // bucket the account's settlement reads (its source roster and each leg's latent
+            // favorable domain). The clear then still takes ONE call, and its result equals the
+            // honest keeper order (expire, refresh, tag 130), pinned by
+            // `r2c_lapsed_backing_on_other_leg_does_not_block_the_clear`. Each expiry moves one
+            // Fresh bucket out of Fresh, so the loop ends; the cap is the scan's own domain bound.
+            self.commit_lapsed_source_backing_for_account_not_atomic(account)?;
             let leg_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
-            let (entry, prepared) =
+            // THIS leg's K/F net, reported as before (the prepare also runs the exhausted-side
+            // normalization once, so the account-wide prepare below sees the same targets).
+            let (_, prepared) =
                 self.prepare_account_kf_settlement_entry(account, leg_slot, true)?;
             kf_net_settled = prepared.net;
-            self.apply_account_kf_settlement_entry(account, entry, prepared, &mut 0u8)?;
+            self.settle_account_kf_effects_not_atomic(account, true, &mut 0u8)?;
+            // RC15-1: the other legs' pending B too, as tag 43 does (same helper, same chunking).
+            let b_settled = self.settle_other_legs_b_before_forfeit_not_atomic(
+                account,
+                asset_index,
+                b_loss_atom_budget,
+            )?;
+            if !b_settled.1 {
+                self.validate_shape()?;
+                account.validate_with_market(&self.as_view())?;
+                return Ok((
+                    DeadLegForfeitOutcomeV16 {
+                        detached: false,
+                        positive_pnl_forfeited: 0,
+                        loss_settled: kf_net_settled.min(0).unsigned_abs(),
+                        support_consumed: 0,
+                        junior_face_burned: 0,
+                        principal_used: 0,
+                        insurance_used: 0,
+                        residual_booked: 0,
+                        explicit_loss: 0,
+                        other_domain_charged: 0,
+                    },
+                    kf_net_settled,
+                ));
+            }
             leg = Self::active_leg_for_asset(&account.as_view(), asset_index)?;
         }
         if Self::leg_has_exhausted_effective_oi(self.asset_state(asset_index)?, leg)
@@ -33021,12 +33325,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let (loss_settled, positive_pnl_forfeited, support_consumed, junior_face_burned) =
             match exit {
                 RecoveryLegExitV16::Forfeit => {
-                    self.settle_forfeited_leg_kf_effects(account, asset_index)?
+                    let (loss, forfeited, support, burned) =
+                        self.settle_forfeited_leg_kf_effects(account, asset_index)?;
+                    (
+                        loss.checked_add(forfeit_presettled_loss)
+                            .ok_or(V16Error::ArithmeticOverflow)?,
+                        forfeited,
+                        support,
+                        burned,
+                    )
                 }
                 // K/F was settled the ordinary way above; nothing to forfeit.
-                RecoveryLegExitV16::CloseAtMark => {
-                    (kf_net_settled.min(0).unsigned_abs(), 0, 0, 0)
-                }
+                RecoveryLegExitV16::CloseAtMark => (kf_net_settled.min(0).unsigned_abs(), 0, 0, 0),
             };
 
         let mut total_loss_settled = loss_settled;

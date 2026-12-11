@@ -1809,7 +1809,7 @@ alternative:
 | # | Toly d5d3ee75 | Ours | Spec-compliant alternative |
 |---|---|---|---|
 | D9 | a loss burns the leg's own `posPnl`, free capital, then only THIS leg's `lockedMm` (`settleFirewallLoss` :634-660) | the whole portfolio's capital (cross-margin) | a per-leg MM firewall |
-| D8 | bad debt is written off (`writeOffShortfall` :602-606, `deficitMode`); Op 13 settles ONLY the closed leg (`settleAndRefreshLeg`) and books nothing else | a deficit that is THIS leg's own (unlocked single-leg account, or locked with this leg's loss domain on `loss_provenance`) draws the opposing domain's insurance first, then booked residual / CommitRecovery. Council r2 veto fix: any other deficit (realized on another asset, by several loss domains, or with no record) is NEVER charged to this asset's insurance or B index: the leg closes reduce-only and the deficit stays on the account; the exit that leaves the account flat resolves it as liquidation's `ResolveFlat` (the recorded live domain as far as it absorbs, the rest written off account-locally). WHO is charged follows liquidation's attribution rule (`recovery_leg_exit_residual_charge` = `liquidation_residual_charge` at a full close, #299 / req 5 + 27), for tag 130 and tag 43 alike; HOW MUCH does not: for a locked account whose record is this leg's own domain, liquidation charges that domain only up to one step of its capacity, never declares Recovery and leaves the rest on the account (`v16.rs` liquidation body, "never declares Recovery"), while this exit runs the full waterfall (principal, insurance, booked residual, else CommitRecovery). Accepted #299 crank timing (as in liquidation): a refresh that realizes this leg's own loss together with another domain's records it `Unattributable`, and that deficit is then written off account-locally on the flat exit, not charged to this asset (`k3_unattributable_*`). A deficit left on a retained zero-basis obligation is not cleared by `full_account_refresh_not_atomic`; the permissionless auto-crank's released-obligation step clears it (`k3_retained_obligation_deficit_cleared_by_auto_crank_not_by_refresh`) | skip insurance and B booking here and write the leg's own shortfall off as Toly does |
+| D8 | bad debt is written off (`writeOffShortfall` :602-606, `deficitMode`); Op 13 settles ONLY the closed leg (`settleAndRefreshLeg`) and books nothing else; since 08abab6 it refuses a shortfall clear unless every other leg is same-slot fresh (#25.2) | a deficit that is THIS leg's own (unlocked single-leg account, or locked with this leg's loss domain on `loss_provenance`) draws the opposing domain's insurance first, then booked residual / CommitRecovery. Council r2 veto fix: any other deficit (realized on another asset, by several loss domains, or with no record) is NEVER charged to this asset's insurance or B index: the leg closes reduce-only and the deficit stays on the account; the exit that leaves the account flat resolves it as liquidation's `ResolveFlat` (the recorded live domain as far as it absorbs, the rest written off account-locally). WHO is charged follows liquidation's attribution rule (`recovery_leg_exit_residual_charge` = `liquidation_residual_charge` at a full close, #299 / req 5 + 27), for tag 130 and tag 43 alike; HOW MUCH does not: for a locked account whose record is this leg's own domain, liquidation charges that domain only up to one step of its capacity, never declares Recovery and leaves the rest on the account (`v16.rs` liquidation body, "never declares Recovery"), while this exit runs the full waterfall (principal, insurance, booked residual, else CommitRecovery). Accepted #299 crank timing (as in liquidation): a refresh (or, since R2, the close's own all-legs settlement) that realizes this leg's own loss together with another domain's records it `Unattributable`, and that deficit is then written off account-locally on the flat exit, not charged to this asset (`k3_unattributable_*`). A deficit left on a retained zero-basis obligation is not cleared by `full_account_refresh_not_atomic`; the permissionless auto-crank's released-obligation step clears it (`k3_retained_obligation_deficit_cleared_by_auto_crank_not_by_refresh`) | skip insurance and B booking here and write the leg's own shortfall off as Toly does |
 | scope | whole market in WINDDOWN | one Recovery asset of a Live market | none needed (market-wide Recovery/Resolved has its own close) |
 | window | `exitWindow >= MIN_EXIT_WINDOW = 10` (Layout.lean:24, :911) | tag 130 waits `max(force_close_delay_slots, 10)` slots after the asset's last good oracle slot (`MIN_EXIT_WINDOW_SLOTS`, wrapper); the CONFIG floor stays 1 (tag 64, CloseResolved and SHUTDOWN still use the configured value) | floor `ConfigurePermissionlessResolve.force_close_delay_slots` itself at 10 |
 | steps | one call | may take several bounded calls (B chunk, source expiry) | none (same liveness, more transactions) |
@@ -1823,6 +1823,29 @@ full, zero equity, one atom short, two-asset D9, proptest), the wired Kani harne
 `tests/proofs_k3_single_leg_close_wired.rs` (production close) and the kernel-only bounded checks in
 `tests/proofs_k3_single_leg_close.rs`; `tests/recovery_pair_zero_close_nonprogress.rs` still pins tag 64's
 refusal on the same state.
+**R2 (08abab6 fix #25.2 / issue #34, 8 Dec 2026): the close settles every leg of the account first.**
+Toly 08abab6 makes `Op 13` refuse (`stalePortfolioLeg`) when the cleared leg leaves a shortfall unless every
+other open leg was refreshed in the same slot and its market was passed (`handleClearDeadLeg`
+Program.lean:1875-1887, `checkAllLegsFreshLoop` :341-357; boring_57), because an unsettled gain on another
+market could otherwise sit out the bad-debt waterfall ("selective bankruptcy"). Our close had that gap: it
+settled only the closed leg, so a stale gain on another asset let the dead leg's shortfall be charged to this
+asset's insurance / B index while the owner kept the gain. Now `recovery_leg_exit_not_atomic` (CloseAtMark)
+runs the refresh crank's own all-legs K/F settlement (`settle_account_kf_effects_not_atomic`) before the
+waterfall, so a stale order charges exactly what refresh-then-close charges. All our assets live in this
+market account, so the close needs no other account, no same-slot refresh and no fresh oracle: the liveness
+gap percolator-lean #34 reports against upstream's check does not arise. Departure (D14): we settle in place
+instead of requiring freshness. Pinned by `tests/r2_cross_margin_dead_leg_clear.rs`
+(`r2a_*` red on e0f4a026, `r2b_*` liveness: a dead bankrupt leg next to a winning, losing or long-unrefreshed
+leg, and two dead legs in either order, always clear in one call, with or without the counterparties current).
+The owner's tag 43 forfeit settles every other leg the same way before it forfeits the dead leg (D14 item 4;
+`r2d_*` red on 16529944).
+Lapsed backing (fix421, 8 Dec): settling another leg's gain reads its counterparty backing bucket, and a bucket
+past its expiry slot that nobody has expired refuses `Stale`. The close first commits the expiry of every
+lapsed bucket the account's settlement reads (the refresh crank and wrapper tag 89 `ExpireBackingBucket` do the
+same, permissionlessly), so it still clears in one call and charges exactly what the honest keeper order
+(expire, refresh, tag 130) charges (`r2c_lapsed_backing_on_other_leg_does_not_block_the_clear`; RED on the
+first #421 head bdc7a472).
+
 Loss provenance on this path (council r2 veto): `k3_cross_asset_deficit_not_charged_to_recovery_asset`,
 `k3_beneficiary_cannot_move_its_haircut_to_the_recovery_asset`,
 `k3_owner_forfeit_cross_asset_deficit_not_charged_to_recovery_asset` (tag 43),
@@ -1938,14 +1961,125 @@ The property upstream wants (a fee never becomes bad debt) holds: the fee never 
 shortfall (`tests/r4_liquidation_fee_never_grows_shortfall.rs`, percolator#422). Spec-compliant
 alternative: none needed.
 
-**D14. Tag 130 settles every leg in place; upstream requires same-slot freshness.** Upstream 08abab6
-(#25.2, :1875-1887 with `checkAllLegsFreshLoop` :341-357) refuses a shortfall-producing Op 13 unless
-every other open leg was refreshed in the same slot and its market passed. Public issue percolator-lean
-#34 shows that check can block clearing a cross-margin account's dead leg. Our tag 130 (since
-percolator#421) runs the refresh crank's own all-legs K/F settlement before charging the shortfall.
-All assets live in one market account, so this needs no other account and no fresh oracle. It gives
-the same protection against selective bankruptcy without the liveness gap. Spec-compliant alternative:
-copy upstream's freshness refusal.
+**D14. Both Recovery-leg exits (tag 130 and the owner's tag 43) settle every other leg in place; upstream
+requires same-slot freshness.** Upstream 08abab6 (#25.2, :1875-1887 with `checkAllLegsFreshLoop` :341-357)
+refuses a shortfall-producing Op 13 unless every other open leg was refreshed in the same slot and its
+market passed. Public issue percolator-lean #34 shows that check can block clearing a cross-margin
+account's dead leg. Our tag 130 (since percolator#421) runs the refresh crank's own all-legs K/F
+settlement before charging the shortfall; all assets live in one market account, so this needs no other
+account and no fresh oracle. Departures, each deliberate:
+1. Settle in place instead of refusing (no #34 liveness gap). Spec-compliant alternative: copy upstream's
+   freshness refusal.
+2. The settle is unconditional (whenever another leg is open). Lean runs its check only when the cleared
+   leg leaves a shortfall (`sf > 0`). Settling a leg's K/F is what any crank may do at any time, so in
+   market Live the result equals the honest order (refresh, then exit); the unconditional form only
+   removes a branch.
+3. Lapsed backing buckets the settle reads are expired in the same call, all of them (bounded by the
+   account's source-domain cap). Upstream's engine expires one bucket per call (c09d4575) to bound CU; here
+   one call is needed for the exit to stay one call. Measured (item 5): 3 lapsed buckets expired in the
+   exit, with pending B on 3 legs, is 350,347 CU (tag 130).
+4. Tag 43 (owner forfeit, `RecoveryLegExitV16::Forfeit`) with another open leg settles the account first
+   (council percolator421 HIGH: before, the owner could forfeit first and keep a stale other-asset gain
+   while asset 0's insurance / B paid the dead leg's shortfall, 64,909 in `r2d`). If the dead leg's own
+   K/F net is a loss, every leg is settled the ordinary way, this one included (any crank may do that, so
+   the result equals refresh-then-forfeit bucket for bucket, `r2p`). If it is a gain, every OTHER leg is
+   settled and the dead leg's gain is then forfeited (`r2f`), except the part the account needs (item 6).
+   Lean has no separate owner
+   forfeit (its only dead-leg exit, Op 13, covers every leg); Toly's Rust `forfeit_recovery_leg_not_atomic`
+   (av/master) settles only the dead leg and has the gap. A single-leg forfeit is unchanged. Tag 43 does
+   this in market Live and market-wide Recovery (RC20-1, council rc-eng421-f). It used to be Live-only on
+   the grounds that Resolve settles every leg next; that was wrong, because the forfeit spends insurance
+   before Resolve: with the owner's other-asset gain unsettled, asset 0's insurance paid 1,663 in market
+   Recovery vs 0 in Live. In market Recovery a refresh crank settles K/F the same way, so for K/F the
+   result equals the honest order; with pending B there the crank returns LockActive and refresh BStale,
+   so no honest order exists to compare, and the result equals Live
+   (`rc20_market_recovery_tag43_settles_other_legs_like_live`, each of its 3 shapes red on e2f1035b;
+   `rc23_chunked_tag43_*`, caller B budgets 1..10,000, Live and market Recovery). In market RESOLVED
+   (RC25-1, council rc-eng421-fc; replaces RC23-1) tag 43 is REFUSED for an account with any other active
+   leg, before any state change: the engine returns `V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN`
+   (= `V16Error::InvalidLeg`, an existing variant so exhaustive wrapper matches keep building) and the
+   wrapper checks the same case first and returns Custom 164 `ResolvedForfeitOtherLegsOpen`. Resolved
+   legs settle only through CloseResolved (`settle_resolved_account_kf_not_atomic`), which settles every
+   leg of the account together, so CloseResolved is the exit there and the refusal removes none. RC23-1
+   instead skipped the settle and forfeited only the dead leg; with a dead-leg loss beyond capital and an
+   unsettled gain on another asset, the shortfall was charged to the dead asset's insurance (1,663 /
+   101,663) or, with no insurance, to the opposite side through B, while CloseResolved then paid the
+   owner's other-asset gain in full. Tag 43 + CloseResolved is therefore NOT equal to CloseResolved alone
+   when tag 43 runs; it is refused instead (`rc25_dead_loss_other_gain_all_modes`, funded and zero
+   insurance in Live, market Recovery and Resolved; `rc25_att_*` / `rc25_risk_*`, the council PoCs; all
+   red on ad9db769). A single-leg tag 43 in Resolved is unchanged. Tag 130 stays Live-only.
+5. Residual (not closed by this rule): each other leg is settled at that asset's last ACCRUED K/F, not at
+   a same-slot price. A move on another asset since its last accrual is not seen by the exit; it is
+   counted at that asset's next accrual. If such a move is a gain for the owner, the exit can charge
+   asset 0 up to that unaccrued gain more than an exit after accrual would (council percolator421
+   finding 2: boring_57's own shape, 64,909 vs 0 / 14,909). The bound is the per-slot price-move cap times
+   the slots since that asset's last accrual times the leg's size. The engine does not require
+   accrual, because requiring it is the #34 gap (a dead or slow oracle on one asset would block another
+   asset's exit). The wrapper closes most of it (RC7 + RC15-3, percolator-prog#828): before tag 43 and
+   tag 130 it accrues every other asset the portfolio holds a leg in to the current slot, as crank
+   observations do, up to 4 capped passes per asset, and it never refuses (an accrual error restores
+   that asset's bytes and moves on). Per oracle mode: EWMA_MARK / AUTH_MARK (keeper-pushed) and a
+   Hybrid feed past soft-stale accrue from the stored target; a Hybrid feed before soft-stale accrues
+   from its oracle accounts when the caller appends them (trailing accounts, found by the first feed
+   key) and is skipped otherwise; a plain external feed is skipped (a crank without its oracle would
+   only re-stamp the stored price). On tag 43 the skip is caller-selectable: the owner
+   chooses whether to append a pre-soft-stale Hybrid feed's oracle accounts (tag 130 likewise for its
+   caller). Still open: a skipped asset, and a gap longer than 4 x `max_accrual_dt_slots`. Worst-case CU
+   at 4 held assets (the wrapper's cap, `WRAPPER_MAX_PORTFOLIO_ASSETS`) is printed by #828 CI
+   (`[r4-cu]`, local LiteSVM at this head): 3 other assets 4 slots behind: tag 130 238,940 / tag 43
+   234,721; plus pending B on all 3 other legs (a bankrupt short liquidated on each): 336,867 / 331,338;
+   plus 3 lapsed backing buckets that the exit itself expires (RC23-4): 350,347 / 344,818. One call each,
+   about 4x under 1.4M. Spec-compliant alternative: refuse unless every other asset was accrued in this
+   slot.
+6. Fork departure for safety (RC7, council rc-eng421-r2 finding 1): when the dead leg's K/F net is a gain,
+   tag 43 forfeits only the part the account does not need. The part covering its own deficit (negative
+   PnL principal cannot pay, plus the leg's pending B loss) is credited the ordinary way
+   (`forfeit_gain_needed_for_own_deficit`). Before, a bankrupt owner's forfeit dropped the whole gain and
+   the deficit it would have covered went to other users (case 2d': 64,909 on asset 1's B_short vs 0 in
+   the honest order); the forfeit cost the owner nothing. A solvent account still forfeits the whole
+   gain. Applies to every forfeit (single-leg too: the same hole through the leg's own B loss). Toly's
+   Rust `forfeit_recovery_leg_not_atomic` (av/master afdadeca src/v16.rs:25326) forfeits the whole gain;
+   a user-story issue is drafted for Khubair, not filed. Spec-compliant alternative: none that keeps
+   other users whole.
+7. Every other leg is settled FULLY before the exit, pending B included (RC15-1, council rc-eng421-r3c,
+   two vetoes). With K/F only, another leg's pending B loss (social loss from a bankrupt counterparty)
+   sat outside the account's PnL, so item 6 kept nothing and that B later landed on other users (risk
+   k=14: 35,456 booked on others vs 0 in the honest order; attacker B-only: L -11,309..-49,998). Tag 43
+   and tag 130 now run the SettleB crank's own step on every other leg (one chunk of the caller's B
+   budget per leg); an unfinished chunk returns progress with the dead leg untouched and the next call
+   continues. Matches Toly 08abab6 (every leg current before the clear). Pinned by
+   `r3c_risk_other_leg_pending_b_loss`, `att_r3c_b_only_bankrupt` and `r2q_*` (red on b96750f7), and `r2p_*`
+   now draws a bankrupt short on a LIVE leg. The prelude's exhausted-side normalization (a legacy residue on
+   another leg is moved into the reset epoch first, as the refresh crank does) is pinned by `r4_m4_*`
+   (kills mutant M4).
+   Owner-only residual (attacker note 6, A1-38): a gain credited onto negative PnL is cut at the deficit
+   (the A1-38 gain wipe, fixed by percolator#429, not here). A stale tag 43 can therefore lose a different
+   gain of the owner's than the honest order; nobody else is charged (`att_r3c_note6_*`). With #429 merged
+   the strict comparison passes (`att_r3c_other_leg_pending_b_not_counted_as_own_deficit`, ignored here).
+8. Interaction with S1(a) (percolator#431, Lean 74d0e1b; spec 11.2 S1a-1..8), round 8. S1(a) gates the
+   liquidation unilateral close, the only path that removes the OPPOSITE side's effective OI
+   (`reduce_matching_open_interest_for_unilateral_close`) and so moves `A`. Neither exit takes that path:
+   the dead leg leaves through `clear_forfeited_leg` or `retain_leg_as_pending_obligation`, which remove
+   only the leg's own-side effective OI (`remaining_effective_oi_for_leg`), and a residual goes to
+   insurance, then the opposite side's B index, never `A`. The other-leg settle (items 4 and 7) is the
+   refresh crank's settlement and moves no OI. So:
+   - a dead leg at unit `A`: the exit leaves every `A` at `ADL_ONE` and the opposite side's effective OI
+     unchanged; S1(a) has nothing to admit or refuse (the exit is not a solvent close at unit `A`);
+   - bankrupt cuts: a residual the exit cannot book is CommitRecovery / close-ledger debt (B), not a
+     mode-0 cut, so it never takes an asset below unit `A`; another leg already below unit `A` (an
+     S1(a)-admitted bankrupt cut) is settled at its effective quantity and every `A` and OI stays where
+     the cut put it;
+   - D24 arming (S1a-7) reads `A < ADL_ONE`, so an exit never arms or advances an episode.
+   Pinned by `tests/r8_s1a_x_r2_exit_cross.rs`: `r8_i1_*` (dead leg at unit `A`; tag 43 Live, tag 43
+   market Recovery, tag 130 Live; funded and zero insurance; 18 runs) and `r8_i2_*` (asset 1 cut to
+   `A_long` = 0.5 by a bankrupt liquidation first; 42 runs). Both are red under a mutant that makes the two
+   detach helpers cut the opposite side by half the leg (`cross-mutant-red.txt`). The S1(a) refused-plan
+   fingerprint and the crank's leg selector touch liquidation plans only; the exits do not read them.
+Pinned by `tests/r2_cross_margin_dead_leg_clear.rs` (r2a-r2f), `tests/r2_dead_leg_exit_multi.rs` (r2g two
+lapsed buckets for both exits; r2p proptest: a stale exit charges every asset's insurance budgets and B
+indices, and every other account, exactly what the honest order expire / refresh / exit charges, for tag 43
+and tag 130; a tag-43 gain forfeit never leaves L a larger deficit) and `tests/r2_forfeit_own_deficit.rs`
+(r2o: the council's 2-/3-asset cases incl. 2d', red on 68286c06).
 
 **D15. No `K_SCALE`.** Upstream divides settlement by `POS_SCALE·K_SCALE` to stop post-ADL rounding
 bleed (`d6d9c11`, boring_52). Our K is exact (`price_delta·A`, `ADL_ONE = 1e15`) and each settlement
