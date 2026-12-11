@@ -2056,6 +2056,25 @@ account and no fresh oracle. Departures, each deliberate:
    (the A1-38 gain wipe, fixed by percolator#429, not here). A stale tag 43 can therefore lose a different
    gain of the owner's than the honest order; nobody else is charged (`att_r3c_note6_*`). With #429 merged
    the strict comparison passes (`att_r3c_other_leg_pending_b_not_counted_as_own_deficit`, ignored here).
+8. Interaction with S1(a) (percolator#431, Lean 74d0e1b; spec 11.2 S1a-1..8), round 8. S1(a) gates the
+   liquidation unilateral close, the only path that removes the OPPOSITE side's effective OI
+   (`reduce_matching_open_interest_for_unilateral_close`) and so moves `A`. Neither exit takes that path:
+   the dead leg leaves through `clear_forfeited_leg` or `retain_leg_as_pending_obligation`, which remove
+   only the leg's own-side effective OI (`remaining_effective_oi_for_leg`), and a residual goes to
+   insurance, then the opposite side's B index, never `A`. The other-leg settle (items 4 and 7) is the
+   refresh crank's settlement and moves no OI. So:
+   - a dead leg at unit `A`: the exit leaves every `A` at `ADL_ONE` and the opposite side's effective OI
+     unchanged; S1(a) has nothing to admit or refuse (the exit is not a solvent close at unit `A`);
+   - bankrupt cuts: a residual the exit cannot book is CommitRecovery / close-ledger debt (B), not a
+     mode-0 cut, so it never takes an asset below unit `A`; another leg already below unit `A` (an
+     S1(a)-admitted bankrupt cut) is settled at its effective quantity and every `A` and OI stays where
+     the cut put it;
+   - D24 arming (S1a-7) reads `A < ADL_ONE`, so an exit never arms or advances an episode.
+   Pinned by `tests/r8_s1a_x_r2_exit_cross.rs`: `r8_i1_*` (dead leg at unit `A`; tag 43 Live, tag 43
+   market Recovery, tag 130 Live; funded and zero insurance; 18 runs) and `r8_i2_*` (asset 1 cut to
+   `A_long` = 0.5 by a bankrupt liquidation first; 42 runs). Both are red under a mutant that makes the two
+   detach helpers cut the opposite side by half the leg (`cross-mutant-red.txt`). The S1(a) refused-plan
+   fingerprint and the crank's leg selector touch liquidation plans only; the exits do not read them.
 Pinned by `tests/r2_cross_margin_dead_leg_clear.rs` (r2a-r2f), `tests/r2_dead_leg_exit_multi.rs` (r2g two
 lapsed buckets for both exits; r2p proptest: a stale exit charges every asset's insurance budgets and B
 indices, and every other account, exactly what the honest order expire / refresh / exit charges, for tag 43
