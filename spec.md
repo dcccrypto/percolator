@@ -2021,9 +2021,22 @@ by the bound counterparty, Lean mode 1); it never cuts that market's `A`. A defi
 closed through the bound counterparty (the tag-5 crank with the vault LP); without one, its legs, its deficit
 and the bankruptcy h-lock it holds wait for an episode or a counterparty
 (`gh292_att_bprime::att_writeoff_hlock_pinned_by_honest_open_winner` closes it through the counterparty). Lean has
-no such account: its per-leg firewall writes a leg's shortfall off at that leg's own settlement. The crank prefers the leg
-S1(a) admits (`kernel_auto_crank_liquidation_slot_s1a`), so a locked account's own-loss leg is liquidated
-first instead of the crank picking a riskier leg it would refuse on every call.
+no such account: its per-leg firewall writes a leg's shortfall off at that leg's own settlement. *Cost (RC9 5).* While
+such an account keeps open legs at unit `A` with no counterparty able to take them, its deficit can keep growing
+with the mark, it is never charged to any domain, and the group-wide bankruptcy h-lock it holds keeps LP and
+insurance withdrawals blocked for the whole group until the legs close (counterparty, an episode, or a drain) and
+the flat GH#292 write-off runs. Production-entry test (no exempt entry): `gh292_att_bprime::
+rc9_unattributable_locked_deficit_production_path` (both unilateral closes refused and byte-identical, deficit and
+h-lock kept, both legs taken by the counterparty, flat write-off, no `A` move). Keeper alert: open gate (3) below.
+The crank prefers the leg S1(a) admits (`kernel_auto_crank_liquidation_slot_s1a`), so a locked account's own-loss
+leg is liquidated first instead of the crank picking a riskier leg it would refuse on every call. RC9 4: when the
+crank carries the bound counterparty, it prefers a leg that counterparty can take whole (same read-only
+predicates as the close: `counterparty_eligible_for_matched_close`, `matched_close_possible`) over every other
+leg, so on a multi-asset group a solvent account whose riskiest leg is on another asset is liquidated on the LP's
+asset instead of being refused on every crank (`a104_s1a_rc1_atomic_per_leg::
+rc9_crank_prefers_the_leg_the_bound_counterparty_can_take`, RED on f65c93df). The unilateral preference is read on
+the committed leg's full size, so a full-size drain reads as admitted while the engine-sized partial close is
+refused; a matched close moves no `A` at any size, so it goes first.
 
 **A refusal moves nothing (RC1, council port74d r1 HIGH 1).** Admission is decided read-only before the first
 value mutation of the close (locked pre-charge, fee, principal, insurance, B, position), from the same inputs
@@ -2032,8 +2045,9 @@ is first refreshed (Lean settles the leg before its `require`); a refused liquid
 (and, when a counterparty was offered and eligible, the counterparty's refresh), which any keeper may run, and nothing else: no fee, principal, insurance, B, position, `A` or OI (tests compare
 the whole state with a copy taken before the call, refreshed on the copy, never restored). The tag-5 crank plans
 `Liquidate` on a certified account; the wrapper (percolator-prog#837) COMMITS the refresh a refused plan leaves
-(reverting it would keep the account K/F-stale and the asset loss-stale, refusing every open: A1-04 again) and
-reverts the crank only if a refused plan moved a position. The late check stays as a hard check on the same predicate (defence in depth) plus a `debug_assert`.
+(departure S1a-6 below). The late check stays as a hard check on the same predicate (defence in depth) and, with
+the preflight/close agreement checks, fails in release builds with `InvalidLeg`, never `NonProgress` (RC9 2): it
+runs after the fee, so no caller may ever commit it as a refusal.
 Tag 44 decides S1(a) on the committed leg before its settlement writes the account (settlement moves no `A` or
 OI); the late check stays. Its refusal is also an instruction error, so the wrapper reverts that transaction.
 
@@ -2063,7 +2077,21 @@ account (`a104_refused_solvent_liquidation_leaves_the_market_live`, asserted).
 
 *Cost.* With no usable bound vault LP (no LP, LP flat or on the victim's side, LP leg smaller than the close,
 LP stale or locked, or the keeper flag off) a solvent account below maintenance waits until it is bankrupt.
-The maintenance buffer then protects nothing, and the freeze is later and deeper, not avoided. Council port74d
+The bound vault LP holds ONE net leg per asset, so every account on the LP's own side, and every account on an
+asset the LP is not bound to, is in this case: it has no solvent liquidation at all. The maintenance buffer then
+protects nothing. Its bankrupt close is the Lean-admitted mode-0 cut (own shortfall > 0) and puts the asset in
+ADL reduce-only (opens `AdlReduceOnly`) until a side is flat. A large bankruptcy makes that deeper (Risk PoC
+below); a small one (a minimum-size leg) costs its owner only that leg's margin. Since RC9 1 (council
+rc-port74d-r2 finding 1) EVERY bankrupt cut below unit `A` arms the wrapper's D24 episode (tag 104; the 99 %
+arming threshold `ADL_WIND_DOWN_A_THRESHOLD_BPS` is now 10 000 bps, i.e. any `A < ADL_ONE`), so the open freeze
+is bounded by the episode bound (default `ADL_WIND_DOWN_DEFAULT_MAX_EPISODE_SLOTS` = 9 000 slots, about one
+hour, tag 105 can only shorten it) plus the keeper's tag-104 wind-down of the remaining legs at the mark; then a
+side is flat, it resets and opens resume (wrapper PoC `v22_fill_events::
+rc9_min_leg_on_the_lp_side_bankrupt_close_arms_the_episode_and_opens_resume`). The price of the bound: the
+#554 shape is back at the cost of a bankruptcy. Anyone who lets a small leg go bankrupt arms an episode, and after
+the bound every remaining leg on that asset may be force-closed at the mark by anyone (no fee, at the mark, the
+engine still refuses a deficit account). Before RC9 1 a shallow cut never armed, so a dust bankruptcy left the
+asset reduce-only with no bound. Council port74d
 Risk PoC (`seats/risk/risk_seat_port74d.rs`): a clean 0.14-unit partial close with `A_short` 0.976 (old
 behaviour) becomes, five 1% steps later, a full 3-unit bankrupt close booking 2631 of loss with `A_short` 0.5,
 opens `AdlReduceOnly`, and the bankruptcy h-lock blocking insurance withdrawals until it clears. The LP, Trader
@@ -2071,11 +2099,14 @@ and Attacker seats reproduced the same shape. The vault LP's own portfolio is ne
 (it cannot be its own counterparty). Lean avoids this with a mode-1 takeover by any liquidator; porting that
 is post-RC.
 
-*Deploy gates (devnet RC and any later cluster).* (1) The keeper runs with
-`KEEPER_V22_LIQUIDATE_MATCH_VAULT_LP=ON` wherever this engine runs, so every liquidation crank passes the bound
-vault LP. (2) Every RC market has a bound vault LP with liquidity on both sides. (3) The keeper alerts on an
-account that stays liquidatable while its crank returns `EngineNonProgress`, and skips it so its accrual is not
-rolled back with it.
+*Deploy gates (devnet RC and any later cluster; also in the wrapper's v2.2 release checklist and
+percolator-ops deployments.md).* (1) The keeper runs with `KEEPER_V22_LIQUIDATE_MATCH_VAULT_LP=ON` wherever this
+engine runs, so every liquidation crank passes the bound vault LP. (2) Every RC market has a bound vault LP. This
+is a gate; "liquidity on both sides" is NOT something we claim: the LP holds one net leg per asset, so accounts on
+its side (and on unbound assets) carry the cost above. The keeper keeps cranking tag 104 so an armed episode
+winds down at its bound. (3) OPEN, not implemented: the keeper alerts on an account that stays liquidatable while
+its crank returns `EngineNonProgress` (an S1(a) refusal; since #837 the crank commits that account's refresh, so
+nothing needs skipping), and on an account holding the bankruptcy h-lock with an Unattributable deficit.
 
 **S1a-5. Tag 44 at unit A is refused (decided strict, lead 9 Dec 05:33; rc1210 RC1).** The owner's matcher-free
 exit works only inside an episode (S1a-2) and for a full drain (S1a-3); otherwise owners close through the
@@ -2084,6 +2115,18 @@ matched against the bound vault LP. Error mapping: the engine returns `NonProgre
 `EngineNonProgress`; the app shows it on a tag-44 close at unit `A` as "close via the market maker" and routes
 the close through the matcher. The app change is a follow-up (not in this PR); until it ships the user sees the
 generic error.
+
+**S1a-6. A refused Liquidate plan's refresh is committed (wrapper tag 5, percolator-prog#837; recorded lead
+decision RC9 3).** In Lean a failed `require` aborts the whole step, refresh included. Here the tag-5 crank of a
+liquidatable account is the keeper's only refresh of it (the Liquidate plan outranks Refresh), and the engine
+refreshes the account (and an offered counterparty) before it decides S1(a). Reverting that refresh would leave
+the account K/F-stale and the asset loss-stale, so every open would fail with `EngineLossStale` (121): A1-04 again.
+So tag 5 commits it, guarded (RC9 2): the crank reverts unless every position of the target and the counterparty,
+every asset's `A`, OI, B, epochs, side modes and booked-loss fields, and the market vault are byte-identical to
+the state before the engine call, and any insurance / `c_tot` / capital move is exactly the rent the refresh
+settled (rent moves capital to insurance and is booked as unrouted LP rent; a liquidation fee would move
+insurance without it). Wrapper test: `p3_vault_lp::f2_tag5_without_the_vault_lp_is_refused_and_the_asset_stays_open`
+with a nonzero liquidation fee.
 
 **Test support.** Suites that need an ADL state only as a fixture call `*_s1a_exempt_not_atomic` (feature
 `s1a-exempt-test-support`, enabled only by this crate's self dev-dependency; `compile_error!` on

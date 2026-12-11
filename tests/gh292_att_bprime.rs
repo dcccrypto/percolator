@@ -612,3 +612,142 @@ fn att_d6_shape_steers_payer() {
         println!("D6 two_legs={two_legs} dip={dip} insurance {ins0}->{} used={used} pnl={} mode={}", w.header.insurance.get(), w.accounts[0].pnl.get(), w.header.mode);
     }
 }
+
+/// RC9 5 (council rc-port74d-r2 finding 5), PRODUCTION entries only (no `*_s1a_exempt`): a locked
+/// account whose deficit is on record as Unattributable (a0 dip + a1 crash). Neither leg's own
+/// domain is short, so at unit A every unilateral liquidation close is refused and moves nothing:
+/// the deficit stays and so does the group's bankruptcy h-lock (the stated S1(a) cost). The bound
+/// counterparty (Lean mode 1) takes both legs at unit A, and the flat GH#292 write-off then runs in
+/// the live market (no Recovery, no `A` move).
+#[test]
+fn rc9_unattributable_locked_deficit_production_path() {
+    // `crash_a1_only(true)` plus a third holder on each asset (acct3 long a0 vs acct1, acct4 long
+    // a1 vs acct2), so no close of account 0 drains a side (S1a-3 would admit that).
+    let q = POS_SCALE;
+    let mut w = W2::new(
+        band_cfg(2),
+        &[260_000, 50_000_000, 50_000_000, 50_000_000, 50_000_000],
+        2,
+    );
+    w.trade(0, 3, 1, q).unwrap();
+    w.trade(1, 4, 2, q).unwrap();
+    w.now += 1;
+    w.step_price(0, P0);
+    w.step_price(1, P0);
+    for i in 1..5 {
+        let _ = w.refresh(i);
+    }
+    w.trade(0, 0, 1, q).unwrap();
+    w.trade(1, 0, 2, q).unwrap();
+    w.refresh(0).unwrap();
+    for _ in 0..3 {
+        w.now += 1;
+        w.step_price(1, P0 + P0 / 20);
+        w.step_price(0, P0 - P0 / 100);
+        w.refresh(0).unwrap();
+        for i in 1..5 {
+            let _ = w.refresh(i);
+        }
+    }
+    let mut hit = false;
+    for _ in 0..80 {
+        w.now += 1;
+        w.step_price(0, P0);
+        w.step_price(1, 1);
+        let _ = w.refresh(0);
+        if w.accounts[0].pnl.get() < 0 && w.accounts[0].liquidation_lock != 0 {
+            hit = true;
+            break;
+        }
+    }
+    assert!(hit, "fixture: account 0 locked with a deficit");
+    for i in 1..5 {
+        let _ = w.refresh(i);
+    }
+    assert_eq!(
+        w.accounts[0].loss_provenance.get(),
+        percolator::LOSS_PROVENANCE_UNATTRIBUTABLE,
+        "vacuity: the deficit is on record from more than one domain"
+    );
+    assert!(w.accounts[0].pnl.get() < 0 && w.accounts[0].liquidation_lock != 0);
+    for ai in [0usize, 1] {
+        let a = w.asset(ai);
+        assert_eq!(
+            (a.a_long, a.a_short),
+            (percolator::ADL_ONE, percolator::ADL_ONE)
+        );
+    }
+    // the liquidation refreshes the account first (as a keeper may): bring it current, so a
+    // refusal must leave it byte-identical
+    w.now += 1;
+    let _ = w.refresh(0);
+    let s0 = snapshot(&w);
+    let acct0 = w.accounts[0];
+    let neg0 = w.header.negative_pnl_account_count.get();
+    let hlock0 = w.header.bankruptcy_hlock_active;
+    for ai in [0usize, 1] {
+        assert_eq!(
+            close(&mut w, ai).err(),
+            Some(V16Error::NonProgress),
+            "unilateral close of a{ai}"
+        );
+    }
+    assert_eq!(snapshot(&w), s0, "the refusals moved nothing");
+    assert!(
+        bytemuck::bytes_of(&w.accounts[0]) == bytemuck::bytes_of(&acct0),
+        "the refusals left the account as it was"
+    );
+    assert_eq!(
+        w.header.negative_pnl_account_count.get(),
+        neg0,
+        "the deficit stays (cost)"
+    );
+    assert_eq!(
+        w.header.bankruptcy_hlock_active, hlock0,
+        "the h-lock stays (cost)"
+    );
+    // The bound counterparty takes each leg (acct1 short a0, acct2 short a1).
+    for (ai, cp) in [(0usize, 1usize), (1, 2)] {
+        let r = {
+            let mut m = MarketGroupV16ViewMut::new(&mut w.header, &mut w.markets);
+            let (lo, hi) = w.accounts.split_at_mut(cp);
+            m.liquidate_account_against_counterparty_not_atomic(
+                &mut PortfolioV16ViewMut::new(&mut lo[0]),
+                &mut PortfolioV16ViewMut::new(&mut hi[0]),
+                LiquidationRequestV16 { asset_index: ai },
+            )
+        };
+        println!("matched a{ai} vs acct{cp}: {r:?}");
+        let o = r.expect("matched close");
+        assert!(o.closed_q > 0);
+        assert_eq!(
+            (o.insurance_used, o.residual_booked),
+            (0, 0),
+            "a matched close books nothing"
+        );
+    }
+    for ai in [0usize, 1] {
+        let a = w.asset(ai);
+        assert_eq!(
+            (a.a_long, a.a_short),
+            (percolator::ADL_ONE, percolator::ADL_ONE),
+            "a{ai} never left unit A"
+        );
+    }
+    for _ in 0..3 {
+        w.now += 1;
+        let _ = w.refresh(0);
+    }
+    dump("rc9 unattributable production path", &w);
+    assert!(
+        w.legs(0).iter().all(|(_, active)| !active),
+        "account 0 is flat"
+    );
+    assert_eq!(
+        w.accounts[0].pnl.get(),
+        0,
+        "the flat deficit is written off account-locally"
+    );
+    assert_eq!(w.header.negative_pnl_account_count.get(), 0);
+    assert_eq!(w.header.mode, 0, "no Recovery");
+}

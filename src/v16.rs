@@ -21742,13 +21742,17 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         now_slot: u64,
     ) -> V16Result<ActionableSummaryV16> {
         Ok(self
-            .build_actionable_summary_and_selected_assets(account, now_slot)?
+            .build_actionable_summary_and_selected_assets(account, None, now_slot)?
             .0)
     }
 
+    /// `matched_counterparty`: the crank's bound counterparty and its asset, if any (RC9 4: the
+    /// liquidation leg selector prefers a leg that counterparty can take). The summary itself
+    /// does not depend on it.
     fn build_actionable_summary_and_selected_assets(
         &self,
         account: &PortfolioV16View<'_>,
+        matched_counterparty: Option<(&PortfolioV16View<'_>, usize)>,
         now_slot: u64,
     ) -> V16Result<(
         ActionableSummaryV16,
@@ -21778,7 +21782,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         );
         let ledger = account.header.close_progress.try_to_runtime()?;
 
-        let selected_assets = self.auto_crank_selected_assets(account)?;
+        let selected_assets = self.auto_crank_selected_assets(account, matched_counterparty)?;
         let liquidatable_asset = selected_assets.2;
         let reset_obligation_asset = selected_assets.3;
         let released_obligation_asset = selected_assets.4;
@@ -21947,6 +21951,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     fn auto_crank_selected_assets(
         &self,
         account: &PortfolioV16View<'_>,
+        matched_counterparty: Option<(&PortfolioV16View<'_>, usize)>,
     ) -> V16Result<(
         Option<usize>,
         Option<usize>,
@@ -21964,6 +21969,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let mut liquidation_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut liquidation_unblocked_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut liquidation_s1a_admissible_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
+        let mut liquidation_matched_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut liquidation_risk: [Option<u128>; V16_MAX_PORTFOLIO_ASSETS_N] =
             [None; V16_MAX_PORTFOLIO_ASSETS_N];
         let mut reset_obligation_flags = [false; V16_MAX_PORTFOLIO_ASSETS_N];
@@ -22042,6 +22048,34 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                                     );
                             }
                         }
+                        // RC9 4: a leg the crank's bound counterparty can take whole (Lean mode 1,
+                        // the matched close). Full leg size: a partial close needs less. Same
+                        // read-only predicates the liquidation applies; fail-soft.
+                        {
+                            if let Some((cp, cp_asset)) = matched_counterparty {
+                                if cp_asset == leg.asset_index as usize
+                                    && matches!(
+                                        self.counterparty_eligible_for_matched_close(
+                                            cp,
+                                            cp_asset,
+                                            opposite_side(leg.side),
+                                        ),
+                                        Ok(true)
+                                    )
+                                    && matches!(
+                                        self.matched_close_possible(
+                                            account,
+                                            cp,
+                                            cp_asset,
+                                            effective_q,
+                                        ),
+                                        Ok(true)
+                                    )
+                                {
+                                    liquidation_matched_flags[slot] = true;
+                                }
+                            }
+                        }
                         let capacity = V16Core::kernel_unilateral_close_capacity(
                             effective_q,
                             asset.oi_eff_long_q,
@@ -22090,8 +22124,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             ordinary_refresh_asset,
             recovery_refresh_asset,
         );
+        // RC9 4 (council rc-port74d-r2 finding 6): when the bound counterparty can take some leg,
+        // the crank prefers those legs. The unilateral flag above is computed on the committed
+        // leg's full size, so a leg whose full close would drain the opposite side reads as
+        // admitted while the engine-sized partial close is refused on every call; the matched
+        // close moves no `A` at any size. A preference only: the liquidation's preflight decides.
+        let liquidation_preferred_flags = if liquidation_matched_flags.iter().any(|f| *f) {
+            liquidation_matched_flags
+        } else {
+            liquidation_s1a_admissible_flags
+        };
         let liquidatable_asset = asset_of(V16Core::kernel_auto_crank_liquidation_slot_s1a(
-            liquidation_s1a_admissible_flags,
+            liquidation_preferred_flags,
             liquidation_unblocked_flags,
             liquidation_flags,
             liquidation_risk,
@@ -22252,7 +22296,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // Finalizing Recovery is irreversible, so any obligation this account
             // still holds must be SETTLED and released first. Resolving over it
             // would strand the leg on the far side of the transition.
-            let released_obligation_asset = self.auto_crank_selected_assets(&account.as_view())?.4;
+            let released_obligation_asset =
+                self.auto_crank_selected_assets(&account.as_view(), None)?.4;
             if let Some(asset_index) = released_obligation_asset {
                 self.validate_unconfigured_market_tail()?;
                 self.forfeit_recovery_leg_not_atomic(account, asset_index, PUBLIC_B_CHUNK_ATOMS)?;
@@ -22283,7 +22328,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 reset_obligation_asset,
                 released_obligation_asset,
             ),
-        ) = self.build_actionable_summary_and_selected_assets(&account.as_view(), work.now_slot)?;
+        ) = {
+            let cp_view = counterparty.as_ref().map(|(cp, i)| (cp.as_view(), *i));
+            self.build_actionable_summary_and_selected_assets(
+                &account.as_view(),
+                cp_view.as_ref().map(|(v, i)| (v, *i)),
+                work.now_slot,
+            )?
+        };
         let recovery_reason = if summary.expired_close {
             PermissionlessRecoveryReasonV16::ActiveBankruptCloseCannotProgress
         } else if summary.recovery_eligible {
@@ -25743,6 +25795,23 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
     }
 
+    /// RC9 2: the late S1(a) check of a liquidation close, run after value already moved (fee,
+    /// principal, locked pre-charge). Same predicate as the preflight; a refusal here means the
+    /// preflight and the close disagree, so it is `InvalidLeg`, never `NonProgress`: the wrapper
+    /// commits a `NonProgress` crank's refresh, and must revert this one. Read-only.
+    fn require_s1a_unilateral_close_admitted_late(
+        &self,
+        asset_index: usize,
+        closed_side: SideV16,
+        close_q: u128,
+        bankrupt: bool,
+    ) -> V16Result<()> {
+        match self.require_s1a_unilateral_close_admitted(asset_index, closed_side, close_q, bankrupt) {
+            Err(V16Error::NonProgress) => Err(V16Error::InvalidLeg),
+            other => other,
+        }
+    }
+
     /// RC1 HIGH 2: `kernel_s1a_closed_leg_own_shortfall` on the account's current (refreshed,
     /// pre-fee) state. Read-only.
     fn s1a_closed_leg_own_shortfall(
@@ -26334,11 +26403,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     }
                     _ => false,
                 };
-                debug_assert!(matched == (locked_not_own && matched_possible));
+                // RC9 2: the preflight and this path must agree. A disagreement is reported as
+                // `InvalidLeg` (never `NonProgress`), so no caller can commit a close that already
+                // moved value as if it were a refusal. Release builds check it too.
+                if matched != (locked_not_own && matched_possible) {
+                    return Err(V16Error::InvalidLeg);
+                }
                 if !matched {
                     if enforce_s1a {
-                        // Late check, same predicate as the preflight (defence in depth).
-                        self.require_s1a_unilateral_close_admitted(
+                        // Late check, same predicate as the preflight (defence in depth). It runs
+                        // after the locked pre-charge, so it fails with `InvalidLeg`, not
+                        // `NonProgress`: a caller reverts it instead of committing it as a refusal.
+                        self.require_s1a_unilateral_close_admitted_late(
                             request.asset_index,
                             leg.side,
                             close_q,
@@ -26518,9 +26594,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // RC1: admission was decided by the preflight before the fee; this late check is the
             // same predicate on the same `A`/OI (nothing above moved them) and cannot fire unless
             // the preflight and this path disagree.
-            debug_assert!(!(enforce_s1a && matched_possible && gross_bankruptcy_residual == 0));
+            // RC9 2: release-build checks, after the fee: `InvalidLeg`, never `NonProgress`, so a
+            // caller can never commit a fee-moving close as a refusal.
+            if enforce_s1a && matched_possible && gross_bankruptcy_residual == 0 {
+                return Err(V16Error::InvalidLeg);
+            }
             if enforce_s1a {
-                self.require_s1a_unilateral_close_admitted(
+                self.require_s1a_unilateral_close_admitted_late(
                     request.asset_index,
                     leg.side,
                     close_q,

@@ -731,3 +731,174 @@ fn rc1_crank_liquidates_the_short_leg_first_and_never_adls_the_other_market() {
     w.trade(1, 4, 5, POS_SCALE / 10)
         .expect("opens on asset 1 stay open");
 }
+
+// =============================================================================================
+// RC9 4 (council rc-port74d-r2 finding 6): the crank's leg choice prefers a leg the bound
+// counterparty can take
+// =============================================================================================
+
+impl W2 {
+    /// The wrapper's tag-5 engine call with the bound vault LP appended
+    /// (`permissionless_auto_crank_s10_with_counterparty`), bound to `cp_asset`.
+    fn auto_crank_cp(
+        &mut self,
+        i: usize,
+        cp: usize,
+        cp_asset: usize,
+    ) -> Result<percolator::AutoCrankResultV16, V16Error> {
+        let now_slot = self.header.current_slot.get();
+        let obs: Vec<AutoCrankObservationV16> = (0..self.markets.len())
+            .map(|ai| AutoCrankObservationV16 {
+                asset_index: ai,
+                effective_price: self.asset(ai).effective_price,
+                funding_rate_e9: 0,
+            })
+            .collect();
+        self.with2(i, cp, |m, a, c| {
+            m.permissionless_auto_crank_s10_with_counterparty_not_atomic(
+                a,
+                c,
+                cp_asset,
+                AutoCrankWorkV16 {
+                    now_slot,
+                    observations: &obs,
+                    resolved_close_fee_rate_per_slot: 0,
+                },
+                S10_MAX_MOVES_PER_INSTRUCTION,
+            )
+        })
+    }
+
+    fn leg_q(&self, i: usize, ai: usize) -> i128 {
+        self.accounts[i]
+            .legs
+            .iter()
+            .map(|l| l.try_to_runtime().unwrap())
+            .find(|l| l.active && l.asset_index as usize == ai)
+            .map_or(0, |l| l.basis_pos_q)
+    }
+}
+
+/// RED on f65c93df: the crank picks the riskier leg (asset 1, no bound counterparty there) whose
+/// solvent unilateral close S1(a) refuses, on every call, although the bound vault LP (account 1,
+/// short asset 0) could take the asset-0 leg. Account 0 is long 1 unit of asset 0 (vs the LP) and
+/// long 2 units of asset 1 (vs account 2); asset 0's mark falls until account 0 is below
+/// maintenance but solvent. With the fix the crank liquidates the asset-0 leg against the LP
+/// (matched, no `A` moves anywhere) and never returns a refusal while a matched close exists.
+#[test]
+fn rc9_crank_prefers_the_leg_the_bound_counterparty_can_take() {
+    let q = POS_SCALE;
+    let mut found = None;
+    'dep: for dep in [400_000u128, 350_000, 300_000, 450_000, 500_000, 600_000] {
+        let mut w = W2::new(band_cfg(2), &[dep, 100_000_000, 100_000_000, 50_000_000], 2);
+        if w.trade(0, 0, 1, q).is_err() || w.trade(1, 0, 2, 2 * q).is_err() {
+            continue;
+        }
+        let _ = w.refresh(0);
+        for _ in 0..80 {
+            w.now += 1;
+            w.step_price(0, 1);
+            w.step_price(1, P0);
+            for i in 1..3 {
+                let _ = w.refresh(i);
+            }
+            // probe: is account 0 liquidatable now, and still solvent (capital covers the loss)?
+            let mut probe = w.clone();
+            let _ = probe.refresh(0);
+            let summary = {
+                let now = probe.header.current_slot.get();
+                let g = MarketGroupV16ViewMut::new(&mut probe.header, &mut probe.markets);
+                let v = PortfolioV16ViewMut::new(&mut probe.accounts[0]);
+                g.build_actionable_summary_at_slot(&v.as_view(), now)
+            };
+            let Ok(s) = summary else { continue };
+            if s.liquidatable {
+                let a = &probe.accounts[0];
+                let solvent = a.pnl.get() >= 0 || a.pnl.get().unsigned_abs() <= a.capital.get();
+                if solvent {
+                    found = Some(w);
+                    break 'dep;
+                }
+                continue 'dep;
+            }
+        }
+    }
+    let mut w = found.expect("fixture: account 0 solvent-liquidatable");
+    let (q0_before, q1_before) = (w.leg_q(0, 0), w.leg_q(0, 1));
+    assert!(q0_before > 0 && q1_before > 0, "vacuity: two long legs");
+    {
+        let mut p = w.clone();
+        let r0 = p.with2(0, 1, |m, a, c| {
+            m.liquidate_account_against_counterparty_not_atomic(
+                a,
+                c,
+                LiquidationRequestV16 { asset_index: 0 },
+            )
+        });
+        let mut p = w.clone();
+        let r1 = p.with(0, |m, a| {
+            m.liquidate_account_not_atomic(a, LiquidationRequestV16 { asset_index: 1 })
+        });
+        let a = &w.accounts[0];
+        println!(
+            "direct a0 matched {r0:?}; a1 unilateral {r1:?}; cap {} pnl {} lock {}",
+            a.capital.get(),
+            a.pnl.get(),
+            a.liquidation_lock
+        );
+        assert!(
+            r0.is_ok_and(|o| o.closed_q > 0),
+            "vacuity: the LP can take the asset-0 leg"
+        );
+        assert_eq!(
+            r1.map(|_| ()),
+            Err(V16Error::NonProgress),
+            "vacuity: S1(a) refuses the asset-1 leg"
+        );
+    }
+    let mut refused = 0;
+    let mut liquidated = None;
+    for _ in 0..8 {
+        let before = w.bytes();
+        match w.auto_crank_cp(0, 1, 0) {
+            Ok(r) => {
+                if let AutoCrankPlanV16::Liquidate { asset_index } = r.selected {
+                    liquidated = Some(asset_index);
+                    break;
+                }
+            }
+            Err(e) => {
+                println!("crank refused: {e:?}");
+                assert!(w.bytes() == before, "a refused crank moved state");
+                refused += 1;
+                if refused >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    println!(
+        "liquidated {liquidated:?}, refused {refused}; legs a0 {q0_before}->{} a1 {q1_before}->{}",
+        w.leg_q(0, 0),
+        w.leg_q(0, 1)
+    );
+    assert_eq!(
+        refused, 0,
+        "the crank refused although the bound LP could take a leg"
+    );
+    assert_eq!(
+        liquidated,
+        Some(0),
+        "the leg on the LP's asset is liquidated"
+    );
+    assert!(w.leg_q(0, 0) < q0_before, "the asset-0 leg was reduced");
+    assert_eq!(w.leg_q(0, 1), q1_before, "the asset-1 leg is untouched");
+    for ai in 0..2 {
+        let a = w.asset(ai);
+        assert_eq!(
+            (a.a_long, a.a_short),
+            (ADL_ONE, ADL_ONE),
+            "asset {ai} stays at unit A"
+        );
+    }
+}
