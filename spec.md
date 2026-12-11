@@ -1971,8 +1971,9 @@ account and no fresh oracle. Departures, each deliberate:
 1. Settle in place instead of refusing (no #34 liveness gap). Spec-compliant alternative: copy upstream's
    freshness refusal.
 2. The settle is unconditional (whenever another leg is open). Lean runs its check only when the cleared
-   leg leaves a shortfall (`sf > 0`). Settling a leg is what any crank may do at any time, so the result
-   always equals the honest order (refresh, then exit); the unconditional form only removes a branch.
+   leg leaves a shortfall (`sf > 0`). Settling a leg's K/F is what any crank may do at any time, so in
+   market Live the result equals the honest order (refresh, then exit); the unconditional form only
+   removes a branch.
 3. Lapsed backing buckets the settle reads are expired in the same call, all of them (bounded by the
    account's source-domain cap). Upstream's engine expires one bucket per call (c09d4575) to bound CU; here
    one call is needed for the exit to stay one call. Worst-case CU must be measured before deploy.
@@ -1985,12 +1986,20 @@ account and no fresh oracle. Departures, each deliberate:
    Lean has no separate owner
    forfeit (its only dead-leg exit, Op 13, covers every leg); Toly's Rust `forfeit_recovery_leg_not_atomic`
    (av/master) settles only the dead leg and has the gap. A single-leg forfeit is unchanged. Tag 43 does
-   this in every market mode, market-wide Recovery included (RC20-1, council rc-eng421-f). It used to be
-   Live-only on the grounds that Resolve settles every leg next; that was wrong, because the forfeit spends
-   insurance before Resolve: with the owner's other-asset gain unsettled, asset 0's insurance paid 1,663 in
-   market Recovery vs 0 in Live. A plain refresh crank already settles in market Recovery, so the result
-   equals the honest order there too (`rc20_market_recovery_tag43_settles_other_legs_like_live`, red on
-   e2f1035b). Tag 130 stays Live-only.
+   this in market Live and market-wide Recovery (RC20-1, council rc-eng421-f). It used to be Live-only on
+   the grounds that Resolve settles every leg next; that was wrong, because the forfeit spends insurance
+   before Resolve: with the owner's other-asset gain unsettled, asset 0's insurance paid 1,663 in market
+   Recovery vs 0 in Live. In market Recovery a refresh crank settles K/F the same way, so for K/F the
+   result equals the honest order; with pending B there the crank returns LockActive and refresh BStale,
+   so no honest order exists to compare, and the result equals Live
+   (`rc20_market_recovery_tag43_settles_other_legs_like_live`, each of its 3 shapes red on e2f1035b;
+   `rc23_chunked_tag43_*`, caller B budgets 1..10,000, Live and market Recovery). In market RESOLVED
+   (RC23-1, council rc-eng421-fb) tag 43 skips this settle and keeps the pre-RC20 behaviour: resolved legs
+   settle only through CloseResolved (`settle_resolved_account_kf_not_atomic`), never the Live path. Tag 43
+   there forfeits the dead leg's stored gain and touches no other leg; CloseResolved then settles and pays
+   every account to completion with every other party's payout, budgets, insurance and B equal to
+   CloseResolved alone; the owner's forfeited gain stays in the vault
+   (`rc23_resolved_tag43_then_close_all_equals_close_alone`, red on 586d238e). Tag 130 stays Live-only.
 5. Residual (not closed by this rule): each other leg is settled at that asset's last ACCRUED K/F, not at
    a same-slot price. A move on another asset since its last accrual is not seen by the exit; it is
    counted at that asset's next accrual. If such a move is a gain for the owner, the exit can charge

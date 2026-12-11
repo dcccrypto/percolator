@@ -32092,7 +32092,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // Tag 43 with another open leg: the dead leg's own K/F loss settled the ordinary way
         // together with every other leg (see below); added to the outcome's `loss_settled`.
         let mut forfeit_presettled_loss = 0u128;
-        if exit == RecoveryLegExitV16::Forfeit {
+        if exit == RecoveryLegExitV16::Forfeit
+            && decode_market_mode(self.header.mode)? != MarketModeV16::Resolved
+        {
             // Council percolator421 HIGH (tag 43): the owner forfeit settled nothing but this leg,
             // so an unsettled gain on ANOTHER asset still sat outside the waterfall below: the
             // dead leg's shortfall was charged to this asset's insurance / B index and the owner
@@ -32106,12 +32108,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // - dead leg's K/F net > 0: every OTHER leg; this leg's gain is then forfeited below
             //   (the owner's choice), except the part the account needs to cover its own
             //   deficit (RC7, `forfeit_gain_needed_for_own_deficit`), so it charges nobody.
-            // A single-leg forfeit is unchanged. RC20-1 (council rc-eng421-f): this runs in every
-            // market mode, market-wide Recovery included. It used to be Live-only on the grounds
-            // that Resolve settles every leg next, but the forfeit below spends insurance first,
-            // so in Recovery the dead leg's shortfall was charged to insurance while the owner
-            // kept an unsettled gain on another asset. Settling here is what a plain refresh
-            // crank already does in market Recovery, so the result equals the honest order.
+            // A single-leg forfeit is unchanged. RC20-1 (council rc-eng421-f): this runs in market
+            // Live AND market-wide Recovery. It used to be Live-only on the grounds that Resolve
+            // settles every leg next, but the forfeit below spends insurance first, so in
+            // Recovery the dead leg's shortfall was charged to insurance while the owner kept an
+            // unsettled gain on another asset. Settling here is what a refresh crank does in
+            // market Recovery for K/F, so the K/F result equals the honest order (with pending B
+            // the crank returns LockActive and refresh BStale there; the result still equals Live).
+            // RC23-1 (council rc-eng421-fb): skipped in market Resolved. Resolved legs settle only
+            // through CloseResolved (`settle_resolved_account_kf_not_atomic`), so tag 43 there
+            // keeps the pre-RC20 behaviour and never runs the Live settle path.
             let dead_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
             let other_legs = active_bitmap_count_ones(active_bitmap_with_cleared(
