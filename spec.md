@@ -1995,12 +1995,19 @@ account and no fresh oracle. Departures, each deliberate:
    so no honest order exists to compare, and the result equals Live
    (`rc20_market_recovery_tag43_settles_other_legs_like_live`, each of its 3 shapes red on e2f1035b;
    `rc23_chunked_tag43_*`, caller B budgets 1..10,000, Live and market Recovery). In market RESOLVED
-   (RC23-1, council rc-eng421-fb) tag 43 skips this settle and keeps the pre-RC20 behaviour: resolved legs
-   settle only through CloseResolved (`settle_resolved_account_kf_not_atomic`), never the Live path. Tag 43
-   there forfeits the dead leg's stored gain and touches no other leg; CloseResolved then settles and pays
-   every account to completion with every other party's payout, budgets, insurance and B equal to
-   CloseResolved alone; the owner's forfeited gain stays in the vault
-   (`rc23_resolved_tag43_then_close_all_equals_close_alone`, red on 586d238e). Tag 130 stays Live-only.
+   (RC25-1, council rc-eng421-fc; replaces RC23-1) tag 43 is REFUSED for an account with any other active
+   leg, before any state change: the engine returns `V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN`
+   (= `V16Error::InvalidLeg`, an existing variant so exhaustive wrapper matches keep building) and the
+   wrapper checks the same case first and returns Custom 164 `ResolvedForfeitOtherLegsOpen`. Resolved
+   legs settle only through CloseResolved (`settle_resolved_account_kf_not_atomic`), which settles every
+   leg of the account together, so CloseResolved is the exit there and the refusal removes none. RC23-1
+   instead skipped the settle and forfeited only the dead leg; with a dead-leg loss beyond capital and an
+   unsettled gain on another asset, the shortfall was charged to the dead asset's insurance (1,663 /
+   101,663) or, with no insurance, to the opposite side through B, while CloseResolved then paid the
+   owner's other-asset gain in full. Tag 43 + CloseResolved is therefore NOT equal to CloseResolved alone
+   when tag 43 runs; it is refused instead (`rc25_dead_loss_other_gain_all_modes`, funded and zero
+   insurance in Live, market Recovery and Resolved; `rc25_att_*` / `rc25_risk_*`, the council PoCs; all
+   red on ad9db769). A single-leg tag 43 in Resolved is unchanged. Tag 130 stays Live-only.
 5. Residual (not closed by this rule): each other leg is settled at that asset's last ACCRUED K/F, not at
    a same-slot price. A move on another asset since its last accrual is not seen by the exit; it is
    counted at that asset's next accrual. If such a move is a gain for the owner, the exit can charge

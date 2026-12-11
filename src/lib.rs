@@ -67,6 +67,8 @@ pub use v16::*;
 #[cfg(all(not(kani), feature = "x1-diff"))]
 pub use v16::x1_diff_stats;
 #[cfg(not(kani))]
+pub use v16::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN;
+#[cfg(not(kani))]
 pub use v16::{
     adjust_slot_provider_principal, S10_MAX_MOVES_PER_INSTRUCTION, S10_MIN_MOVE_ATOMS, S10_PROTECT_FULL_PROVIDER_PRINCIPAL,
     active_bitmap_count_ones, active_bitmap_empty, active_bitmap_get, active_bitmap_is_empty,

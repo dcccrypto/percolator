@@ -328,6 +328,15 @@ pub enum V16Error {
 
 pub type V16Result<T> = core::result::Result<T, V16Error>;
 
+/// RC25-1 (council rc-eng421-fc): owner forfeit (tag 43) in market Resolved on an account that
+/// holds another active leg. Resolved legs settle only through CloseResolved, which settles every
+/// leg together; a forfeit of one dead leg there would leave the account's gain on the other asset
+/// outside the dead leg's shortfall (charged to insurance or the opposite side). Use CloseResolved.
+/// A single-leg forfeit in Resolved is unchanged. It is an existing variant on purpose: `V16Error`
+/// is matched exhaustively by wrappers (including pinned base builds), so a new variant would break
+/// them; the wrapper checks this case before the call and returns its own code (Custom 164).
+pub const V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN: V16Error = V16Error::InvalidLeg;
+
 #[inline]
 pub const fn active_bitmap_empty() -> V16ActiveBitmap {
     V16_EMPTY_ACTIVE_BITMAP
@@ -32092,6 +32101,26 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         // Tag 43 with another open leg: the dead leg's own K/F loss settled the ordinary way
         // together with every other leg (see below); added to the outcome's `loss_settled`.
         let mut forfeit_presettled_loss = 0u128;
+        // RC25-1 (council rc-eng421-fc, attacker veto; replaces RC23-1). In market Resolved,
+        // tag 43 is refused for an account with any other active leg, before any mutation.
+        // RC23-1 skipped the other-leg settle there, so a dead leg's loss beyond capital was
+        // charged to the dead asset's insurance (or B on the opposite side) while the owner kept
+        // the other-asset gain, which CloseResolved then paid in full. CloseResolved settles
+        // every leg together, so it is the exit there and the refusal removes none. A single-leg
+        // tag 43 in Resolved is unchanged; Live and market Recovery keep the settle below.
+        if exit == RecoveryLegExitV16::Forfeit
+            && decode_market_mode(self.header.mode)? == MarketModeV16::Resolved
+        {
+            let dead_slot =
+                Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
+            if active_bitmap_count_ones(active_bitmap_with_cleared(
+                account.header.active_bitmap.map(V16PodU64::get),
+                dead_slot,
+            )?) != 0
+            {
+                return Err(V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN);
+            }
+        }
         if exit == RecoveryLegExitV16::Forfeit
             && decode_market_mode(self.header.mode)? != MarketModeV16::Resolved
         {
@@ -32115,9 +32144,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // unsettled gain on another asset. Settling here is what a refresh crank does in
             // market Recovery for K/F, so the K/F result equals the honest order (with pending B
             // the crank returns LockActive and refresh BStale there; the result still equals Live).
-            // RC23-1 (council rc-eng421-fb): skipped in market Resolved. Resolved legs settle only
-            // through CloseResolved (`settle_resolved_account_kf_not_atomic`), so tag 43 there
-            // keeps the pre-RC20 behaviour and never runs the Live settle path.
+            // Not reached in market Resolved: RC25-1 above refuses tag 43 there when another leg
+            // is open (CloseResolved, `settle_resolved_account_kf_not_atomic`, is the exit).
             let dead_slot =
                 Self::require_active_leg_slot_for_asset(&account.as_view(), asset_index)?;
             let other_legs = active_bitmap_count_ones(active_bitmap_with_cleared(

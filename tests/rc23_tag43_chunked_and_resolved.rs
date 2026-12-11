@@ -6,11 +6,10 @@
 //! honest order (settle L, then tag 43) charges. The other leg carries pending B loss. Run in market
 //! Live and in market-wide Recovery (mode 2); the Recovery one-call result also equals Live.
 //!
-//! RC23-1: in market RESOLVED tag 43 skips the other-leg settle (Live path) and keeps the pre-RC20
-//! behaviour; legs settle only through CloseResolved. Test: tag 43, then CloseResolved round-robin
-//! over EVERY account until each is Closed, ends with every account closed and with budgets,
-//! insurance, B indices and every other account (capital, pnl, payout) equal to CloseResolved
-//! alone. L's payout is not larger; what L forfeited stays in the vault.
+//! RC25-1 (replaces RC23-1): in market RESOLVED tag 43 is refused for an account with another
+//! active leg (`V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN`); legs settle only through CloseResolved. Test: the
+//! refused tag 43 changes nothing, and CloseResolved round-robin over EVERY account then ends with
+//! every account closed and equal to CloseResolved alone. See tests/rc25_resolved_tag43_refused.rs.
 use percolator::{
     AssetLifecycleV16, AssetStateV16, EngineAssetSlotV16Account, LiquidationRequestV16, Market,
     MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, PermissionlessCrankActionV16,
@@ -511,14 +510,12 @@ impl Book {
     }
 }
 
-/// RC23-1: market RESOLVED (mode 1, reached through market Recovery). Tag 43 on L's dead leg,
-/// then CloseResolved for every account, runs to completion and equals CloseResolved alone for
-/// every party but L (budgets, insurance, B, other accounts' capital/pnl and payouts). L's own
-/// payout is not larger (the forfeit is the owner's choice); the vault differs only by it.
-/// At k=15 the risk seat's run on 586d238e left L at ProgressOnly after 64 calls once tag 43
-/// ran first (Live settle path in Resolved).
+/// RC25-1 (replaces RC23-1): market RESOLVED (mode 1, reached through market Recovery). L holds
+/// legs on assets 0 and 1, so tag 43 on the dead asset-0 leg is refused with
+/// `V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN` and changes nothing; CloseResolved for every account then runs
+/// to completion and equals CloseResolved alone for every party, L included.
 #[test]
-fn rc23_resolved_tag43_then_close_all_equals_close_alone() {
+fn rc25_resolved_tag43_refused_then_close_all_equals_close_alone() {
     let mut bad = vec![];
     for k in [6usize, 10, 13, 14, 15] {
         let mut b = setup_b(k);
@@ -528,9 +525,14 @@ fn rc23_resolved_tag43_then_close_all_equals_close_alone() {
         assert_eq!(b.header.mode, 1);
         let mut a = b.clone();
         let mut c = b.clone();
-        let l_before = (b.accounts[L].pnl.get(), b.accounts[L].capital.get());
+        let before = a.state();
         let fa = a.forfeit(0);
-        let after_tag43 = (a.accounts[L].pnl.get(), a.accounts[L].capital.get());
+        if !matches!(fa, Err(e) if e == percolator::V16_RESOLVED_FORFEIT_OTHER_LEGS_OPEN) {
+            bad.push(format!("k={k}: tag 43 in Resolved not refused: {fa:?}"));
+        }
+        if a.state() != before || a.accounts[L].legs != c.accounts[L].legs {
+            bad.push(format!("k={k}: refused tag 43 changed state"));
+        }
         let (pa, ra) = a.close_all_resolved();
         let (pc, rc) = c.close_all_resolved();
         for (bk, po, label) in [(&mut a, &pa, "tag43+close"), (&mut c, &pc, "close alone")] {
@@ -544,48 +546,16 @@ fn rc23_resolved_tag43_then_close_all_equals_close_alone() {
                 .validate_shape()
                 .unwrap_or_else(|e| panic!("{label}: shape {e:?}"));
         }
-        let (sa, sc) = (a.state(), c.state());
         println!(
-            "k={k} tag43={fa:?}\n  L (pnl,cap) before {l_before:?} after tag43 {after_tag43:?}\n  A rounds {ra} payouts {pa:?}\n  C rounds {rc} payouts {pc:?}\n  A {} vault {}\n  C {} vault {}",
+            "k={k} tag43={fa:?}\n  A rounds {ra} payouts {pa:?}\n  C rounds {rc} payouts {pc:?}\n  A {}\n  C {}",
             a.st(),
-            a.header.vault.get(),
-            c.st(),
-            c.header.vault.get()
+            c.st()
         );
-        // RC23-1 behaviour pin: in Resolved, tag 43 runs no Live settle on the other legs, so L's
-        // capital/pnl are untouched and nothing is reported settled (586d238e: loss_settled
-        // 57,625 and principal_used 49,040 at k=6). Settlement happens only in CloseResolved.
-        let o = fa.as_ref().expect("tag 43 in Resolved");
-        if after_tag43 != l_before || o.loss_settled != 0 || o.principal_used != 0 {
-            bad.push(format!(
-                "k={k}: tag 43 in Resolved ran the other-leg settle: L {l_before:?} -> {after_tag43:?}, loss_settled {}, principal_used {}",
-                o.loss_settled, o.principal_used
-            ));
+        if pa.iter().any(Option::is_none) || pc.iter().any(Option::is_none) {
+            bad.push(format!("k={k}: close did not finish: {pa:?} / {pc:?}"));
         }
-        if pa.iter().any(Option::is_none) {
-            bad.push(format!("k={k}: tag43 then close did not finish: {pa:?}"));
-        }
-        if pc.iter().any(Option::is_none) {
-            bad.push(format!("k={k}: close alone did not finish: {pc:?}"));
-        }
-        if (&sa.0, sa.1, &sa.2, &sa.3[1..]) != (&sc.0, sc.1, &sc.2, &sc.3[1..]) {
-            bad.push(format!("k={k}: tag43+close charges others != close alone"));
-        }
-        if pa[1..] != pc[1..] {
-            bad.push(format!(
-                "k={k}: other payouts differ {:?} vs {:?}",
-                &pa[1..],
-                &pc[1..]
-            ));
-        }
-        if pa[L].unwrap_or(0) > pc[L].unwrap_or(0) {
-            bad.push(format!("k={k}: L paid more after tag 43"));
-        }
-        // The only difference is L's forfeited gain, which stays in the vault (nobody is paid
-        // or charged for it).
-        let (pal, pcl) = (pa[L].unwrap_or(0), pc[L].unwrap_or(0));
-        if a.header.vault.get() + pal != c.header.vault.get() + pcl {
-            bad.push(format!("k={k}: vault differs beyond L's forfeited payout"));
+        if a.state() != c.state() || pa != pc || a.header.vault.get() != c.header.vault.get() {
+            bad.push(format!("k={k}: refused tag 43 + close != close alone"));
         }
     }
     println!("RESULT resolved bad={bad:?}");
