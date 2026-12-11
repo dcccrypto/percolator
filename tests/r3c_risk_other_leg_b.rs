@@ -8,6 +8,10 @@
 //! (refresh L, then the same tag 43s): every insurance domain budget, global insurance, every B
 //! index and every OTHER account's capital/PnL end equal; L's own deficit (negative PnL) is not
 //! larger, and L does not end better off. Conservation holds in both.
+//!
+//! RC15-1 (council rc-eng421-r3c, risk seat's veto PoC, kept as a regression): the other leg
+//! carries pending B loss; red on b96750f7 (k=13: 5,743 booked on others; k=14: 35,456), green
+//! once tag 43 settles every other leg's B before the forfeit.
 use percolator::{
     LiquidationRequestV16, PermissionlessCrankActionV16, PermissionlessCrankRequestV16,
     PermissionlessProgressOutcomeV16,
@@ -289,15 +293,26 @@ fn case_b(k: usize) {
     println!(" honest crank after -> {:?}", honest.crank(L, 1));
     println!(" stale  {}\n honest {}", stale.st(), honest.st());
     println!(" L equity stale {} honest {}", stale.eq(L), honest.eq(L));
-    // a keeper liquidates L's asset-1 leg in both worlds: who pays L's deficit?
-    println!(" stale liq L a1 -> {}", stale.liq(L, 1));
-    println!(" honest liq L a1 -> {}", honest.liq(L, 1));
-    println!(" after liq stale  {}\n after liq honest {}", stale.st(), honest.st());
+    // RC15-1: after the forfeit and a keeper settle, every charge (budgets, insurance, every B
+    // index) and every OTHER account is equal in both orders, and L has no deficit left over.
     stale.conservation("stale"); honest.conservation("honest");
     let (s, h) = (stale.state(), honest.state());
     assert!(stale.accounts[L].pnl.get().min(0) >= honest.accounts[L].pnl.get().min(0),
         "RC7 gap: stale L deficit {} vs honest {}", stale.accounts[L].pnl.get(), honest.accounts[L].pnl.get());
-    assert_eq!((s.0, s.1, s.2), (h.0, h.1, h.2), "charges differ");
+    assert_eq!((&s.0, s.1, &s.2, &s.3[1..]), (&h.0, h.1, &h.2, &h.3[1..]), "charges differ after forfeit");
+    // a keeper liquidates L's asset-1 leg in both worlds: who pays L's deficit?
+    let stale_liq = stale.liq(L, 1);
+    println!(" stale liq L a1 -> {stale_liq}");
+    println!(" honest liq L a1 -> {}", honest.liq(L, 1));
+    println!(" after liq stale  {}\n after liq honest {}", stale.st(), honest.st());
+    stale.conservation("stale"); honest.conservation("honest");
+    let (s, h) = (stale.state(), honest.state());
+    // In the stale order the owner forfeited the dead-leg gain it did not need (its own choice),
+    // so L sits at 0 equity and its asset-1 leg is liquidatable; that liquidation books nothing
+    // (its side then empties and resets B, which no account holds). Nobody else pays.
+    assert!(!stale_liq.contains("residual_booked: ") || stale_liq.contains("residual_booked: 0,"),
+        "stale liquidation of L booked a residual: {stale_liq}");
+    assert_eq!((&s.0, s.1, &s.3[1..]), (&h.0, h.1, &h.3[1..]), "charges differ after liquidation");
 }
 
 /// Break 2: the dead leg's gain is only partly backed (its counterparty S0 is bankrupt), so a

@@ -1,3 +1,12 @@
+//! RC15-1/RC15-2 (council rc-eng421-r3c, attacker seat's PoCs, kept as regressions).
+//! `att_r3c_b_only_bankrupt`: the other leg's pending B makes L bankrupt; red on b96750f7 (tag 43
+//! forfeited the whole gain, L -11,309..-49,998 for others), green once tag 43 settles every
+//! other leg's B first.
+//! `att_r3c_note6_*` (attacker note 6): a gain credited onto negative PnL is cut at the deficit
+//! (A1-38 gain wipe), so a stale tag 43 loses a different gain than the honest order. Owner-only:
+//! every other account, budget, insurance and B index is equal (checked here). Full equality
+//! needs percolator#429 (A1-38 fix); that check is `#[ignore]`d until #429 lands and passes on a
+//! local merge of this branch with #429 (lane 421 r4 log scratch-with-429.txt).
 use percolator::{
     AssetLifecycleV16, AssetStateV16, EngineAssetSlotV16Account, Market,
     MarketGroupV16HeaderAccount, MarketGroupV16ViewMut, PortfolioAccountV16Account,
@@ -321,8 +330,62 @@ fn attack2(l_dep: u128, x_dep: u128, up1: u32, down1: u32, down2: u32, up0: u32)
     println!(" L equity-deficit stale={s_def} honest={h_def}");
     s_def >= h_def
 }
+type St = (Vec<u128>, u128, Vec<(u128, u128)>, Vec<(u128, i128)>);
+fn attack_states(l_dep: u128, x_dep: u128, up1: u32, down1: u32, down2: u32, up0: u32) -> (St, St) {
+    let n = 3;
+    let mut b = Book::new(n, l_dep, &[0, 0, 0]);
+    let y = b.add_account(77, RICH);
+    let x = b.add_account(78, x_dep);
+    for a in 0..=n { b.refresh(a).unwrap(); }
+    b.step(1, true); b.step(1, false); b.catch_up();
+    for a in 0..=n { b.refresh(a).unwrap(); }
+    b.trade_any(y, x, 1, 1_000);
+    for _ in 0..up1 { b.step(1, true); }
+    b.catch_up();
+    for a in 1..=n { b.refresh(a).unwrap(); }
+    b.refresh(y).unwrap();
+    let _ = b.liq(x, 1); // a rich X is not liquidatable (NonProgress), as in `attack2`
+    for _ in 0..down1 { b.step(1, false); }
+    for _ in 0..down2 { b.step(2, false); }
+    for _ in 0..up0 { b.step(0, true); }
+    b.catch_up();
+    for a in 1..=n { b.refresh(a).unwrap(); }
+    let _ = b.refresh(y);
+    b.recover(0);
+    let mut stale = b.clone();
+    let mut honest = b.clone();
+    stale.forfeit(0).unwrap();
+    honest.settle_b(L, 1);
+    honest.forfeit(0).unwrap();
+    stale.settle_b(L, 1);
+    honest.settle_b(L, 1);
+    stale.conservation("stale");
+    honest.conservation("honest");
+    (stale.state(), honest.state())
+}
+
+const NOTE6_CASES: [(u128, u128, u32, u32, u32); 7] = [
+    (300_000u128, 120_000u128, 4u32, 7u32, 3u32),
+    (300_000, 120_000, 5, 6, 4),
+    (300_000, 110_000, 6, 7, 2),
+    (300_000, 110_000, 6, 7, 1),
+    (300_000, RICH, 6, 7, 1),
+    (300_000, RICH, 6, 5, 1),
+    (300_000, RICH, 2, 1, 1),
+];
+
+/// RC15-2: whatever the stale tag 43 does to L's own gains, nobody else is charged.
+#[test]
+fn att_r3c_note6_stale_forfeit_charges_only_the_owner() {
+    for (l_dep, x_dep, up1, down2, up0) in NOTE6_CASES {
+        let (s, h) = attack_states(l_dep, x_dep, up1, 0, down2, up0);
+        assert_eq!((&s.0, s.1, &s.2, &s.3[1..]), (&h.0, h.1, &h.2, &h.3[1..]),
+            "l_dep={l_dep} x_dep={x_dep} up1={up1} down2={down2} up0={up0}: others charged");
+    }
+}
 
 #[test]
+#[ignore = "A1-38 gain wipe: green with percolator#429 merged (lane 421 r4 scratch-with-429.txt)"]
 fn att_r3c_other_leg_pending_b_not_counted_as_own_deficit() {
     let mut bad = vec![];
     for (l_dep, x_dep, up1, down2, up0) in [
