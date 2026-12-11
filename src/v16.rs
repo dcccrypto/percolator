@@ -1107,6 +1107,87 @@ fn liquidation_engine_close_request_q(
     }
 }
 
+/// RC24 1 (CU): `liquidation_engine_close_request_q(..) >= threshold_q` without the binary search,
+/// in the common cases, for the crank's leg selector, which runs on every classification: the
+/// same early full-close cases (at most two health evaluations), and a threshold above the
+/// proportional-margin prefix is never reached by a partial close. Only a threshold inside the
+/// prefix runs the search. `threshold_q <= 1` is always reached. Agreement is pinned by
+/// `rc24_close_request_reaches_agrees_with_the_search`.
+#[allow(clippy::too_many_arguments)]
+fn liquidation_engine_close_request_reaches(
+    config: V16Config,
+    cert: HealthCertV16,
+    capital: u128,
+    pnl: i128,
+    side: SideV16,
+    old_abs_q: u128,
+    effective_price: u64,
+    raw_target_price: u64,
+    fee_bps: u64,
+    threshold_q: u128,
+) -> V16Result<bool> {
+    if old_abs_q == 0 {
+        return Err(V16Error::InvalidLeg);
+    }
+    if threshold_q <= 1 {
+        return Ok(true);
+    }
+    if threshold_q > old_abs_q {
+        return Ok(false);
+    }
+    if cert.certified_equity < 0 || pnl < 0 {
+        return Ok(true);
+    }
+    let healthy = |close_q: u128| {
+        liquidation_partial_close_is_healthy(
+            config,
+            cert,
+            capital,
+            pnl,
+            side,
+            old_abs_q,
+            effective_price,
+            raw_target_price,
+            fee_bps,
+            close_q,
+        )
+    };
+    if !liquidation_projected_healthy_after_close(
+        config,
+        cert,
+        capital,
+        pnl,
+        side,
+        old_abs_q,
+        effective_price,
+        raw_target_price,
+        fee_bps,
+        old_abs_q,
+    )? {
+        return Ok(true);
+    }
+    let partial_hi = liquidation_partial_search_hi(config, old_abs_q, effective_price)?;
+    if partial_hi == 0 || !healthy(partial_hi)? {
+        return Ok(true);
+    }
+    if threshold_q > partial_hi {
+        return Ok(false);
+    }
+    // Inside the proportional-margin prefix the search's answer is only locally minimal (the
+    // absolute fee floor makes partial health non-monotone), so only the search itself decides.
+    Ok(liquidation_engine_close_request_q(
+        config,
+        cert,
+        capital,
+        pnl,
+        side,
+        old_abs_q,
+        effective_price,
+        raw_target_price,
+        fee_bps,
+    )? >= threshold_q)
+}
+
 #[cfg(kani)]
 pub fn kani_liquidation_projected_health_deficit_from_parts(
     certified_equity: i128,
@@ -22222,9 +22303,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// will actually take (`liquidation_close_size`, the close path's own sizing, here on committed
     /// state), not the whole leg. A whole-leg reading marked a leg admitted whose engine-sized
     /// partial close S1(a) refuses, and missed a counterparty that covers the partial close but not
-    /// the leg, so the crank kept choosing a refused plan. The size is computed only where it can
-    /// change the answer (CU: this runs on every classification). No size (nothing closable, or a
-    /// sizing input unreadable) where one is needed: no preference. Read-only and fail-soft; the
+    /// the leg, so the crank kept choosing a refused plan. The size is only compared against a
+    /// threshold (`liquidation_close_size_reaches`, no binary search) and only where it can
+    /// change the answer (CU: this runs on every classification). A sizing input unreadable where
+    /// one is needed: no preference. Read-only and fail-soft; the
     /// liquidation decides.
     /// `#[inline(never)]`: keeps `auto_crank_selected_assets` below the 4096-byte SBF frame.
     #[inline(never)]
@@ -22245,30 +22327,31 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             },
             Err(_) => return (false, false),
         };
-        // The engine close size, computed only when it can change an answer below (it costs an
-        // equity read and the close-request math). `None`: nothing closable or unreadable.
-        let mut sized: Option<Option<u128>> = None;
-        let mut sized_close_q = || -> Option<u128> {
-            *sized.get_or_insert_with(|| {
+        // "The engine close size reaches `q`" (`liquidation_close_size_reaches`), asked only where
+        // it can change an answer below (it costs an equity read and up to three health
+        // evaluations). `None`: a sizing input unreadable (no preference).
+        let mut inputs: Option<Option<(V16Config, HealthCertV16, i128)>> = None;
+        let mut close_reaches = |threshold_q: u128| -> Option<bool> {
+            let (config, cert, equity) = (*inputs.get_or_insert_with(|| {
                 let equity = (*liquidation_equity)
                     .get_or_insert_with(|| self.account_liquidation_equity(account).ok())
                     .as_ref()
                     .copied()?;
                 let config = self.header.config.try_to_runtime_shape().ok()?;
                 let cert = account.header.health_cert.try_to_runtime().ok()?;
-                self.liquidation_close_size(
-                    account,
-                    asset_index,
-                    leg,
-                    config,
-                    config.liquidation_fee_bps,
-                    cert,
-                    equity,
-                )
-                .ok()
-                .flatten()
-                .map(|(q, _)| q)
-            })
+                Some((config, cert, equity))
+            }))?;
+            self.liquidation_close_size_reaches(
+                account,
+                asset_index,
+                leg,
+                config,
+                config.liquidation_fee_bps,
+                cert,
+                equity,
+                threshold_q,
+            )
+            .ok()
         };
         // RC1 HIGH 2: a leg whose unilateral close S1(a) would admit (its own domain is short, the
         // asset is already reduce-only, or the close drains the opposite side). Only the drain
@@ -22282,16 +22365,9 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         } else if effective_q < opp_oi {
             false
         } else {
-            match sized_close_q() {
-                Some(close_q) => V16Core::kernel_s1a_unilateral_close_admitted(
-                    own_short,
-                    asset.a_long,
-                    asset.a_short,
-                    opp_oi,
-                    close_q,
-                ),
-                None => false,
-            }
+            // `kernel_s1a_unilateral_close_admitted` at unit A and no own shortfall: the close
+            // drains the opposite side (`close_q >= opp_oi`; `opp_oi == 0` admits any close).
+            close_reaches(opp_oi) == Some(true)
         };
         // RC9 4: a leg the crank's bound counterparty will take (Lean mode 1, the matched close):
         // the close path's own gate (a clean unlocked close, or a locked account's leg whose own
@@ -22319,11 +22395,16 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 ) && (matches!(
                     self.matched_close_possible(account, cp, cp_asset, effective_q),
                     Ok(true)
-                ) || match sized_close_q() {
-                    Some(close_q) if close_q < effective_q => matches!(
-                        self.matched_close_possible(account, cp, cp_asset, close_q),
-                        Ok(true)
-                    ),
+                ) || match self.matched_counterparty_effective_q(cp, cp_asset, leg.side) {
+                    // The counterparty covers a partial close (`close_q <= cp_q < effective_q`):
+                    // the close closes something and does not reach `cp_q + 1`.
+                    Some(cp_q) if cp_q > 0 && cp_q < effective_q => {
+                        matches!(
+                            self.matched_close_possible(account, cp, cp_asset, cp_q),
+                            Ok(true)
+                        ) && close_reaches(1) == Some(true)
+                            && close_reaches(cp_q + 1) == Some(false)
+                    }
                     _ => false,
                 })
                     // RC14 6 (council rc-port74d-r3 note 6): the liquidation drops a counterparty
@@ -22342,6 +22423,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             _ => false,
         };
         (admitted, matched)
+    }
+
+    /// RC24 1: the effective size of `counterparty`'s leg on `asset_index` opposite `side`, if it
+    /// has one. Read-only.
+    fn matched_counterparty_effective_q(
+        &self,
+        counterparty: &PortfolioV16View<'_>,
+        asset_index: usize,
+        side: SideV16,
+    ) -> Option<u128> {
+        let cp_leg = Self::active_leg_for_asset(counterparty, asset_index).ok()?;
+        if !cp_leg.active || cp_leg.side != opposite_side(side) {
+            return None;
+        }
+        V16Core::effective_abs_quantity_for_leg(self.asset_state(asset_index).ok()?, cp_leg).ok()
     }
 
     /// RC24 2: is `account`'s health cert current at the market's epochs (a refresh now would
@@ -26481,6 +26577,47 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             leg.side,
             close_budget,
         )?))
+    }
+
+    /// RC24 1 (CU): whether `liquidation_close_size` would close at least `threshold_q`
+    /// (`threshold_q >= 1`; `0` asks only whether it closes anything): the request reaches it
+    /// (`liquidation_engine_close_request_reaches`, no binary search) and so do the unilateral
+    /// close capacity and the leg's basis. For the crank's leg selector. Read-only.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidation_close_size_reaches(
+        &self,
+        account: &PortfolioV16View<'_>,
+        asset_index: usize,
+        leg: PortfolioLegV16,
+        config: V16Config,
+        fee_bps: u64,
+        cert: HealthCertV16,
+        liquidation_equity: i128,
+        threshold_q: u128,
+    ) -> V16Result<bool> {
+        let threshold_q = threshold_q.max(1);
+        let asset = self.asset_state(asset_index)?;
+        let account_effective_q = V16Core::effective_abs_quantity_for_leg(asset, leg)?;
+        if self.unilateral_close_capacity(asset_index, leg)? < threshold_q
+            || leg.basis_pos_q.unsigned_abs() < threshold_q
+        {
+            return Ok(false);
+        }
+        liquidation_engine_close_request_reaches(
+            config,
+            HealthCertV16 {
+                certified_equity: liquidation_equity,
+                ..cert
+            },
+            account.header.capital.get(),
+            account.header.pnl.get(),
+            leg.side,
+            account_effective_q,
+            asset.effective_price,
+            asset.raw_oracle_target_price,
+            fee_bps,
+            threshold_q,
+        )
     }
 
     /// The close of `liquidate_account_inner_not_atomic` after the account (and the used
@@ -36736,5 +36873,82 @@ mod rent_not_kf_cohort_tests {
                 "an older K/F epoch is not current"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rc24_close_request_reaches_tests {
+    use super::*;
+
+    /// RC24 1 (CU): the selector's one-evaluation threshold test agrees with the close path's
+    /// binary search on every threshold, over a grid of sizes, equities, margins and fees
+    /// (including the absolute maintenance floor and the full-close cases).
+    #[test]
+    fn rc24_close_request_reaches_agrees_with_the_search() {
+        let mut compared = 0u64;
+        let mut partial = 0u64;
+        for &(mm_bps, min_mm) in &[(1_000u64, 80u128), (500, 0), (1_000, 500), (250, 7)] {
+            for &(fee_bps, fee_cap) in &[(0u64, 0u128), (800, 1_000), (50, 30)] {
+                let mut config = V16Config::public_user_fund(1, 0, 1);
+                config.maintenance_margin_bps = mm_bps;
+                config.initial_margin_bps = mm_bps;
+                config.min_nonzero_mm_req = min_mm;
+                config.min_nonzero_im_req = min_mm + 1;
+                config.liquidation_fee_bps = fee_bps;
+                config.liquidation_fee_cap = fee_cap.max(config.min_liquidation_abs);
+                config.max_price_move_bps_per_slot = 1;
+                for &old_abs_q in &[1u128, 2, 37, 1_000, 4_096] {
+                    for &price in &[POS_SCALE as u64, (POS_SCALE / 3) as u64] {
+                        let maintenance = (old_abs_q * mm_bps as u128 / 10_000).max(min_mm);
+                        for equity in [-5i128, 0, 1, 10, 40, 79, 99, 150, 400] {
+                            for &(capital, pnl) in &[(400u128, 0i128), (10, 0), (400, -3)] {
+                                let cert = HealthCertV16 {
+                                    certified_equity: equity,
+                                    certified_maintenance_req: maintenance,
+                                    certified_liq_deficit: maintenance
+                                        .saturating_sub(equity.max(0) as u128),
+                                    valid: true,
+                                    ..HealthCertV16::default()
+                                };
+                                for side in [SideV16::Long, SideV16::Short] {
+                                    let Ok(request) = liquidation_engine_close_request_q(
+                                        config, cert, capital, pnl, side, old_abs_q, price,
+                                        price, fee_bps,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if request < old_abs_q {
+                                        partial += 1;
+                                    }
+                                    for threshold_q in 0..=old_abs_q.min(300) + 1 {
+                                        let reaches = liquidation_engine_close_request_reaches(
+                                            config,
+                                            cert,
+                                            capital,
+                                            pnl,
+                                            side,
+                                            old_abs_q,
+                                            price,
+                                            price,
+                                            fee_bps,
+                                            threshold_q,
+                                        )
+                                        .expect("the threshold test reads only what the search read");
+                                        assert_eq!(
+                                            reaches,
+                                            request >= threshold_q,
+                                            "mm {mm_bps}/{min_mm} fee {fee_bps}/{fee_cap} q {old_abs_q} price {price} equity {equity} capital {capital} pnl {pnl} {side:?} request {request} threshold {threshold_q}"
+                                        );
+                                        compared += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 10_000, "grid compared {compared}");
+        assert!(partial > 50, "grid reached the partial search {partial} times");
     }
 }
