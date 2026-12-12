@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8c021ff3be834d393cc21b1d6bb19a636e4bab973b5509f62b026d6bf459b686 # shrinks to s = Shape { l_dep: 300000, ins0: 0, moves: [1, 0, -7], idle: 0, other_in_recovery: false }
+cc e0f11abeac307a7519e2d05a15eb80ce70fa7a266c255be2f0101ad7726e37ab # shrinks to s = Shape { l_dep: 300000, ins0: 0, moves: [0, 4, 0], idle: 0, other_in_recovery: false, b_victim: true }
