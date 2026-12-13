@@ -10297,12 +10297,8 @@ fn resolved_market_with_bankrupt_taker_funded(
     }
 
     // Loss exceeds capital, so principal settlement cannot clear it and the
-    // resolved close must route through the bankruptcy path. The loss is on record
-    // as the long leg's own (loss domain 0), the record an engine loss write leaves
-    // (gaudit cover-C-12: the resolved close charges the sole leg only for its own
-    // recorded deficit).
+    // resolved close must route through the bankruptcy path.
     taker_header.pnl = V16PodI128::new(-5_000);
-    taker_header.loss_provenance = V16PodU32::new(1);
     header.negative_pnl_account_count = V16PodU64::new(1);
 
     let market_id = markets[0].engine.asset.market_id.get();
@@ -21976,49 +21972,59 @@ fn c12_close_and_report(provenance_raw: u32, locked: bool) -> (u128, u128, u128)
     )
 }
 
-// The deficit is on record as asset 1 short's (domain 3, the leg closed before resolution): the
-// asset 0 long survivor's domain must not pay it. It is written off account-locally, exactly as
-// when both legs are still open at resolution. Before the fix asset 0's long-domain insurance paid.
+// LOCKED (the loss was realized while both legs were open) and on record as asset 1 short's
+// (domain 3, the leg closed before resolution): the asset 0 long survivor's domain must not pay it.
+// It is written off account-locally, exactly as when both legs are still open at resolution. Before
+// the fix asset 0's insurance paid 500.
 #[test]
 fn c12_resolved_close_does_not_charge_survivor_for_other_domain_deficit() {
-    for locked in [true, false] {
-        let (spent, spent_long, spent_short) = c12_close_and_report(1 + 3, locked);
-        assert_eq!(
-            (spent, spent_long, spent_short),
-            (0, 0, 0),
-            "locked={locked}: asset 0 insurance must not pay asset 1's deficit"
-        );
-    }
+    let (spent, spent_long, spent_short) = c12_close_and_report(1 + 3, true);
+    assert_eq!(
+        (spent, spent_long, spent_short),
+        (0, 0, 0),
+        "asset 0 insurance must not pay asset 1's deficit"
+    );
 }
 
-// Unattributable (more than one loss domain), and no record beside a negative pnl (read as
-// unattributable): no domain is charged.
+// LOCKED and unattributable (more than one loss domain), or no record beside a negative pnl (read
+// as unattributable): no domain is charged.
 #[test]
 fn c12_resolved_close_does_not_charge_survivor_for_unattributable_deficit() {
     for raw in [u32::MAX, 0] {
-        for locked in [true, false] {
-            let (spent, spent_long, spent_short) = c12_close_and_report(raw, locked);
-            assert_eq!(
-                (spent, spent_long, spent_short),
-                (0, 0, 0),
-                "record {raw:#x} locked={locked}: no domain may be charged"
-            );
-        }
+        let (spent, spent_long, spent_short) = c12_close_and_report(raw, true);
+        assert_eq!(
+            (spent, spent_long, spent_short),
+            (0, 0, 0),
+            "record {raw:#x}: no domain may be charged"
+        );
     }
 }
 
-// Control: the deficit is on record as the survivor's own domain (asset 0 long, domain 0). The
-// resolved close still charges that domain's insurance (500 of it) and books the rest.
+// Controls. The survivor's own domain still pays (500 of its insurance, the rest booked):
+// - locked with the deficit on record as the survivor's own domain (asset 0 long, domain 0);
+// - UNLOCKED, whatever the record: every loss write since pnl went negative found at most one leg
+//   open, so the deficit is the single leg's (the rule liquidation and the Recovery-leg exit apply
+//   to an unlocked account; resolved behaviour for it is unchanged).
 #[test]
-fn c12_resolved_close_charges_survivor_for_its_own_recorded_deficit() {
-    for locked in [true, false] {
-        let (spent, spent_long, spent_short) = c12_close_and_report(1 + 0, locked);
+fn c12_resolved_close_charges_survivor_for_its_own_deficit() {
+    for (raw, locked) in [
+        (1 + 0, true),
+        (1 + 0, false),
+        (1 + 3, false),
+        (u32::MAX, false),
+        (0, false),
+    ] {
+        let (spent, spent_long, spent_short) = c12_close_and_report(raw, locked);
         assert_eq!(
             spent, 500,
-            "locked={locked}: the survivor's own domain insurance pays"
+            "record {raw:#x} locked={locked}: the survivor's own domain insurance pays"
         );
         // The spend is keyed by the backing side (opposite of the bankrupt long leg), the same
         // `domain_side` the close-progress ledger records.
-        assert_eq!((spent_long, spent_short), (0, 500), "locked={locked}");
+        assert_eq!(
+            (spent_long, spent_short),
+            (0, 500),
+            "record {raw:#x} locked={locked}"
+        );
     }
 }

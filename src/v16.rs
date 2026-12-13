@@ -760,32 +760,40 @@ pub fn kani_flat_deficit_route(record: LossProvenanceV16, domain_live: bool) -> 
 }
 
 /// gaudit cover-C-12: may the Resolved close charge an account's negative PnL to its sole surviving
-/// leg, whose loss domain is `survivor_loss_domain`? Only when the record names exactly that
-/// domain. A deficit realized by another domain (that leg was closed before resolution) or by
-/// more than one (`Unattributable`, or no record beside a negative pnl) is not this leg's to pay:
-/// charging it would spend the survivor's domain insurance and book B on its winners for a loss
-/// they never had PnL against (spec req 5), and the result would depend on whether the loser leg
-/// was closed before or after resolution (req 27; with both legs open the close writes off
-/// account-locally). Such a deficit takes the same account-local write-off. Resolved has no
-/// caller-chosen close here, so the record is the only evidence and an unlocked account gets no
-/// exception (unlike `liquidation_residual_charge`): the write-off fallback never invents an
-/// attribution. Pure, a Kani target.
+/// leg, whose loss domain is `survivor_loss_domain`? By the attribution rule of the Recovery-leg
+/// exit that leaves the account flat (`recovery_leg_exit_residual_charge`, itself liquidation's
+/// rule at a full close): unlocked (every loss write since pnl went negative found at most one leg
+/// open) -> the survivor's own domain, the unchanged single-leg path; locked (a loss realized while
+/// several legs were open) -> only when the record names exactly the survivor's domain. A locked
+/// deficit realized by another domain (a leg closed before resolution) or by more than one
+/// (`Unattributable`, or no record) is not this leg's to pay: charging it would spend the
+/// survivor's domain insurance and book B on its winners for a loss they never had PnL against
+/// (spec req 5), and the outcome would depend on whether the loser leg was closed before or after
+/// resolution (req 27; with both legs open the close writes off account-locally). It takes the same
+/// account-local write-off. Pure, a Kani target.
 #[inline]
 pub fn resolved_survivor_attributable(
+    locked: bool,
     recorded: LossProvenanceV16,
     pnl: i128,
     survivor_loss_domain: usize,
 ) -> bool {
-    effective_loss_provenance(recorded, pnl) == LossProvenanceV16::Domain(survivor_loss_domain)
+    recovery_leg_exit_residual_charge(
+        locked,
+        effective_loss_provenance(recorded, pnl),
+        survivor_loss_domain,
+        true,
+    ) == LiquidationResidualChargeV16::Charge(survivor_loss_domain)
 }
 
 #[cfg(kani)]
 pub fn kani_resolved_survivor_attributable(
+    locked: bool,
     recorded: LossProvenanceV16,
     pnl: i128,
     survivor_loss_domain: usize,
 ) -> bool {
-    resolved_survivor_attributable(recorded, pnl, survivor_loss_domain)
+    resolved_survivor_attributable(locked, recorded, pnl, survivor_loss_domain)
 }
 
 #[cfg(kani)]
@@ -28709,12 +28717,14 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
             slot += 1;
         }
-        // gaudit cover-C-12: the sole survivor pays only a deficit on record as its own domain's.
+        // gaudit cover-C-12: a locked account's sole survivor pays only a deficit on record as its
+        // own domain's (the Recovery-leg exit's attribution rule).
         let Some((asset_index, side)) = out else {
             return Ok(None);
         };
         let survivor_loss_domain = self.insurance_domain_index(asset_index, side)?;
         if !resolved_survivor_attributable(
+            decode_bool(account.header.liquidation_lock)?,
             decode_loss_provenance(account.header.loss_provenance.get())?,
             account.header.pnl.get(),
             survivor_loss_domain,
