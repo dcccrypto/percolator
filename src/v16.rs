@@ -25919,12 +25919,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.validate_trade_request(requests[i])?;
             i += 1;
         }
-        // Residual attribution is sound only when the account entered this
-        // public batch nonnegative with exactly one live asset. A pre-existing
-        // deficit or multi-asset account has lost per-domain provenance in the
-        // account-global PnL scalar; if it later becomes flat, it waits for the
-        // explicit market-level resolution policy instead of charging the last
-        // touched asset or letting one account force market-wide Recovery.
+        // Residual attribution is sound only for an unlocked single-leg account
+        // whose loss provenance names that leg's own domain (see
+        // `terminal_trade_residual_attributable`). Otherwise per-domain
+        // provenance is lost in the account-global PnL scalar; if it later
+        // becomes flat, it waits for the explicit market-level resolution
+        // policy instead of charging the last touched asset or letting one
+        // account force market-wide Recovery.
         let long_attributable_asset_before_refresh =
             Self::terminal_trade_residual_asset_before_refresh(&long_account.as_view())?;
         let short_attributable_asset_before_refresh =
@@ -26035,12 +26036,13 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.validate_trade_request(requests[i])?;
             i += 1;
         }
-        // Residual attribution is sound only when the account entered this
-        // public batch nonnegative with exactly one live asset. A pre-existing
-        // deficit or multi-asset account has lost per-domain provenance in the
-        // account-global PnL scalar; if it later becomes flat, it waits for the
-        // explicit market-level resolution policy instead of charging the last
-        // touched asset or letting one account force market-wide Recovery.
+        // Residual attribution is sound only for an unlocked single-leg account
+        // whose loss provenance names that leg's own domain (see
+        // `terminal_trade_residual_attributable`). Otherwise per-domain
+        // provenance is lost in the account-global PnL scalar; if it later
+        // becomes flat, it waits for the explicit market-level resolution
+        // policy instead of charging the last touched asset or letting one
+        // account force market-wide Recovery.
         let long_attributable_asset_before_refresh =
             Self::terminal_trade_residual_asset_before_refresh(&long_account.as_view())?;
         let short_attributable_asset_before_refresh =
