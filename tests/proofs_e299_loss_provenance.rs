@@ -7,7 +7,7 @@
 use percolator::v16::{
     decode_loss_provenance, effective_loss_provenance, encode_loss_provenance,
     kani_liquidation_residual_charge, kani_loss_provenance_after_pnl,
-    kani_recovery_leg_exit_residual_charge,
+    kani_recovery_leg_exit_residual_charge, kani_resolved_survivor_attributable,
     LiquidationResidualChargeV16, LossProvenanceV16,
 };
 
@@ -256,4 +256,35 @@ fn proof_k3_recovery_exit_charges_only_its_own_recorded_loss() {
     kani::cover!(locked && out == LiquidationResidualChargeV16::ReduceOnly, "foreign deficit, reduce-only");
     kani::cover!(locked && out == LiquidationResidualChargeV16::ResolveFlat, "foreign deficit, flat");
     kani::cover!(locked && out == LiquidationResidualChargeV16::Charge(closed_domain), "own recorded deficit charged");
+}
+
+/// gaudit cover-C-12: the Resolved close charges an account's sole surviving leg by the
+/// Recovery-leg exit's attribution rule. Unlocked: the survivor's own domain (unchanged single-leg
+/// path). Locked: only a deficit on record as the survivor's own loss domain; a record naming
+/// another domain, an unattributable record, or no record beside a negative pnl is never charged to
+/// the survivor (it is written off account-locally, as with two legs open). For a locked account two
+/// survivors with different domains are never both chargeable for one record (no close order can
+/// move the charge to a domain that did not realize the loss: spec req 5, 27).
+#[kani::proof]
+fn proof_c12_resolved_survivor_charged_only_with_its_own_record() {
+    let locked: bool = kani::any();
+    let rec = any_record();
+    let pnl: i128 = -(any_loss());
+    let survivor = kani::any::<u8>() as usize;
+    let other = kani::any::<u8>() as usize;
+    let ok = kani_resolved_survivor_attributable(locked, rec, pnl, survivor);
+    assert_eq!(ok, !locked || rec == LossProvenanceV16::Domain(survivor));
+    if locked && other != survivor {
+        assert!(!(ok && kani_resolved_survivor_attributable(locked, rec, pnl, other)));
+    }
+    kani::cover!(locked && ok, "locked: own recorded deficit is charged to the survivor");
+    kani::cover!(
+        locked && !ok && matches!(rec, LossProvenanceV16::Domain(_)),
+        "locked: another domain's deficit is not charged to the survivor"
+    );
+    kani::cover!(
+        locked && !ok && rec == LossProvenanceV16::None,
+        "locked: no record beside a negative pnl is not charged"
+    );
+    kani::cover!(!locked && ok, "unlocked: the single leg pays");
 }
