@@ -18,6 +18,7 @@ use percolator::v16::{
     kani_health_requirements_from_notional_and_target_lag,
     kani_insert_account_kf_settlement_plan_entry, kani_kernel_accumulate_batch_trade,
     kani_kernel_advance_close_ledger, kani_kernel_advance_leg_b_snap,
+    kani_kernel_close_ledger_market_binding_holds, kani_kernel_close_ledger_side_binding_holds,
     kani_kernel_initial_margin_gate, kani_kernel_locked_margin_gate,
     kani_kernel_principal_cure_close_ledger, kani_kernel_settle_close_ledger_principal,
     kani_kernel_settle_principal, kani_liquidation_close_would_leave_uncovered_loss_with_open_risk,
@@ -22721,4 +22722,149 @@ fn proof_a3_r1_inductive_zero_capital_write_off_preserves_senior_solvency() {
     assert_eq!(market.header.insurance.get(), insurance);
     assert_eq!(account.header.pnl.get(), 0);
     assert_eq!(market.header.negative_pnl_account_count.get(), 0);
+}
+/// gaudit cover-C-10: a finalized-inert close ledger (active, finalized, not
+/// canceled, residual 0) is accepted by the real account validator whatever
+/// market_id it recorded and whatever domain side, so an asset restart or slot
+/// reuse (fresh market_id) cannot brick the portfolio. Contrast: a still-open
+/// ledger with a market_id other than the asset's current one is rejected.
+/// Runs the whole validator (~410 s locally): local suite only, not in CI. CI
+/// proves the two kernels the validator calls (`proof_c10_kernel_*` below).
+#[kani::proof]
+#[kani::unwind(48)]
+#[kani::solver(cadical)]
+fn proof_v16_c10_validator_finalized_inert_ledger_not_bound_to_current_market() {
+    let gross_raw: u8 = kani::any();
+    let ledger_market_id: u64 = kani::any();
+    let side_long: bool = kani::any();
+    let finalized: bool = kani::any();
+    kani::assume(gross_raw != 0);
+    let gross = gross_raw as u128;
+    let support = if finalized { gross } else { gross - 1 };
+
+    let (mut header, mut markets, mut account_header) = one_market_view_fixture();
+    let current_market_id = markets[0].engine.asset.market_id.get();
+    let ledger = CloseProgressLedgerV16 {
+        active: true,
+        finalized,
+        canceled: false,
+        close_id: 1,
+        asset_index: 0,
+        market_id: ledger_market_id,
+        domain_side: if side_long {
+            SideV16::Long
+        } else {
+            SideV16::Short
+        },
+        gross_loss_at_close_start: gross,
+        drift_reference_slot: 0,
+        max_close_slot: 10,
+        support_consumed: support,
+        junior_face_burned: support,
+        residual_remaining: gross - support,
+        ..CloseProgressLedgerV16::EMPTY
+    };
+    account_header.close_progress = CloseProgressLedgerV16Account::from_runtime(&ledger);
+    let market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let account = PortfolioV16ViewMut::new(&mut account_header);
+    let result = account.validate_with_market(&market.as_view());
+
+    if finalized {
+        assert!(result.is_ok());
+    } else if ledger_market_id != current_market_id {
+        assert!(result == Err(V16Error::InvalidLeg));
+    } else {
+        assert!(result.is_ok());
+    }
+    kani::cover!(
+        finalized && ledger_market_id != current_market_id,
+        "inert ledger from a previous market is accepted"
+    );
+    kani::cover!(
+        !finalized && ledger_market_id != current_market_id,
+        "open ledger from a previous market is rejected"
+    );
+    kani::cover!(
+        !finalized && ledger_market_id == current_market_id,
+        "open ledger on the current market is accepted"
+    );
+}
+
+fn c10_any_ledger() -> CloseProgressLedgerV16 {
+    CloseProgressLedgerV16 {
+        active: kani::any(),
+        finalized: kani::any(),
+        canceled: kani::any(),
+        close_id: kani::any(),
+        asset_index: kani::any(),
+        market_id: kani::any(),
+        domain_side: if kani::any() {
+            SideV16::Long
+        } else {
+            SideV16::Short
+        },
+        residual_remaining: kani::any(),
+        ..CloseProgressLedgerV16::EMPTY
+    }
+}
+
+fn c10_is_finalized_inert(l: &CloseProgressLedgerV16) -> bool {
+    l.active && l.finalized && !l.canceled && l.residual_remaining == 0
+}
+
+/// gaudit cover-C-10, production kernel used by the account validator: a
+/// finalized-inert ledger is never bound to the slot's current market_id; every
+/// other ledger keeps the exact pre-fix rule `market_id == current`.
+#[kani::proof]
+fn proof_c10_kernel_market_binding_exempts_only_finalized_inert() {
+    let ledger = c10_any_ledger();
+    let current: u64 = kani::any();
+    let holds = kani_kernel_close_ledger_market_binding_holds(ledger, current);
+    if c10_is_finalized_inert(&ledger) {
+        assert!(holds);
+    } else {
+        assert_eq!(holds, ledger.market_id == current);
+    }
+    kani::cover!(c10_is_finalized_inert(&ledger) && ledger.market_id != current);
+    kani::cover!(
+        !c10_is_finalized_inert(&ledger) && ledger.active && ledger.market_id != current && !holds
+    );
+    kani::cover!(!c10_is_finalized_inert(&ledger) && ledger.market_id == current && holds);
+}
+
+/// gaudit cover-C-10, production kernel used by the account validator: a
+/// finalized-inert ledger accepts a leg of either side on its asset; an open
+/// (active, not inert) ledger keeps the pre-fix rule
+/// `domain_side == opposite(leg side)`.
+#[kani::proof]
+fn proof_c10_kernel_side_binding_exempts_only_finalized_inert() {
+    let ledger = c10_any_ledger();
+    let leg_side = if kani::any() {
+        SideV16::Long
+    } else {
+        SideV16::Short
+    };
+    let holds = kani_kernel_close_ledger_side_binding_holds(ledger, leg_side);
+    let opposite = match leg_side {
+        SideV16::Long => SideV16::Short,
+        SideV16::Short => SideV16::Long,
+    };
+    if !ledger.active || c10_is_finalized_inert(&ledger) {
+        assert!(holds);
+    } else {
+        assert_eq!(holds, ledger.domain_side == opposite);
+    }
+    kani::cover!(c10_is_finalized_inert(&ledger) && ledger.domain_side != opposite);
+    kani::cover!(
+        ledger.active
+            && !c10_is_finalized_inert(&ledger)
+            && ledger.domain_side != opposite
+            && !holds
+    );
+    kani::cover!(
+        ledger.active
+            && !c10_is_finalized_inert(&ledger)
+            && ledger.domain_side == opposite
+            && holds
+    );
 }
