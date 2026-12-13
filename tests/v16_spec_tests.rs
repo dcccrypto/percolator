@@ -10297,8 +10297,12 @@ fn resolved_market_with_bankrupt_taker_funded(
     }
 
     // Loss exceeds capital, so principal settlement cannot clear it and the
-    // resolved close must route through the bankruptcy path.
+    // resolved close must route through the bankruptcy path. The loss is on record
+    // as the long leg's own (loss domain 0), the record an engine loss write leaves
+    // (gaudit cover-C-12: the resolved close charges the sole leg only for its own
+    // recorded deficit).
     taker_header.pnl = V16PodI128::new(-5_000);
+    taker_header.loss_provenance = V16PodU32::new(1);
     header.negative_pnl_account_count = V16PodU64::new(1);
 
     let market_id = markets[0].engine.asset.market_id.get();
@@ -21885,4 +21889,136 @@ fn issue170_canonicalization_rejects_live_asset_and_live_principal() {
         bytemuck::bytes_of(&market.markets[0].engine),
         bytemuck::bytes_of(&before)
     );
+}
+
+// gaudit cover-C-12. A resolved 2-asset market: the taker opened asset 0 long and asset 1 short
+// against the maker, then closed the asset 1 leg by trade before resolution, so at the resolved
+// close it holds ONE leg (asset 0 long, loss domain 0) and a deficit larger than its capital.
+// Both asset 0 domains carry 500 insurance. `provenance_raw` is the account's loss record (wire
+// encoding: 0 none, 1 + domain, u32::MAX unattributable); `locked` its unattributed-loss lock.
+// The deficit is stamped as the cross-margin state a loser-leg self-close leaves (capital 0 is
+// not required: principal pays first either way).
+fn resolved_c12_single_survivor(
+    provenance_raw: u32,
+    locked: bool,
+) -> (
+    MarketGroupV16HeaderAccount,
+    Vec<Market<u64>>,
+    PortfolioAccountV16Account,
+) {
+    let (mut header, mut markets) = market_fixture(2, 100);
+    let mut taker_header = account_fixture(2, 93);
+    let mut maker_header = account_fixture(2, 94);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut taker = PortfolioV16ViewMut::new(&mut taker_header);
+        let mut maker = PortfolioV16ViewMut::new(&mut maker_header);
+        market.deposit_not_atomic(&mut taker, 1_000).unwrap();
+        market.deposit_not_atomic(&mut maker, 1_000).unwrap();
+        for (asset_index, size_q) in [
+            (0usize, signed_q(POS_SCALE)),
+            (1, -signed_q(POS_SCALE)),
+            (1, signed_q(POS_SCALE)),
+        ] {
+            market
+                .execute_trade_with_fee_loss_stale_scoped_not_atomic(
+                    &mut taker,
+                    &mut maker,
+                    TradeRequestV16 {
+                        asset_index,
+                        size_q,
+                        exec_price: 100,
+                        fee_bps: 0,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        market.deposit_domain_insurance_not_atomic(0, 500).unwrap();
+        market.deposit_domain_insurance_not_atomic(1, 500).unwrap();
+        let resolved_slot = market.header.current_slot.get();
+        market.resolve_market_not_atomic(resolved_slot).unwrap();
+    }
+    assert_eq!(
+        active_bitmap_count_ones(taker_header.active_bitmap.map(V16PodU64::get)),
+        1,
+        "fixture: the taker holds exactly the asset 0 leg"
+    );
+    taker_header.pnl = V16PodI128::new(-5_000);
+    taker_header.liquidation_lock = if locked { 1 } else { 0 };
+    taker_header.loss_provenance = V16PodU32::new(provenance_raw);
+    header.negative_pnl_account_count = V16PodU64::new(1);
+    (header, markets, taker_header)
+}
+
+fn c12_close_and_report(provenance_raw: u32, locked: bool) -> (u128, u128, u128) {
+    let (mut header, mut markets, mut taker_header) =
+        resolved_c12_single_survivor(provenance_raw, locked);
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut taker = PortfolioV16ViewMut::new(&mut taker_header);
+    assert_eq!(market.validate_shape(), Ok(()));
+    assert_eq!(taker.validate_with_market(&market.as_view()), Ok(()));
+    let insurance_before = market.header.insurance.get();
+    let outcome = market
+        .close_resolved_account_not_atomic(&mut taker, 0)
+        .expect("the resolved close of a bankrupt single-leg account completes");
+    assert!(matches!(outcome, ResolvedCloseOutcomeV16::Closed { .. }));
+    assert_eq!(
+        taker.header.pnl.get(),
+        0,
+        "the deficit is resolved either way"
+    );
+    assert_eq!(market.validate_shape(), Ok(()));
+    (
+        insurance_before - market.header.insurance.get(),
+        market.markets[0].engine.insurance_domain_spent_long.get(),
+        market.markets[0].engine.insurance_domain_spent_short.get(),
+    )
+}
+
+// The deficit is on record as asset 1 short's (domain 3, the leg closed before resolution): the
+// asset 0 long survivor's domain must not pay it. It is written off account-locally, exactly as
+// when both legs are still open at resolution. Before the fix asset 0's long-domain insurance paid.
+#[test]
+fn c12_resolved_close_does_not_charge_survivor_for_other_domain_deficit() {
+    for locked in [true, false] {
+        let (spent, spent_long, spent_short) = c12_close_and_report(1 + 3, locked);
+        assert_eq!(
+            (spent, spent_long, spent_short),
+            (0, 0, 0),
+            "locked={locked}: asset 0 insurance must not pay asset 1's deficit"
+        );
+    }
+}
+
+// Unattributable (more than one loss domain), and no record beside a negative pnl (read as
+// unattributable): no domain is charged.
+#[test]
+fn c12_resolved_close_does_not_charge_survivor_for_unattributable_deficit() {
+    for raw in [u32::MAX, 0] {
+        for locked in [true, false] {
+            let (spent, spent_long, spent_short) = c12_close_and_report(raw, locked);
+            assert_eq!(
+                (spent, spent_long, spent_short),
+                (0, 0, 0),
+                "record {raw:#x} locked={locked}: no domain may be charged"
+            );
+        }
+    }
+}
+
+// Control: the deficit is on record as the survivor's own domain (asset 0 long, domain 0). The
+// resolved close still charges that domain's insurance (500 of it) and books the rest.
+#[test]
+fn c12_resolved_close_charges_survivor_for_its_own_recorded_deficit() {
+    for locked in [true, false] {
+        let (spent, spent_long, spent_short) = c12_close_and_report(1 + 0, locked);
+        assert_eq!(
+            spent, 500,
+            "locked={locked}: the survivor's own domain insurance pays"
+        );
+        // The spend is keyed by the backing side (opposite of the bankrupt long leg), the same
+        // `domain_side` the close-progress ledger records.
+        assert_eq!((spent_long, spent_short), (0, 500), "locked={locked}");
+    }
 }

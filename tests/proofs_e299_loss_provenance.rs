@@ -7,7 +7,7 @@
 use percolator::v16::{
     decode_loss_provenance, effective_loss_provenance, encode_loss_provenance,
     kani_liquidation_residual_charge, kani_loss_provenance_after_pnl,
-    kani_recovery_leg_exit_residual_charge,
+    kani_recovery_leg_exit_residual_charge, kani_resolved_survivor_attributable,
     LiquidationResidualChargeV16, LossProvenanceV16,
 };
 
@@ -256,4 +256,32 @@ fn proof_k3_recovery_exit_charges_only_its_own_recorded_loss() {
     kani::cover!(locked && out == LiquidationResidualChargeV16::ReduceOnly, "foreign deficit, reduce-only");
     kani::cover!(locked && out == LiquidationResidualChargeV16::ResolveFlat, "foreign deficit, flat");
     kani::cover!(locked && out == LiquidationResidualChargeV16::Charge(closed_domain), "own recorded deficit charged");
+}
+
+/// gaudit cover-C-12: the Resolved close charges an account's sole surviving leg only for a
+/// deficit on record as that leg's own loss domain. Whatever the lock, a record naming another
+/// domain, an unattributable record, or no record beside a negative pnl is never charged to the
+/// survivor (it is written off account-locally, as with two legs open). Two survivors with
+/// different domains are never both chargeable for one record (no caller or close order can move
+/// the charge to a domain that did not realize the loss: spec req 5, 27).
+#[kani::proof]
+fn proof_c12_resolved_survivor_charged_only_with_its_own_record() {
+    let rec = any_record();
+    let pnl: i128 = -(any_loss());
+    let survivor = kani::any::<u8>() as usize;
+    let other = kani::any::<u8>() as usize;
+    let ok = kani_resolved_survivor_attributable(rec, pnl, survivor);
+    assert_eq!(ok, rec == LossProvenanceV16::Domain(survivor));
+    if other != survivor {
+        assert!(!(ok && kani_resolved_survivor_attributable(rec, pnl, other)));
+    }
+    kani::cover!(ok, "own recorded deficit is charged to the survivor");
+    kani::cover!(
+        !ok && matches!(rec, LossProvenanceV16::Domain(_)),
+        "another domain's deficit is not charged to the survivor"
+    );
+    kani::cover!(
+        !ok && rec == LossProvenanceV16::None,
+        "no record beside a negative pnl is not charged"
+    );
 }
