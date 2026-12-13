@@ -2316,6 +2316,13 @@ account is refused), a side goes flat, it resets and the market reopens. Same tr
 market lives on). Cost: one small bankruptcy (about one minimum leg's margin) force-closes the whole asset book
 once per episode; griefing, no value extracted beyond the mark (council rc-port74d-r3 owner check). Upgrade note:
 assets already at `0.99 <= A < 1` when this threshold lands arm at once (release checklist).
+Lean's exit condition (74d0e1b `Program.lean:1879`): `deficitMode` clears only when both raw bases are zero and
+`totalPosPnl` is zero, i.e. the market is flat and every winner is paid. Here the exit is a side going flat,
+the side reset, and `A` back at `ADL_ONE` with both sides `Normal`; opens then resume. Owner decision, 13 Dec 2026:
+accepted for this RC. Open risk, stated plainly: the cost to trigger an episode on a busy market has not been
+measured (the "about one minimum leg's margin" above is a design estimate, not a measurement). User cost: a
+force-close at the mark can close a trader who would have topped up, at the loss then marked. User text:
+percolator-prog `docs/v22-adl-wind-down.md`.
 
 **S1a-8. Loss absorption is account-global, not per leg (RC1; numbered RC24 3).** Lean's firewall burns a leg's
 loss against that leg's own pnl, the free capital and only that leg's `lockedMm` (`settleFirewallLoss`, D9 in the
