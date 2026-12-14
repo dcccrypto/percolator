@@ -19194,23 +19194,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 source.provider_receivable_num,
             );
         }
-        let bucket = self.backing_bucket_for_domain(domain)?;
-        // v2.2 adaptation: upstream tests `fresh_unliened_backing_num != 0 ||
-        // valid_liened_backing_num != 0` (54633dcb), which on this line is also true for
-        // engine-created loser backing with no provider behind it; crediting the excess there
-        // recreates the ownerless source backing the narrowed 94979ede (a) split exists to avoid
-        // (s16ac_excess_late_loss_funds_junior_residual_once_creditors_are_final). "Funded" here
-        // reads the provider-principal mirror (S10, `adjust_slot_provider_principal`: provider and
-        // vault-pot principal only, liened or not, so 54633dcb's fully-liened case is included).
-        let (asset_index, side) = self.domain_asset_side(domain)?;
-        let slot = self.markets[asset_index].engine_slot();
-        let provider_principal_num = match side {
-            SideV16::Long => slot.provider_principal_long.get(),
-            SideV16::Short => slot.provider_principal_short.get(),
-        };
-        let live_funded_bucket = bucket.status == BackingBucketStatusV16::Fresh
-            && bucket.expiry_slot > self.header.current_slot.get()
-            && (provider_principal_num != 0 || source.provider_receivable_num != 0);
+        let live_funded_bucket = self.domain_has_live_funded_backing(domain, source)?;
         // PRODUCTION KERNEL: the whole loss for live funded backing, otherwise the
         // support gap plus the provider receivable.
         V16Core::kernel_resolved_loss_backing_capacity(
@@ -19220,6 +19204,29 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             live_funded_bucket,
             source.provider_receivable_num,
         )
+    }
+
+    /// Whether `domain` holds live funded backing: a Fresh, unlapsed bucket with provider
+    /// principal (liened or not) or an outstanding provider receivable. Shared by the Resolved
+    /// late-loss split and the Recovery forfeit credit, so both credit such a domain in full.
+    ///
+    /// v2.2 adaptation: upstream tests `fresh_unliened_backing_num != 0 ||
+    /// valid_liened_backing_num != 0` (54633dcb), which on this line is also true for
+    /// engine-created loser backing with no provider behind it; crediting the excess there
+    /// recreates the ownerless source backing the narrowed 94979ede (a) split exists to avoid
+    /// (s16ac_excess_late_loss_funds_junior_residual_once_creditors_are_final). "Funded" here
+    /// reads the provider-principal mirror (S10, `adjust_slot_provider_principal`: provider and
+    /// vault-pot principal only, liened or not, so 54633dcb's fully-liened case is included).
+    fn domain_has_live_funded_backing(
+        &self,
+        domain: usize,
+        source: SourceCreditStateV16,
+    ) -> V16Result<bool> {
+        let bucket = self.backing_bucket_for_domain(domain)?;
+        let provider_principal_num = self.provider_principal_for_domain(domain)?;
+        Ok(bucket.status == BackingBucketStatusV16::Fresh
+            && bucket.expiry_slot > self.header.current_slot.get()
+            && (provider_principal_num != 0 || source.provider_receivable_num != 0))
     }
 
     /// Whether `book_realized_loss_backing_for_domain_not_atomic` can book into `domain` now:
@@ -32735,8 +32742,22 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// Whole atoms of new loss-created backing that existing claimants of
     /// `domain` own: unbacked claim bound plus the provider receivable already
     /// advanced against this domain (refilled first by a backing add).
+    ///
+    /// C-4 (upstream aeyakovenko/percolator#289): while the domain holds live funded backing
+    /// (`domain_has_live_funded_backing`, the arm `resolved_loss_backing_capacity_num` already
+    /// has) the whole loss is owned. The provider's backing is what pays the opposite-side
+    /// claims, so a solvent loser's forfeited loss must replace the principal those claims draw.
+    /// Before this, with the claims covered by the provider the support gap was 0, the loss went
+    /// to unowned residual, the winner was paid from provider principal and terminal close
+    /// retired the loser's money (provider 500_000 -> 0, 500_000 retired;
+    /// tests/upfile2_c4.rs). Without live funded backing the prog#450 cap is unchanged.
     fn forfeit_loss_backing_capacity_atoms(&self, domain: usize) -> V16Result<u128> {
         let source = self.source_credit_for_domain(domain)?;
+        if !decode_bool(self.header.payout_snapshot_captured)?
+            && self.domain_has_live_funded_backing(domain, source)?
+        {
+            return Ok(u128::MAX);
+        }
         let support_gap_num = source.positive_claim_bound_num.saturating_sub(
             V16Core::available_backing_num_for_source_credit_state(source)?,
         );
