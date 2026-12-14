@@ -15626,7 +15626,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         self.mark_bankruptcy_hlock_event(asset_index, bankrupt_side);
         let residual = account.header.pnl.get().unsigned_abs();
-        let domain_available = self.available_domain_insurance(domain)?;
+        let mut domain_available = self.available_domain_insurance(domain)?;
+        // Upstream #287: insurance booked against an open close must not exceed what the
+        // ledger still owes, or `kernel_advance_close_ledger` rejects the progress and the
+        // account can never be closed. Any remainder stays as negative pnl for the B/write-off
+        // path that follows.
+        let ledger = account.header.close_progress.try_to_runtime()?;
+        if ledger.has_pending_residual() {
+            domain_available = domain_available.min(ledger.residual_remaining);
+        }
         let used = residual.min(domain_available);
         if used == 0 {
             return Ok(0);
@@ -26216,6 +26224,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             // Insurance fully covered the loss: negative_pnl_account_count may have
             // reached zero — attempt to auto-clear the hlock.
             self.try_clear_bankruptcy_hlock_if_healthy()?;
+            return Ok(());
+        }
+        // Upstream #287: insurance is capped at the ledger's residual, so it can settle the
+        // ledger while other legs' loss is still on the account. Booking that remainder now would
+        // see a finalized-inert ledger, run the Live capacity pre-flight and fail for good
+        // (LockActive). Leave it for the next close call, which opens a fresh ledger for it.
+        if insurance_used != 0
+            && !account
+                .header
+                .close_progress
+                .try_to_runtime()?
+                .has_pending_residual()
+        {
+            account.header.health_cert.valid = 0;
             return Ok(());
         }
 
