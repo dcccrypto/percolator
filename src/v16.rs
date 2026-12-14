@@ -15626,7 +15626,15 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         }
         self.mark_bankruptcy_hlock_event(asset_index, bankrupt_side);
         let residual = account.header.pnl.get().unsigned_abs();
-        let domain_available = self.available_domain_insurance(domain)?;
+        let mut domain_available = self.available_domain_insurance(domain)?;
+        // Upstream #287: insurance booked against an open close must not exceed what the
+        // ledger still owes, or `kernel_advance_close_ledger` rejects the progress and the
+        // account can never be closed. Any remainder stays as negative pnl for the B/write-off
+        // path that follows.
+        let ledger = account.header.close_progress.try_to_runtime()?;
+        if ledger.has_pending_residual() {
+            domain_available = domain_available.min(ledger.residual_remaining);
+        }
         let used = residual.min(domain_available);
         if used == 0 {
             return Ok(0);
