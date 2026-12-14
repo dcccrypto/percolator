@@ -2085,6 +2085,33 @@ impl V16Core {
         Ok((ledger, true))
     }
 
+    /// PRODUCTION KERNEL (gaudit cover-C-10): does the close ledger's recorded
+    /// `market_id` still bind to the asset slot's CURRENT market? An open close must
+    /// belong to the market now in the slot, so a restarted / reused slot cannot
+    /// inherit it. A finalized-inert ledger carries no obligation (it is kept only
+    /// for the close-id watermark and audit totals) and is never cleared, so it is
+    /// not bound: binding it bricked the portfolio forever after
+    /// RestartAssetOracle or RETIRE->ACTIVATE minted a fresh market_id.
+    pub(crate) fn kernel_close_ledger_market_binding_holds(
+        ledger: CloseProgressLedgerV16,
+        current_market_id: u64,
+    ) -> bool {
+        ledger.is_finalized_inert() || ledger.market_id == current_market_id
+    }
+
+    /// PRODUCTION KERNEL (gaudit cover-C-10): is an active leg of side `leg_side` on
+    /// the ledger's asset consistent with the ledger? An open close's loss-backing
+    /// domain is the opposite of the bankrupt leg's side. A finalized-inert ledger
+    /// is not bound, so the owner may later open either side on that asset.
+    pub(crate) fn kernel_close_ledger_side_binding_holds(
+        ledger: CloseProgressLedgerV16,
+        leg_side: SideV16,
+    ) -> bool {
+        !ledger.active
+            || ledger.is_finalized_inert()
+            || ledger.domain_side == opposite_side(leg_side)
+    }
+
     /// PRODUCTION KERNEL: the attach-leg core — snapshot the side's basis
     /// anchors, require unit A, add open interest and raw basis, and construct
     /// the new leg. Pure on (AssetStateV16, scalars); the attach glue calls
@@ -6279,6 +6306,23 @@ pub fn kani_kernel_settle_close_ledger_principal(
     V16Core::kernel_settle_close_ledger_principal(ledger, principal_paid)
 }
 
+/// Proof shims for the cover-C-10 close-ledger binding kernels (`pub(crate)`).
+#[cfg(kani)]
+pub fn kani_kernel_close_ledger_market_binding_holds(
+    ledger: CloseProgressLedgerV16,
+    current_market_id: u64,
+) -> bool {
+    V16Core::kernel_close_ledger_market_binding_holds(ledger, current_market_id)
+}
+
+#[cfg(kani)]
+pub fn kani_kernel_close_ledger_side_binding_holds(
+    ledger: CloseProgressLedgerV16,
+    leg_side: SideV16,
+) -> bool {
+    V16Core::kernel_close_ledger_side_binding_holds(ledger, leg_side)
+}
+
 /// Proof shim for the upstream #204 close-ledger cure kernel (`pub(crate)`), so the
 /// out-of-crate proof file can call it.
 #[cfg(kani)]
@@ -8463,7 +8507,10 @@ impl<'a> PortfolioV16View<'a> {
         if ledger.close_id == 0
             || asset_index >= configured_assets
             || asset_index >= market.markets.len()
-            || ledger.market_id != market.markets[asset_index].engine.asset.market_id.get()
+            || !V16Core::kernel_close_ledger_market_binding_holds(
+                ledger,
+                market.markets[asset_index].engine.asset.market_id.get(),
+            )
             || ledger.drift_reference_slot > ledger.max_close_slot
             || ledger.max_close_slot < ledger.drift_reference_slot
             || ledger.support_consumed > ledger.junior_face_burned
@@ -8495,7 +8542,8 @@ impl<'a> PortfolioV16View<'a> {
         if ledger.active {
             if let Some(slot) = self.active_leg_slot_for_asset(asset_index)? {
                 let leg = self.header.legs[slot].try_to_runtime()?;
-                if leg.active && ledger.domain_side != opposite_side(leg.side) {
+                if leg.active && !V16Core::kernel_close_ledger_side_binding_holds(ledger, leg.side)
+                {
                     return Err(V16Error::InvalidLeg);
                 }
             }
@@ -29448,7 +29496,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     // P2b L1: a deficit surfaced by principal settlement (pnl still < 0 after capital). The
     // account's own leg is the bankrupt side: in a single-asset group an account holds at most
     // one leg, and a trade cannot carry a deficit through a flip (the post-trade initial-margin
-    // gate). A flat account falls back to its open close ledger, else unattributed.
+    // gate). A flat account falls back to its open close ledger (a finalized-inert one is not
+    // open), else unattributed.
     fn mark_bankruptcy_hlock_for_account(
         &mut self,
         account: &PortfolioV16View<'_>,
@@ -29475,7 +29524,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(());
         }
         let ledger = account.header.close_progress.try_to_runtime()?;
-        if ledger.active {
+        // A finalized-inert ledger is a finished close: it is `active` only to carry the
+        // close-id watermark and names no obligation, so it must not attribute a LATER
+        // deficit to its old (asset, bankrupt side) (gaudit cover-C-10; the owner may have
+        // reopened either side on that asset since).
+        if ledger.active && !ledger.is_finalized_inert() {
             self.mark_bankruptcy_hlock_event(
                 ledger.asset_index as usize,
                 opposite_side(ledger.domain_side),

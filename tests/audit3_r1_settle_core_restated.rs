@@ -92,3 +92,57 @@ fn r1_full_principal_unchanged() {
     let mut fx = fixture(10, 4, 0);
     assert_eq!(settle(&mut fx), (4, 0, 6, 6, 10, 0, 0, 0));
 }
+
+// council inertfix-c10-r1 finding 1. A finalized-inert close ledger (paid out in full, kept
+// `active` only for the close-id watermark) carries no obligation, so a LATER flat deficit
+// must not be attributed to the old close's (asset, bankrupt side). The partial-principal
+// path (paid > 0, pnl still < 0, flat) is the one that reaches the h-lock fallback with the
+// ledger present (capital == 0 takes the write-off before it, in Live).
+fn ledger(fx: &Fx, domain_side: SideV16, open: bool) -> CloseProgressLedgerV16 {
+    let (finalized, residual) = if open { (false, 10) } else { (true, 0) };
+    CloseProgressLedgerV16 {
+        active: true,
+        finalized,
+        canceled: false,
+        close_id: 3,
+        asset_index: 0,
+        market_id: fx.markets[0].engine.asset.market_id.get(),
+        domain_side,
+        gross_loss_at_close_start: 10,
+        residual_remaining: residual,
+        ..CloseProgressLedgerV16::EMPTY
+    }
+}
+
+fn settle_with_ledger(
+    domain_side: SideV16,
+    open: bool,
+) -> (u128, i128, u128, u128, u128, u128, u64, u8) {
+    let mut fx = fixture(3, 10, 7);
+    fx.acct.close_progress =
+        CloseProgressLedgerV16Account::from_runtime(&ledger(&fx, domain_side, open));
+    settle(&mut fx)
+}
+
+#[test]
+fn c10_inert_ledger_does_not_attribute_a_later_flat_deficit_to_its_old_domain() {
+    for domain_side in [SideV16::Long, SideV16::Short] {
+        // Same outcome as r1_partial_principal_leaves_rest_then_next_touch_writes_it_off:
+        // unattributed lock (byte 1), no domain bit.
+        assert_eq!(
+            settle_with_ledger(domain_side, false),
+            (3, -7, 0, 0, 10, 7, 1, 1),
+            "inert ledger domain_side {domain_side:?}"
+        );
+    }
+}
+
+// Control: an OPEN close ledger (not finalized, residual > 0) still names its domain
+// (asset 0, opposite(domain_side)): domain bit = asset*2 + side, shifted past the active bit.
+#[test]
+fn c10_open_ledger_still_attributes_a_flat_deficit_to_its_domain() {
+    // domain_side Long -> bankrupt side Short -> domain 1 -> byte 0b101
+    assert_eq!(settle_with_ledger(SideV16::Long, true).7, 0b101);
+    // domain_side Short -> bankrupt side Long -> domain 0 -> byte 0b011
+    assert_eq!(settle_with_ledger(SideV16::Short, true).7, 0b011);
+}

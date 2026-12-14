@@ -22052,3 +22052,158 @@ fn c12_resolved_close_charges_survivor_for_its_own_deficit() {
         );
     }
 }
+// gaudit cover-C-10. A finalized-inert close ledger is never cleared (only
+// init_empty_in_place resets close_progress), so it outlives the market it was
+// opened on. `validate_close_progress_ledger_with_market` used to bind it to the
+// asset's CURRENT market_id and to the side of any current leg on that asset, so
+// after RestartAssetOracle / RETIRE->ACTIVATE reused the slot (or after the owner
+// opened the opposite side) every instruction that validates the portfolio
+// failed InvalidLeg forever: withdraw, deposit, close, dematerialization.
+
+fn c10_world_with_inert_ledger(
+    domain_side: SideV16,
+) -> (
+    MarketGroupV16HeaderAccount,
+    Vec<Market<u64>>,
+    PortfolioAccountV16Account,
+    u64,
+) {
+    let (mut header, mut markets) = market_fixture(1, 100);
+    let mut account_header = account_fixture(1, 101);
+    {
+        let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let mut account = PortfolioV16ViewMut::new(&mut account_header);
+        market.deposit_not_atomic(&mut account, 10).unwrap();
+    }
+    let market_id = markets[0].engine.asset.market_id.get();
+    account_header.close_progress =
+        CloseProgressLedgerV16Account::from_runtime(&CloseProgressLedgerV16 {
+            domain_side,
+            ..finalized_inert_close_progress(market_id, 3, 5)
+        });
+    (header, markets, account_header, market_id)
+}
+
+fn c10_retire_and_restart_asset0(
+    header: &mut MarketGroupV16HeaderAccount,
+    markets: &mut Vec<Market<u64>>,
+) -> u64 {
+    let mut market = MarketGroupV16ViewMut::new(header, markets);
+    let slot = market.header.current_slot.get();
+    market.retire_empty_asset_not_atomic(0, slot + 1).unwrap();
+    market
+        .restart_empty_asset_preserving_insurance_budget_not_atomic(0, 100, slot + 2)
+        .unwrap();
+    market.markets[0].engine.asset.market_id.get()
+}
+
+#[test]
+fn c10_finalized_inert_ledger_survives_asset_restart() {
+    let (mut header, mut markets, mut account_header, old_market_id) =
+        c10_world_with_inert_ledger(SideV16::Long);
+    {
+        let market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+        let account = PortfolioV16ViewMut::new(&mut account_header);
+        assert_eq!(account.validate_with_market(&market.as_view()), Ok(()));
+    }
+    let new_market_id = c10_retire_and_restart_asset0(&mut header, &mut markets);
+    assert_ne!(
+        new_market_id, old_market_id,
+        "restart must mint a fresh market_id"
+    );
+
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut account = PortfolioV16ViewMut::new(&mut account_header);
+    assert_eq!(
+        account.validate_with_market(&market.as_view()),
+        Ok(()),
+        "an inert ledger from the previous market must not invalidate the portfolio"
+    );
+    market.deposit_not_atomic(&mut account, 5).unwrap();
+    market.withdraw_not_atomic(&mut account, 15).unwrap();
+    assert_eq!(account.header.capital.get(), 0);
+    assert_eq!(market.header.c_tot.get(), 0);
+    assert_eq!(market.header.vault.get(), 0);
+    market
+        .register_empty_materialized_portfolio_not_atomic(&account.as_view())
+        .unwrap();
+    market
+        .deregister_empty_materialized_portfolio_not_atomic(&account.as_view())
+        .unwrap();
+    assert_eq!(market.header.materialized_portfolio_count.get(), 0);
+    // The ledger itself is untouched: it still carries the close-id watermark.
+    let ledger = account.header.close_progress.try_to_runtime().unwrap();
+    assert!(ledger.active && ledger.finalized && ledger.residual_remaining == 0);
+    assert_eq!((ledger.close_id, ledger.market_id), (3, old_market_id));
+}
+
+// Control: the market_id binding still holds for a close that is NOT finished.
+#[test]
+fn c10_open_close_ledger_still_bound_to_current_market_id() {
+    let (mut header, mut markets, mut account_header, market_id) =
+        c10_world_with_inert_ledger(SideV16::Long);
+    let open = CloseProgressLedgerV16 {
+        finalized: false,
+        gross_loss_at_close_start: 6,
+        residual_remaining: 1,
+        ..finalized_inert_close_progress(market_id, 3, 5)
+    };
+    let market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    for (ledger, want) in [
+        (open, Ok(())),
+        (
+            CloseProgressLedgerV16 {
+                market_id: market_id + 1,
+                ..open
+            },
+            Err(V16Error::InvalidLeg),
+        ),
+        (
+            CloseProgressLedgerV16 {
+                market_id: market_id + 1,
+                ..finalized_inert_close_progress(market_id, 3, 5)
+            },
+            Ok(()),
+        ),
+    ] {
+        account_header.close_progress = CloseProgressLedgerV16Account::from_runtime(&ledger);
+        let account = PortfolioV16ViewMut::new(&mut account_header);
+        assert_eq!(
+            account.validate_with_market(&market.as_view()),
+            want,
+            "ledger {ledger:?}"
+        );
+    }
+}
+
+fn c10_open_long_after_inert(domain_side: SideV16) -> Result<(), V16Error> {
+    let (mut header, mut markets, mut taker_header, _) = c10_world_with_inert_ledger(domain_side);
+    let mut maker_header = account_fixture(1, 102);
+    let mut market = MarketGroupV16ViewMut::new(&mut header, &mut markets);
+    let mut taker = PortfolioV16ViewMut::new(&mut taker_header);
+    let mut maker = PortfolioV16ViewMut::new(&mut maker_header);
+    market.deposit_not_atomic(&mut taker, 990).unwrap();
+    market.deposit_not_atomic(&mut maker, 1_000).unwrap();
+    market.execute_trade_with_fee_loss_stale_scoped_not_atomic(
+        &mut taker,
+        &mut maker,
+        TradeRequestV16 {
+            asset_index: 0,
+            size_q: signed_q(POS_SCALE),
+            exec_price: 100,
+            fee_bps: 0,
+        },
+        true,
+    )?;
+    taker.validate_with_market(&market.as_view())?;
+    market.deposit_not_atomic(&mut taker, 1)
+}
+
+// C-10A: the inert ledger of a closed SHORT bankruptcy has domain_side Long.
+// Opening a new Long on the same asset must not trip the open-close side check.
+#[test]
+fn c10_finalized_inert_ledger_does_not_block_new_leg_on_either_side() {
+    assert_eq!(c10_open_long_after_inert(SideV16::Long), Ok(()));
+    // Control: consistent side passed before the fix too.
+    assert_eq!(c10_open_long_after_inert(SideV16::Short), Ok(()));
+}
