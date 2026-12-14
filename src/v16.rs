@@ -16604,15 +16604,21 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// (Alice 3,000,001 instead of 5,000,000, insurance 4,999,999 instead of 3,000,000;
     /// tests/upfile2_c15.rs).
     ///
-    /// The booking follows the loser's capital: in full on every Live path (the winners' claims
-    /// on the domain may not be settled yet, so the support gap at this instant can be 0 while
-    /// the loss is still owed to them; capital plus insurance never exceeds the loss, which the
-    /// winners' K/F claims equal), and on the owner forfeit exit (`owned_only`) only what the
-    /// domain's claimants own (`forfeit_loss_backing_capacity_atoms`, the prog#450 rule its
-    /// capital-covered part already follows), so a forfeit never creates ownerless backing. Any
-    /// part not booked, or booked and never consumed by a claim, ends in claim-free residual and
-    /// goes back to insurance at terminal close, bounded by the domain's spend, so insurance pays
-    /// the deficit once. A bucket that cannot take an add now (Impaired, or Fresh at another
+    /// How much is booked:
+    /// - in full while the creditor (opposite) side still holds a stored position, stale account
+    ///   or pending obligation, i.e. a claim can still be created or grow. The winners' claims
+    ///   may not be settled yet (the support gap at this instant can be 0 while the loss is
+    ///   owed to them), and capital plus insurance never exceeds the loss their K/F gain equals,
+    ///   so this follows the loser's capital exactly;
+    /// - otherwise (creditor claims final, `domain_creditor_claims_final`), and always on the
+    ///   owner forfeit exit (`owned_only`, the prog#450 rule its capital-covered part follows),
+    ///   only what existing claimants own (`forfeit_loss_backing_capacity_atoms`: support gap
+    ///   plus provider receivable, or all of it for a live funded domain). With no claimant the
+    ///   amount stays claim-free residual as before, so no ownerless backing is created (it would
+    ///   hold a legless asset's retirement until the bucket lapsed).
+    /// Any part not booked, or booked and never consumed by a claim, ends in claim-free residual
+    /// and goes back to insurance at terminal close, bounded by the domain's spend, so insurance
+    /// pays the deficit once. A bucket that cannot take an add now (Impaired, or Fresh at another
     /// expiry) leaves the amount in residual as before (F-5). Resolved bankruptcies keep the
     /// plain call (their payout reads residual directly).
     fn consume_domain_insurance_backing_loss_domain_not_atomic(
@@ -16631,7 +16637,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if !self.loss_domain_accepts_realized_backing(loss_domain)? {
             return Ok(used);
         }
-        let booked = if owned_only {
+        let booked = if owned_only || self.domain_creditor_claims_final(loss_domain)? {
             used.min(self.forfeit_loss_backing_capacity_atoms(loss_domain)?)
         } else {
             used

@@ -16910,6 +16910,30 @@ fn v16_issue289_forfeited_bankruptcy_claim_recredits_paired_insurance_at_termina
         assert_eq!(source.provider_receivable_num.get(), 0);
     }
 
+    // C-15 (engfix5): the 20M insurance the liquidation spent backs the short-loss domain (1)
+    // next to the short's 10M capital, as backing for the long's claim (the long still held its
+    // position then). The long forfeited, so both sit in the domain's Fresh bucket until it
+    // lapses, exactly as the 10M capital already did before the fix; nothing is claim-free yet.
+    assert_eq!(
+        market.markets[0]
+            .engine
+            .source_credit_short
+            .fresh_reserved_backing_num
+            .get(),
+        (CAPITAL + 20_000_000) * BOUND_SCALE
+    );
+    assert_eq!(
+        market.recredit_terminal_claim_free_residual_for_asset_not_atomic(0),
+        Ok(0),
+        "nothing is claim-free while the domain's bucket is Fresh"
+    );
+    // Terminal cleanup expires the lapsed bucket first (advance_terminal_slab parks on a live
+    // one); the 30M becomes claim-free residual.
+    let expiry = market.markets[0].engine.backing_short.expiry_slot.get();
+    market
+        .expire_source_backing_bucket_not_atomic(1, expiry)
+        .unwrap();
+    assert_eq!(market.header.source_fresh_backing_total_num.get(), 0);
     assert_eq!(
         market.recredit_terminal_claim_free_residual_for_asset_not_atomic(0),
         Ok(20_000_000),
