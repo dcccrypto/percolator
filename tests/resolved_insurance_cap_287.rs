@@ -142,16 +142,11 @@ fn run_c5(ins_topup_atoms: u128) -> (Result<(), V16Error>, u64, u64, Vec<Option<
 }
 
 #[test]
-fn insurance_above_residual_does_not_overflow_and_matches_exact_control() {
-    let control = run_c5(300_000);
-    let above = run_c5(300_001);
-    assert_ne!(control.0, Err(V16Error::ArithmeticOverflow));
-    assert_ne!(above.0, Err(V16Error::ArithmeticOverflow), "{above:?}");
-    assert_eq!(above, control, "insurance above the residual must not change the close outcome");
-}
-
-#[test]
-fn insurance_far_above_residual_does_not_overflow() {
-    let r = run_c5(5_000_000);
-    assert_ne!(r.0, Err(V16Error::ArithmeticOverflow), "{r:?}");
+fn insurance_at_or_above_residual_closes_everyone() {
+    for topup in [0, 300_000, 300_001, 5_000_000] {
+        let (alice, blockers, negcnt, paid) = run_c5(topup);
+        assert_eq!(alice, Ok(()), "topup={topup} blockers={blockers} paid={paid:?}");
+        assert_eq!((blockers, negcnt), (0, 0), "topup={topup} paid={paid:?}");
+        assert!(paid.iter().all(|p| p.is_some()), "topup={topup} paid={paid:?}");
+    }
 }

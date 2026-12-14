@@ -26226,6 +26226,20 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             self.try_clear_bankruptcy_hlock_if_healthy()?;
             return Ok(());
         }
+        // Upstream #287: insurance is capped at the ledger's residual, so it can settle the
+        // ledger while other legs' loss is still on the account. Booking that remainder now would
+        // see a finalized-inert ledger, run the Live capacity pre-flight and fail for good
+        // (LockActive). Leave it for the next close call, which opens a fresh ledger for it.
+        if insurance_used != 0
+            && !account
+                .header
+                .close_progress
+                .try_to_runtime()?
+                .has_pending_residual()
+        {
+            account.header.health_cert.valid = 0;
+            return Ok(());
+        }
 
         let outcome = self.book_bankruptcy_residual_chunk_for_account_core(
             account,
