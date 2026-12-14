@@ -16590,6 +16590,56 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(used)
     }
 
+    /// C-15 (upstream aeyakovenko/percolator#288). Live: `consume_domain_insurance_for_negative_pnl`,
+    /// then book the insurance it paid as backing of the bankrupt leg's loss domain
+    /// (`insurance_domain_index(asset, bankrupt_side)`), the domain whose opposite-side claims that
+    /// loss funds, exactly as the loser's own capital is booked
+    /// (`reserve_new_capital_backed_loss_for_source_domain_not_atomic`).
+    ///
+    /// Before this the paid amount stayed in claim-free residual. A winner's Live
+    /// `convert_released_pnl_to_capital_not_atomic` (ConsumeHaircutFace) was then valued against
+    /// the loser's capital only, burned the unbacked face, and the terminal recredit
+    /// (`recredit_terminal_claim_free_unconsumed_spend_for_domain_not_atomic`) returned the
+    /// insurance payment to insurance: the insured deficit was paid by the winner who converted
+    /// (Alice 3,000,001 instead of 5,000,000, insurance 4,999,999 instead of 3,000,000;
+    /// tests/upfile2_c15.rs).
+    ///
+    /// The booking follows the loser's capital: in full on every Live path (the winners' claims
+    /// on the domain may not be settled yet, so the support gap at this instant can be 0 while
+    /// the loss is still owed to them; capital plus insurance never exceeds the loss, which the
+    /// winners' K/F claims equal), and on the owner forfeit exit (`owned_only`) only what the
+    /// domain's claimants own (`forfeit_loss_backing_capacity_atoms`, the prog#450 rule its
+    /// capital-covered part already follows), so a forfeit never creates ownerless backing. Any
+    /// part not booked, or booked and never consumed by a claim, ends in claim-free residual and
+    /// goes back to insurance at terminal close, bounded by the domain's spend, so insurance pays
+    /// the deficit once. A bucket that cannot take an add now (Impaired, or Fresh at another
+    /// expiry) leaves the amount in residual as before (F-5). Resolved bankruptcies keep the
+    /// plain call (their payout reads residual directly).
+    fn consume_domain_insurance_backing_loss_domain_not_atomic(
+        &mut self,
+        asset_index: usize,
+        bankrupt_side: SideV16,
+        account: &mut PortfolioV16ViewMut<'_>,
+        owned_only: bool,
+    ) -> V16Result<u128> {
+        let used =
+            self.consume_domain_insurance_for_negative_pnl(asset_index, bankrupt_side, account)?;
+        if used == 0 || decode_market_mode(self.header.mode)? != MarketModeV16::Live {
+            return Ok(used);
+        }
+        let loss_domain = self.insurance_domain_index(asset_index, bankrupt_side)?;
+        if !self.loss_domain_accepts_realized_backing(loss_domain)? {
+            return Ok(used);
+        }
+        let booked = if owned_only {
+            used.min(self.forfeit_loss_backing_capacity_atoms(loss_domain)?)
+        } else {
+            used
+        };
+        self.book_realized_loss_backing_for_domain_not_atomic(loss_domain, booked)?;
+        Ok(used)
+    }
+
     #[cfg(kani)]
     pub fn kani_consume_domain_insurance_for_negative_pnl(
         &mut self,
@@ -25869,8 +25919,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let bankrupt_side = opposite_side(ledger_before.domain_side);
 
         self.settle_negative_pnl_from_principal_core_not_atomic(account)?;
-        let insurance_used =
-            self.consume_domain_insurance_for_negative_pnl(asset_index, bankrupt_side, account)?;
+        let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
+            asset_index,
+            bankrupt_side,
+            account,
+            false,
+        )?;
         if insurance_used != 0 {
             self.advance_close_progress_ledger(account, 0, 0, insurance_used, 0, 0)?;
         }
@@ -27021,8 +27075,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 gross_bankruptcy_residual,
             )?;
         }
-        let insurance_used =
-            self.consume_domain_insurance_for_negative_pnl(charge_asset, bankrupt_side, account)?;
+        let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
+            charge_asset,
+            bankrupt_side,
+            account,
+            false,
+        )?;
         if insurance_used != 0 {
             self.advance_close_progress_ledger(account, 0, 0, insurance_used, 0, 0)?;
         }
@@ -28855,10 +28913,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if !fully_coverable {
             // PARTIAL charge (never Recovery): the domain's insurance as far as it goes, then as
             // much B on its winners as one step can book; the rest is written off below.
-            charged.0 = self.consume_domain_insurance_for_negative_pnl(
+            charged.0 = self.consume_domain_insurance_backing_loss_domain_not_atomic(
                 charge_asset,
                 bankrupt_side,
                 account,
+                false,
             )?;
             let residual = if account.header.pnl.get() < 0 {
                 account.header.pnl.get().unsigned_abs()
@@ -28920,10 +28979,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     gross,
                 )?;
             }
-            let insurance_used = self.consume_domain_insurance_for_negative_pnl(
+            let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
                 charge_asset,
                 bankrupt_side,
                 account,
+                false,
             )?;
             charged.0 = insurance_used;
             if insurance_used != 0 {
@@ -33515,8 +33575,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
         }
 
-        let insurance_used =
-            self.consume_domain_insurance_for_negative_pnl(asset_index, leg.side, account)?;
+        let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
+            asset_index,
+            leg.side,
+            account,
+            exit == RecoveryLegExitV16::Forfeit,
+        )?;
         if insurance_used != 0 {
             self.advance_close_progress_ledger(account, 0, 0, insurance_used, 0, 0)?;
         }
