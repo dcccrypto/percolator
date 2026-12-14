@@ -16638,6 +16638,62 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         Ok(used)
     }
 
+    /// C-15 (upstream aeyakovenko/percolator#288). Live: `consume_domain_insurance_for_negative_pnl`,
+    /// then book the insurance it paid as backing of the bankrupt leg's loss domain
+    /// (`insurance_domain_index(asset, bankrupt_side)`), the domain whose opposite-side claims that
+    /// loss funds, exactly as the loser's own capital is booked
+    /// (`reserve_new_capital_backed_loss_for_source_domain_not_atomic`).
+    ///
+    /// Before this the paid amount stayed in claim-free residual. A winner's Live
+    /// `convert_released_pnl_to_capital_not_atomic` (ConsumeHaircutFace) was then valued against
+    /// the loser's capital only, burned the unbacked face, and the terminal recredit
+    /// (`recredit_terminal_claim_free_unconsumed_spend_for_domain_not_atomic`) returned the
+    /// insurance payment to insurance: the insured deficit was paid by the winner who converted
+    /// (Alice 3,000,001 instead of 5,000,000, insurance 4,999,999 instead of 3,000,000;
+    /// tests/upfile2_c15.rs).
+    ///
+    /// How much is booked:
+    /// - in full while the creditor (opposite) side still holds a stored position, stale account
+    ///   or pending obligation, i.e. a claim can still be created or grow. The winners' claims
+    ///   may not be settled yet (the support gap at this instant can be 0 while the loss is
+    ///   owed to them), and capital plus insurance never exceeds the loss their K/F gain equals,
+    ///   so this follows the loser's capital exactly;
+    /// - otherwise (creditor claims final, `domain_creditor_claims_final`), and always on the
+    ///   owner forfeit exit (`owned_only`, the prog#450 rule its capital-covered part follows),
+    ///   only what existing claimants own (`forfeit_loss_backing_capacity_atoms`: support gap
+    ///   plus provider receivable, or all of it for a live funded domain). With no claimant the
+    ///   amount stays claim-free residual as before, so no ownerless backing is created (it would
+    ///   hold a legless asset's retirement until the bucket lapsed).
+    /// Any part not booked, or booked and never consumed by a claim, ends in claim-free residual
+    /// and goes back to insurance at terminal close, bounded by the domain's spend, so insurance
+    /// pays the deficit once. A bucket that cannot take an add now (Impaired, or Fresh at another
+    /// expiry) leaves the amount in residual as before (F-5). Resolved bankruptcies keep the
+    /// plain call (their payout reads residual directly).
+    fn consume_domain_insurance_backing_loss_domain_not_atomic(
+        &mut self,
+        asset_index: usize,
+        bankrupt_side: SideV16,
+        account: &mut PortfolioV16ViewMut<'_>,
+        owned_only: bool,
+    ) -> V16Result<u128> {
+        let used =
+            self.consume_domain_insurance_for_negative_pnl(asset_index, bankrupt_side, account)?;
+        if used == 0 || decode_market_mode(self.header.mode)? != MarketModeV16::Live {
+            return Ok(used);
+        }
+        let loss_domain = self.insurance_domain_index(asset_index, bankrupt_side)?;
+        if !self.loss_domain_accepts_realized_backing(loss_domain)? {
+            return Ok(used);
+        }
+        let booked = if owned_only || self.domain_creditor_claims_final(loss_domain)? {
+            used.min(self.forfeit_loss_backing_capacity_atoms(loss_domain)?)
+        } else {
+            used
+        };
+        self.book_realized_loss_backing_for_domain_not_atomic(loss_domain, booked)?;
+        Ok(used)
+    }
+
     #[cfg(kani)]
     pub fn kani_consume_domain_insurance_for_negative_pnl(
         &mut self,
@@ -19242,23 +19298,7 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 source.provider_receivable_num,
             );
         }
-        let bucket = self.backing_bucket_for_domain(domain)?;
-        // v2.2 adaptation: upstream tests `fresh_unliened_backing_num != 0 ||
-        // valid_liened_backing_num != 0` (54633dcb), which on this line is also true for
-        // engine-created loser backing with no provider behind it; crediting the excess there
-        // recreates the ownerless source backing the narrowed 94979ede (a) split exists to avoid
-        // (s16ac_excess_late_loss_funds_junior_residual_once_creditors_are_final). "Funded" here
-        // reads the provider-principal mirror (S10, `adjust_slot_provider_principal`: provider and
-        // vault-pot principal only, liened or not, so 54633dcb's fully-liened case is included).
-        let (asset_index, side) = self.domain_asset_side(domain)?;
-        let slot = self.markets[asset_index].engine_slot();
-        let provider_principal_num = match side {
-            SideV16::Long => slot.provider_principal_long.get(),
-            SideV16::Short => slot.provider_principal_short.get(),
-        };
-        let live_funded_bucket = bucket.status == BackingBucketStatusV16::Fresh
-            && bucket.expiry_slot > self.header.current_slot.get()
-            && (provider_principal_num != 0 || source.provider_receivable_num != 0);
+        let live_funded_bucket = self.domain_has_live_funded_backing(domain, source)?;
         // PRODUCTION KERNEL: the whole loss for live funded backing, otherwise the
         // support gap plus the provider receivable.
         V16Core::kernel_resolved_loss_backing_capacity(
@@ -19268,6 +19308,29 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             live_funded_bucket,
             source.provider_receivable_num,
         )
+    }
+
+    /// Whether `domain` holds live funded backing: a Fresh, unlapsed bucket with provider
+    /// principal (liened or not) or an outstanding provider receivable. Shared by the Resolved
+    /// late-loss split and the Recovery forfeit credit, so both credit such a domain in full.
+    ///
+    /// v2.2 adaptation: upstream tests `fresh_unliened_backing_num != 0 ||
+    /// valid_liened_backing_num != 0` (54633dcb), which on this line is also true for
+    /// engine-created loser backing with no provider behind it; crediting the excess there
+    /// recreates the ownerless source backing the narrowed 94979ede (a) split exists to avoid
+    /// (s16ac_excess_late_loss_funds_junior_residual_once_creditors_are_final). "Funded" here
+    /// reads the provider-principal mirror (S10, `adjust_slot_provider_principal`: provider and
+    /// vault-pot principal only, liened or not, so 54633dcb's fully-liened case is included).
+    fn domain_has_live_funded_backing(
+        &self,
+        domain: usize,
+        source: SourceCreditStateV16,
+    ) -> V16Result<bool> {
+        let bucket = self.backing_bucket_for_domain(domain)?;
+        let provider_principal_num = self.provider_principal_for_domain(domain)?;
+        Ok(bucket.status == BackingBucketStatusV16::Fresh
+            && bucket.expiry_slot > self.header.current_slot.get()
+            && (provider_principal_num != 0 || source.provider_receivable_num != 0))
     }
 
     /// Whether `book_realized_loss_backing_for_domain_not_atomic` can book into `domain` now:
@@ -25910,8 +25973,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         let bankrupt_side = opposite_side(ledger_before.domain_side);
 
         self.settle_negative_pnl_from_principal_core_not_atomic(account)?;
-        let insurance_used =
-            self.consume_domain_insurance_for_negative_pnl(asset_index, bankrupt_side, account)?;
+        let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
+            asset_index,
+            bankrupt_side,
+            account,
+            false,
+        )?;
         if insurance_used != 0 {
             self.advance_close_progress_ledger(account, 0, 0, insurance_used, 0, 0)?;
         }
@@ -27062,8 +27129,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                 gross_bankruptcy_residual,
             )?;
         }
-        let insurance_used =
-            self.consume_domain_insurance_for_negative_pnl(charge_asset, bankrupt_side, account)?;
+        let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
+            charge_asset,
+            bankrupt_side,
+            account,
+            false,
+        )?;
         if insurance_used != 0 {
             self.advance_close_progress_ledger(account, 0, 0, insurance_used, 0, 0)?;
         }
@@ -28896,10 +28967,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         if !fully_coverable {
             // PARTIAL charge (never Recovery): the domain's insurance as far as it goes, then as
             // much B on its winners as one step can book; the rest is written off below.
-            charged.0 = self.consume_domain_insurance_for_negative_pnl(
+            charged.0 = self.consume_domain_insurance_backing_loss_domain_not_atomic(
                 charge_asset,
                 bankrupt_side,
                 account,
+                false,
             )?;
             let residual = if account.header.pnl.get() < 0 {
                 account.header.pnl.get().unsigned_abs()
@@ -28961,10 +29033,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
                     gross,
                 )?;
             }
-            let insurance_used = self.consume_domain_insurance_for_negative_pnl(
+            let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
                 charge_asset,
                 bankrupt_side,
                 account,
+                false,
             )?;
             charged.0 = insurance_used;
             if insurance_used != 0 {
@@ -32788,8 +32861,22 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// Whole atoms of new loss-created backing that existing claimants of
     /// `domain` own: unbacked claim bound plus the provider receivable already
     /// advanced against this domain (refilled first by a backing add).
+    ///
+    /// C-4 (upstream aeyakovenko/percolator#289): while the domain holds live funded backing
+    /// (`domain_has_live_funded_backing`, the arm `resolved_loss_backing_capacity_num` already
+    /// has) the whole loss is owned. The provider's backing is what pays the opposite-side
+    /// claims, so a solvent loser's forfeited loss must replace the principal those claims draw.
+    /// Before this, with the claims covered by the provider the support gap was 0, the loss went
+    /// to unowned residual, the winner was paid from provider principal and terminal close
+    /// retired the loser's money (provider 500_000 -> 0, 500_000 retired;
+    /// tests/upfile2_c4.rs). Without live funded backing the prog#450 cap is unchanged.
     fn forfeit_loss_backing_capacity_atoms(&self, domain: usize) -> V16Result<u128> {
         let source = self.source_credit_for_domain(domain)?;
+        if !decode_bool(self.header.payout_snapshot_captured)?
+            && self.domain_has_live_funded_backing(domain, source)?
+        {
+            return Ok(u128::MAX);
+        }
         let support_gap_num = source.positive_claim_bound_num.saturating_sub(
             V16Core::available_backing_num_for_source_credit_state(source)?,
         );
@@ -33547,8 +33634,12 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             }
         }
 
-        let insurance_used =
-            self.consume_domain_insurance_for_negative_pnl(asset_index, leg.side, account)?;
+        let insurance_used = self.consume_domain_insurance_backing_loss_domain_not_atomic(
+            asset_index,
+            leg.side,
+            account,
+            exit == RecoveryLegExitV16::Forfeit,
+        )?;
         if insurance_used != 0 {
             self.advance_close_progress_ledger(account, 0, 0, insurance_used, 0, 0)?;
         }
