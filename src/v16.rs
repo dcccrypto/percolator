@@ -29423,7 +29423,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     // P2b L1: a deficit surfaced by principal settlement (pnl still < 0 after capital). The
     // account's own leg is the bankrupt side: in a single-asset group an account holds at most
     // one leg, and a trade cannot carry a deficit through a flip (the post-trade initial-margin
-    // gate). A flat account falls back to its open close ledger, else unattributed.
+    // gate). A flat account falls back to its open close ledger (a finalized-inert one is not
+    // open), else unattributed.
     fn mark_bankruptcy_hlock_for_account(
         &mut self,
         account: &PortfolioV16View<'_>,
@@ -29450,7 +29451,11 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
             return Ok(());
         }
         let ledger = account.header.close_progress.try_to_runtime()?;
-        if ledger.active {
+        // A finalized-inert ledger is a finished close: it is `active` only to carry the
+        // close-id watermark and names no obligation, so it must not attribute a LATER
+        // deficit to its old (asset, bankrupt side) (gaudit cover-C-10; the owner may have
+        // reopened either side on that asset since).
+        if ledger.active && !ledger.is_finalized_inert() {
             self.mark_bankruptcy_hlock_event(
                 ledger.asset_index as usize,
                 opposite_side(ledger.domain_side),
